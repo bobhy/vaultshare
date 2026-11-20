@@ -5,8 +5,9 @@ Whole-project second-opinion review of `go/`, `src/`, build, CI, and docs, judge
 `review-remediation-plan.md`. Where a finding overlaps the few parts of that plan the reviewer had
 already seen (its batch 5 items and B1.1), the overlap is noted.
 
-Status: **recommendations only**. Nothing here has been fixed. Adopt items into a `*-plan.md` before
-working them.
+Status: **adopted**. On 2026-11-20 every finding here was merged into `review-remediation-plan.md`
+as an `IR-*` item (for example `IR-H2` is B2.9). Track progress there; this file keeps the mechanism
+and evidence.
 
 ## Evidence legend
 
@@ -137,7 +138,7 @@ working them.
 confirmed. Together with the 5-minute in-session delete TTL (`events.go:342`), deletions made while
 paused, needing login, offline for more than 5 minutes, or while Obsidian was closed become `missing`
 conflicts instead of mirrored trashes. The test fake (`fakeVault.ExistsInTrash`) encodes the same wrong
-assumption. **Fix**: match by basename (with Obsidian's ` N` collision suffix) plus size; keep in-session
+assumption. **Fix**: match by basename (allowing Obsidian's space-plus-number collision suffix) plus size; keep in-session
 deletes until processed rather than for a fixed 5 minutes; correct the fake.
 
 ### M2. Duplicate Drive folders are only half-handled
