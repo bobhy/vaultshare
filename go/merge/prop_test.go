@@ -1,0 +1,133 @@
+package merge
+
+import (
+	"math/rand/v2"
+	"strings"
+	"testing"
+)
+
+// propAlphabet is the small line vocabulary for random bases; the repeats and the
+// empty line exercise LCS ties and blank-line handling.
+var propAlphabet = []string{"a", "b", "c", "d", "e", "f", "g", ""}
+
+// propIterations is the number of random cases TestPropMerge checks.
+const propIterations = 20_000
+
+// randText returns n random lines from propAlphabet joined with LF.
+func randText(r *rand.Rand, n int) string {
+	lines := make([]string, n)
+	for i := range lines {
+		lines[i] = propAlphabet[r.IntN(len(propAlphabet))]
+	}
+	return strings.Join(lines, "\n")
+}
+
+// mutate applies 1–3 random line edits to base: inserting or replacing with a line
+// unique to tag (so added lines are traceable), or deleting a line.
+func mutate(r *rand.Rand, base string, tag string) string {
+	lines := strings.Split(base, "\n")
+	edits := 1 + r.IntN(3)
+	for k := range edits {
+		switch op := r.IntN(3); {
+		case op == 0 || len(lines) == 0:
+			pos := r.IntN(len(lines) + 1)
+			ins := tag + "-" + string(rune('0'+k))
+			lines = append(lines[:pos], append([]string{ins}, lines[pos:]...)...)
+		case op == 1:
+			pos := r.IntN(len(lines))
+			lines = append(lines[:pos], lines[pos+1:]...)
+		default:
+			pos := r.IntN(len(lines))
+			lines[pos] = tag + "-r" + string(rune('0'+k))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// lineSet returns the set of lines in s.
+func lineSet(s string) map[string]bool {
+	m := map[string]bool{}
+	for l := range strings.SplitSeq(s, "\n") {
+		m[l] = true
+	}
+	return m
+}
+
+// TestPropMerge checks merge invariants over random base/local/remote triples:
+// identity merges are exact, lines added by any version survive 3-way and N-way
+// merges, every line survives a 2-way merge, re-merging a result with itself is a
+// no-op, and CRLF inputs merge to the LF result with CRLF line breaks.
+func TestPropMerge(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2))
+	style := MarkerStylePlain
+	fails := map[string]int{}
+	example := map[string][3]string{}
+	note := func(kind, b, l, rm string) {
+		fails[kind]++
+		if _, ok := example[kind]; !ok {
+			example[kind] = [3]string{b, l, rm}
+		}
+	}
+	addedLinesKept := func(kind string, res ReconcileResult, base string, versions ...string) {
+		if res.Kind == "keepBoth" {
+			return
+		}
+		out := lineSet(res.Content)
+		baseSet := lineSet(base)
+		for _, v := range versions {
+			for l := range lineSet(v) {
+				if !baseSet[l] && !out[l] {
+					note(kind, base, versions[0], strings.Join(versions[1:], "\n----next----\n"))
+					return
+				}
+			}
+		}
+	}
+
+	for range propIterations {
+		base := randText(r, 2+r.IntN(8))
+		local := mutate(r, base, "L")
+		remote := mutate(r, base, "R")
+
+		if got := ReconcileVersions(base, true, []string{local, base}, style); got.Content != local || HasConflictMarkersWith(got.Content, style) {
+			note("local-vs-unchanged-base", base, local, base)
+		}
+		if got := ReconcileVersions(base, true, []string{base, remote}, style); got.Content != remote || HasConflictMarkersWith(got.Content, style) {
+			note("unchanged-local-vs-remote", base, base, remote)
+		}
+
+		res := ReconcileVersions(base, true, []string{local, remote}, style)
+		addedLinesKept("3way-added-line-lost", res, base, local, remote)
+		if res.Kind != "keepBoth" {
+			if again := ReconcileVersions(base, true, []string{res.Content, res.Content}, style); again.Content != res.Content {
+				note("self-merge-not-idempotent", base, local, remote)
+			}
+		}
+
+		crlf := ReconcileVersions(toCRLF(base), true, []string{toCRLF(local), toCRLF(remote)}, style)
+		if crlf.Kind != res.Kind || crlf.Content != toCRLF(res.Content) {
+			note("crlf-not-equivalent-to-lf", base, local, remote)
+		}
+
+		res2 := ReconcileVersions("", false, []string{local, remote}, style)
+		if res2.Kind != "keepBoth" {
+			out2 := lineSet(res2.Content)
+			for _, v := range []string{local, remote} {
+				for l := range lineSet(v) {
+					if !out2[l] {
+						note("2way-line-lost", "", local, remote)
+					}
+				}
+			}
+		}
+
+		third := mutate(r, base, "T")
+		res3 := ReconcileVersions(base, true, []string{local, remote, third}, style)
+		addedLinesKept("nway3-added-line-lost", res3, base, local, remote, third)
+	}
+
+	for k, n := range fails {
+		ex := example[k]
+		t.Errorf("%s: %d failures; example:\nBASE:\n%q\nLOCAL:\n%q\nREMOTE:\n%q", k, n, ex[0], ex[1], ex[2])
+	}
+}

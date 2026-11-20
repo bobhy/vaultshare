@@ -350,3 +350,98 @@ func TestLargeFileDiffMemoryAndSpeed(t *testing.T) {
 		t.Fatalf("expected non-empty diff blocks on repetitive span")
 	}
 }
+
+// toCRLF converts every LF line break in s to CRLF.
+func toCRLF(s string) string {
+	return strings.ReplaceAll(s, "\n", "\r\n")
+}
+
+func TestReconcileLineEndings(t *testing.T) {
+	tests := []struct {
+		name        string
+		run         func() ReconcileResult
+		wantKind    string
+		wantContent string
+	}{
+		{
+			name: "CRLF disjoint edits stay CRLF",
+			run: func() ReconcileResult {
+				return ReconcileText("a\r\nb\r\nc\r\n", "a2\r\nb\r\nc\r\n", "a\r\nb\r\nc2\r\n")
+			},
+			wantKind:    "clean",
+			wantContent: "a2\r\nb\r\nc2\r\n",
+		},
+		{
+			name: "LF local keeps LF when remote is CRLF",
+			run: func() ReconcileResult {
+				return ReconcileText("a\nb\nc", "a2\nb\nc", "a\r\nb\r\nc2")
+			},
+			wantKind:    "clean",
+			wantContent: "a2\nb\nc2",
+		},
+		{
+			name: "CRLF local keeps CRLF when remote and base are LF",
+			run: func() ReconcileResult {
+				return ReconcileText("a\nb\nc", "a2\r\nb\r\nc", "a\nb\nc2")
+			},
+			wantKind:    "clean",
+			wantContent: "a2\r\nb\r\nc2",
+		},
+		{
+			name: "conflict markers use the local CRLF line ending",
+			run: func() ReconcileResult {
+				return ReconcileText("a\r\nb\r\nc", "a\r\nL\r\nc", "a\r\nR\r\nc")
+			},
+			wantKind:    "folded",
+			wantContent: toCRLF(ReconcileText("a\nb\nc", "a\nL\nc", "a\nR\nc").Content),
+		},
+		{
+			name: "local equal to remote apart from line endings returns local bytes",
+			run: func() ReconcileResult {
+				return ReconcileText("a\nb", "a\r\nb2", "a\nb2")
+			},
+			wantKind:    "clean",
+			wantContent: "a\r\nb2",
+		},
+		{
+			name: "local without line breaks takes the remote line ending",
+			run: func() ReconcileResult {
+				return ReconcileText("x", "x", "x\r\ny")
+			},
+			wantKind:    "clean",
+			wantContent: "x\r\ny",
+		},
+		{
+			name: "mostly-CRLF local is re-emitted as uniform CRLF",
+			run: func() ReconcileResult {
+				return ReconcileText("a\nb\nc\nd", "a2\r\nb\r\nc\nd", "a\nb\nc\nd2")
+			},
+			wantKind:    "clean",
+			wantContent: "a2\r\nb\r\nc\r\nd2",
+		},
+		{
+			name: "ReconcileVersions follows the first version's CRLF",
+			run: func() ReconcileResult {
+				return ReconcileVersions("a\nb\nc\nd\ne", true, []string{"a2\r\nb\r\nc\r\nd\r\ne", "a\nb\nc2\nd\ne", "a\nb\nc\nd\ne2"}, MarkerStylePlain)
+			},
+			wantKind:    "clean",
+			wantContent: "a2\r\nb\r\nc2\r\nd\r\ne2",
+		},
+		{
+			name: "ReconcileVersions without base follows the first version's CRLF",
+			run: func() ReconcileResult {
+				return ReconcileVersions("", false, []string{"a\r\nL", "a\nR"}, MarkerStylePlain)
+			},
+			wantKind:    "folded",
+			wantContent: toCRLF(ReconcileVersions("", false, []string{"a\nL", "a\nR"}, MarkerStylePlain).Content),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.run()
+			if got.Kind != tc.wantKind || got.Content != tc.wantContent {
+				t.Fatalf("got kind=%s content=%q; want kind=%s content=%q", got.Kind, got.Content, tc.wantKind, tc.wantContent)
+			}
+		})
+	}
+}

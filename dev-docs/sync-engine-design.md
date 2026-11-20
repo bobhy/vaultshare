@@ -54,6 +54,9 @@ type EventSink interface {
   (`<<<<< conflict`, `===== base`, `>>>>> conflict`) for other text files.
 - Keep whole-line diff3 conflict regions and add iterative N-way folding across `N >= 2` versions (local + 1..K Drive duplicates) against the
   fetched `LastSyncedRevisionID` base (or 2-way N-way fallback when pruned/unseeded).
+- Line endings: inputs are LF-normalized for diffing, and versions differing only in line endings count as one. `ReconcileTextWith` and
+  `ReconcileVersions` re-emit `Content` in the dominant line ending of the first input with a line break (the resolver passes local first),
+  so a merge keeps a CRLF file CRLF. Mixed-ending files come out uniform.
 
 ## 2. Event Ingestion, Debouncing, Echo Suppression & Rename Handling
 

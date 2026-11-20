@@ -1,6 +1,10 @@
 // Package merge implements a pure-Go line-based LCS diff, diff3 merge,
 // 2-way minimal fallback, and N-way conflict folding engine supporting both
 // Markdown backtick-fenced markers and plain text conflict markers.
+//
+// The Reconcile functions accept LF and CRLF input in any mix: diffing and merging
+// run on LF-normalized lines, and the result is re-emitted in the dominant line
+// ending of the first input (the local file), so merges keep CRLF files CRLF.
 package merge
 
 import "slices"

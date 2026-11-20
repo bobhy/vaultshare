@@ -117,7 +117,8 @@ type ParsedFile struct {
 }
 
 // ReconcileResult reports the outcome of ReconcileText / ReconcileVersions.
-// Kind is "clean", "folded", or "keepBoth".
+// Kind is "clean", "folded", or "keepBoth". Content uses the line ending chosen as
+// described on ReconcileTextWith and ReconcileVersions.
 type ReconcileResult struct {
 	Kind    string `json:"kind"`
 	Content string `json:"content"`
@@ -147,6 +148,38 @@ func splitLines(text string) []string {
 
 func joinLines(lines []string) string {
 	return strings.Join(lines, "\n")
+}
+
+// lineEndingOf reports text's dominant line break: "\r\n" when CRLF breaks outnumber
+// bare LF breaks, "\n" otherwise. ok is false when text contains no LF at all.
+func lineEndingOf(text string) (eol string, ok bool) {
+	lf := strings.Count(text, "\n")
+	if lf == 0 {
+		return "", false
+	}
+	if crlf := strings.Count(text, "\r\n"); 2*crlf > lf {
+		return "\r\n", true
+	}
+	return "\n", true
+}
+
+// pickLineEnding returns the dominant line ending of the first text that has a line
+// break, or "\n" when none does.
+func pickLineEnding(texts ...string) string {
+	for _, t := range texts {
+		if eol, ok := lineEndingOf(t); ok {
+			return eol
+		}
+	}
+	return "\n"
+}
+
+// withLineEnding re-emits an LF-normalized result's Content using eol.
+func withLineEnding(res ReconcileResult, eol string) ReconcileResult {
+	if eol != "\n" {
+		res.Content = strings.ReplaceAll(res.Content, "\n", eol)
+	}
+	return res
 }
 
 func looksLikeConflict(text string, sp markerSpec) bool {
@@ -638,18 +671,6 @@ func mintMulti(baseLines []string, versions [][]string, emptyBase bool, style Ma
 	return ReconcileResult{Kind: "clean", Changed: content != lastRemote, Content: content}
 }
 
-// mintTwoWay builds minimal whole-line conflict regions when no common base exists.
-func mintTwoWay(local, remote string, style MarkerStyle) ReconcileResult {
-	linesA := splitLines(local)
-	linesB := splitLines(remote)
-	common := commonLCSLines([][]string{linesA, linesB})
-	res := mintMulti(common, [][]string{linesA, linesB}, true, style)
-	if res.Kind == "folded" {
-		res.Changed = true
-	}
-	return res
-}
-
 func commonLCSLines(versions [][]string) []string {
 	if len(versions) == 0 {
 		return nil
@@ -740,15 +761,26 @@ func asResult(content string, push bool, style MarkerStyle) ReconcileResult {
 }
 
 // ReconcileText reconciles local and remote Markdown text against base.
+// Line endings are handled as described on ReconcileTextWith.
 func ReconcileText(base, local, remote string) ReconcileResult {
 	return ReconcileTextWith(base, local, remote, MarkerStyleBacktick)
 }
 
 // ReconcileTextWith reconciles local and remote text against base using style.
+//
+// Inputs may use LF or CRLF line breaks in any combination; they are compared and
+// merged with line endings ignored, and Changed reports whether the result differs
+// from remote ignoring line endings. Content is emitted with the dominant line ending
+// of local (falling back to remote, then base, when local has no line break), so a
+// merge keeps the local file's convention; a file with mixed line breaks comes out
+// uniform, and bare CR breaks become LF.
 func ReconcileTextWith(base, local, remote string, style MarkerStyle) ReconcileResult {
-	base = normalizeLF(base)
-	local = normalizeLF(local)
-	remote = normalizeLF(remote)
+	eol := pickLineEnding(local, remote, base)
+	return withLineEnding(reconcileTextLF(normalizeLF(base), normalizeLF(local), normalizeLF(remote), style), eol)
+}
+
+// reconcileTextLF implements ReconcileTextWith on LF-normalized inputs.
+func reconcileTextLF(base, local, remote string, style MarkerStyle) ReconcileResult {
 	sp := specForStyle(style)
 	if local == remote {
 		return asResult(local, false, style)
@@ -857,15 +889,28 @@ func reconcileExpandedClean(cleanBase string, hasBase bool, versions []string, c
 
 // ReconcileVersions folds N distinct versions (e.g. local + 1..K Drive duplicates).
 // When hasBase is false, falls back to minimal 2-way diffing across versions.
+//
+// Line endings are handled as in ReconcileTextWith: versions that differ only in line
+// endings count as one, and Content uses the dominant line ending of the first version
+// that has a line break (falling back to base), so passing the local file first keeps
+// its convention.
 func ReconcileVersions(base string, hasBase bool, versions []string, style MarkerStyle) ReconcileResult {
-	base = normalizeLF(base)
+	eol := pickLineEnding(append(slices.Clone(versions), base)...)
+	normalized := make([]string, len(versions))
+	for i, v := range versions {
+		normalized[i] = normalizeLF(v)
+	}
+	return withLineEnding(reconcileVersionsLF(normalizeLF(base), hasBase, normalized, style), eol)
+}
+
+// reconcileVersionsLF implements ReconcileVersions on LF-normalized inputs.
+func reconcileVersionsLF(base string, hasBase bool, versions []string, style MarkerStyle) ReconcileResult {
 	seen := make(map[string]bool, len(versions))
 	unique := make([]string, 0, len(versions))
 	for _, v := range versions {
-		norm := normalizeLF(v)
-		if !seen[norm] {
-			seen[norm] = true
-			unique = append(unique, norm)
+		if !seen[v] {
+			seen[v] = true
+			unique = append(unique, v)
 		}
 	}
 	if len(unique) == 0 {
@@ -905,7 +950,7 @@ func ReconcileVersions(base string, hasBase bool, versions []string, style Marke
 		acc := unique[0]
 		okAll := true
 		for _, v := range unique[1:] {
-			step := ReconcileTextWith(cleanBase, acc, v, style)
+			step := reconcileTextLF(cleanBase, acc, v, style)
 			if step.Kind == "keepBoth" {
 				okAll = false
 				break

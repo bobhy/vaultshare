@@ -55,7 +55,7 @@ Items tagged `IR-*` come from the independent second-opinion review in `dev-docs
   - Replace `json.Marshal` in `normKey` and `skeletonOf` with length-prefixed raw string encoding so non-UTF-8 byte sequences cannot collide via `\ufffd`.
 - [x] **B1.6 (`M15`) Expand unit tests in `go/merge/nway_test.go`:**
   - Add regression tests for `Diff3Merge` insertion+delete/edit at same offset (both argument orders), 3+ version 2-way and pure-insertion merges, 3+ version disjoint clean edits and multi-region conflicts, plain-text `=====` dividers, inline prose `` `<<<<< conflict` `` mentions, CRLF inputs, duplicate labels, non-UTF-8 bytes, and large-file (10,000-line) diff memory/speed.
-- [ ] **B1.7 (`IR-L6`) Preserve line endings through merges and add the merge property test (`nway.go`, `nway_test.go`):**
+- [x] **B1.7 (`IR-L6`) Preserve line endings through merges and add the merge property test (`nway.go`, `nway_test.go`):**
   - B1.5's CRLF normalization makes merged output LF for the whole file. Detect the line-ending style of the local input and re-emit the merged result with it (CRLF in, CRLF out); test both styles and mixed inputs.
   - Move the independent review's randomized property test (`scratchpad/mergeprop/prop_test.go`: 20,000 cases checking that added lines are never lost in 3-way/N-way mode, every line is kept in 2-way mode, self-merge is idempotent, identity cases are clean) into `go/merge`. It panics on the pre-B1 code, so it guards against regressions of B1.1–B1.2.
 
