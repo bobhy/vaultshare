@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -23,6 +24,20 @@ const (
 	statusHeartbeatPeriod = time.Minute
 	pauseNoticeMessage    = "VaultShare conflict resolution is paused. Use Resume sync in Settings or Sync status to continue."
 	loginNoticeMessage    = "VaultShare Google Drive authorization expired or is missing. Sign in again in Settings."
+	// accountChangedNoticeMessage is shown when a login reports a different Google
+	// account than the one the sync state belongs to.
+	accountChangedNoticeMessage = "VaultShare: signed in with a different Google account, so sync baselines were reset. Files are matched again by content; nothing is deleted."
+	// syncRootTrashedNoticeFormat is shown when the Drive sync-root folder (named by
+	// the argument) is found in the Drive trash.
+	syncRootTrashedNoticeFormat = "VaultShare: the %q folder in Google Drive is in the Drive trash, so its notes are removed from this device too (into this device's trash). " +
+		"Restore the folder in Google Drive within 30 days to bring them back; until then, new notes aren't uploaded."
+	// syncRootMissingNoticeFormat is shown when the Drive sync-root folder (named by
+	// the argument) can't be found and sync pauses.
+	syncRootMissingNoticeFormat = "VaultShare paused sync: the %q folder in Google Drive can't be found (deleted permanently, or this account can't see it). " +
+		"Run Resume sync to create a new folder and start fresh (nothing is deleted), or choose another sync folder in Settings."
+	// syncRootRecreatedNoticeFormat is shown after Resume re-created a missing
+	// sync-root folder (named by the argument).
+	syncRootRecreatedNoticeFormat = "VaultShare created a new %q folder in Google Drive and started fresh. Files are matched again by content or uploaded again; nothing was deleted."
 )
 
 type vaultEventReq struct {
@@ -75,8 +90,34 @@ type Engine struct {
 	inFlightLocalWrites map[string]int
 	recentLocalWrites   map[string]echoEntry
 	recentDriveWrites   map[string]echoEntry
-	inSessionDeletes    map[string]time.Time
-	warnedNativeDocs    map[string]bool
+	// recentLocalTrashes maps paths the engine itself trashed locally to the expiry
+	// of their echo suppression, so the resulting delete event isn't taken for a
+	// user deletion.
+	recentLocalTrashes map[string]time.Time
+	// inSessionDeletes maps paths the user deleted in Obsidian this session to when
+	// it happened; an entry lasts until resolvePath processes the path.
+	inSessionDeletes map[string]time.Time
+	warnedNativeDocs map[string]bool
+
+	// syncRootVerified is set once the cached Drive sync-root ID has been checked
+	// against Drive since the last start or login.
+	syncRootVerified atomic.Bool
+	// syncRootTrashed remembers the last known trashed state of the Drive sync-root
+	// folder, so its Notice is shown once per transition. Uploads don't rely on it:
+	// they check the folder with Drive each time (checkSyncRoot).
+	syncRootTrashed atomic.Bool
+	// syncRootMissing is set once the cached Drive sync-root folder is found gone
+	// (handleSyncRootMissing paused sync); Resume then re-creates it.
+	syncRootMissing atomic.Bool
+	// loginPending is set while SetRefreshToken confirms a new token's Google
+	// account; syncBlocked holds all sync until it clears.
+	loginPending atomic.Bool
+
+	// deferredFolderTrash holds vault folders whose empty-Drive-folder check found
+	// work still running inside them; finishTask re-queues the check once that work
+	// is done.
+	folderTrashMu       sync.Mutex
+	deferredFolderTrash map[string]bool
 
 	eventIngestMu sync.Mutex
 	eventCh       chan vaultEventReq
@@ -134,6 +175,8 @@ func NewEngine(deps EngineDeps) *Engine {
 		inFlightLocalWrites: make(map[string]int),
 		recentLocalWrites:   make(map[string]echoEntry),
 		recentDriveWrites:   make(map[string]echoEntry),
+		recentLocalTrashes:  make(map[string]time.Time),
+		deferredFolderTrash: make(map[string]bool),
 		inSessionDeletes:    make(map[string]time.Time),
 		warnedNativeDocs:    make(map[string]bool),
 		eventCh:             make(chan vaultEventReq, 256),
@@ -184,6 +227,35 @@ func (e *Engine) Start(ctx context.Context, cfg settings.PluginSettings, vaultNa
 
 	if persistedPaused && e.sink != nil {
 		e.sink.EmitNotice(pauseNoticeMessage)
+	}
+
+	// Check the Google account before diffing so a switched account never acts on
+	// the previous account's baselines. Loops aren't running yet, so reset directly.
+	e.syncRootVerified.Store(false)
+	// A login whose account check never finished keeps sync blocked until a check
+	// succeeds (here, or later on the coordinator's heartbeat).
+	pending := e.cache.DriveAccount().CheckPending
+	e.loginPending.Store(pending && hasToken)
+	if pending && !hasToken {
+		_ = e.setAccountCheckPending(ctx, false) // no token left to confirm
+	}
+	if hasToken {
+		// Otherwise a lookup failure (say, offline) is only logged: the stored token
+		// passed this check at login, so its account can't have changed since (a
+		// token saved before this check existed has no recorded account to differ).
+		// A detected mismatch whose reset failed must not sync, so it needs login.
+		if err := e.syncDriveAccount(ctx, func() error { return e.cache.ResetSyncScope(ctx) }); err != nil {
+			e.handleIOError(err, "Drive account check")
+			switch {
+			case errors.Is(err, errAccountResetFailed):
+				e.log(settings.LogError, "Different Google account detected but its sync state couldn't be reset; sign in again", err.Error())
+				e.setNeedsLogin(true)
+			case pending:
+				e.log(settings.LogWarning, "Waiting to confirm which Google account signed in; sync stays on hold until then", err.Error())
+			}
+		} else {
+			e.loginPending.Store(false)
+		}
 	}
 
 	if err := e.StartupLocalDiff(ctx); err != nil {
@@ -304,6 +376,7 @@ func (e *Engine) clearTransientState() {
 	e.inFlightLocalWrites = make(map[string]int)
 	e.recentLocalWrites = make(map[string]echoEntry)
 	e.recentDriveWrites = make(map[string]echoEntry)
+	e.recentLocalTrashes = make(map[string]time.Time)
 	e.inSessionDeletes = make(map[string]time.Time)
 	e.warnedNativeDocs = make(map[string]bool)
 	e.echoMu.Unlock()
@@ -311,6 +384,10 @@ func (e *Engine) clearTransientState() {
 	e.batchMu.Lock()
 	e.activeBatch = nil
 	e.batchMu.Unlock()
+
+	e.folderTrashMu.Lock()
+	e.deferredFolderTrash = make(map[string]bool)
+	e.folderTrashMu.Unlock()
 
 	// Drain any stale queued Vault events from the previous epoch.
 	for {
@@ -344,7 +421,7 @@ func (e *Engine) workerLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		blocked := e.IsPaused() || e.NeedsLogin()
+		blocked := e.syncBlocked()
 		task, ok := e.queue.PopNext(blocked)
 		if !ok {
 			select {
@@ -357,7 +434,7 @@ func (e *Engine) workerLoop(ctx context.Context) {
 
 		err := e.executeTask(ctx, task)
 		e.completeBatchTask(ctx, task.Path, task.BatchIDs, err)
-		e.queue.FinishTask(task)
+		e.finishTask(task)
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
 				e.log(settings.LogError, "Sync task failed: "+task.Path, err.Error())
@@ -399,7 +476,7 @@ func (e *Engine) coordinatorLoop(ctx context.Context, runInitialFullScan bool) {
 		}
 		cfg := e.getSettings()
 		interval := time.Duration(cfg.DrivePollActiveMs) * time.Millisecond
-		if e.isOffline() || e.IsPaused() || e.NeedsLogin() {
+		if e.isOffline() || e.syncBlocked() {
 			interval = time.Duration(cfg.DrivePollIdleMs) * time.Millisecond
 		}
 		timer := time.NewTimer(interval)
@@ -409,6 +486,7 @@ func (e *Engine) coordinatorLoop(ctx context.Context, runInitialFullScan bool) {
 			return
 		case <-heartbeat.C:
 			timer.Stop()
+			e.retryAccountCheck(ctx)
 			e.emitGlobalStatusIfChanged()
 		case <-e.scanTriggerCh:
 			timer.Stop()
@@ -425,7 +503,7 @@ func (e *Engine) coordinatorLoop(ctx context.Context, runInitialFullScan bool) {
 }
 
 func (e *Engine) runPollCycle(ctx context.Context) {
-	if e.IsPaused() || e.NeedsLogin() {
+	if e.syncBlocked() {
 		return
 	}
 	if err := e.pollDriveChangesOnce(ctx); err == nil {
@@ -474,24 +552,7 @@ func (e *Engine) UpdateSettings(ctx context.Context, cfg settings.PluginSettings
 
 	if prevRoot != nextRoot && nextRoot != e.cache.SyncRoot().RootFolderName {
 		e.log(settings.LogInfo, "Sync root folder updated; resetting sync baseline", fmt.Sprintf("%s -> %s", prevRoot, nextRoot))
-		err := e.resetEpoch(func() error {
-			if err := e.cache.ResetSyncScope(ctx); err != nil {
-				return err
-			}
-			if !e.NeedsLogin() {
-				if _, err := e.ensureSyncRootID(ctx); err != nil {
-					e.handleIOError(err, "EnsureSyncRoot")
-				} else if tok, err := e.drive.GetStartPageToken(ctx); err == nil && tok != "" {
-					_ = e.cache.PutChangeToken(ctx, syncstate.ChangeTokenMeta{
-						StartPageToken: tok,
-						UpdatedAtMs:    e.now().UnixMilli(),
-					})
-				}
-				_ = e.StartupLocalDiff(ctx)
-			}
-			return nil
-		}, !e.NeedsLogin())
-		if err != nil {
+		if err := e.resetSyncScopeLive(ctx); err != nil {
 			return err
 		}
 	}
@@ -504,13 +565,43 @@ func (e *Engine) UpdateSettings(ctx context.Context, cfg settings.PluginSettings
 // SetRefreshToken stores an OAuth refresh token, clears NeedsLogin, initializes
 // the Drive sync root and cursor if missing, and triggers catch-up sync.
 func (e *Engine) SetRefreshToken(ctx context.Context, token string) error {
+	// Record the outstanding account check before the token is saved, so an
+	// interrupted login can't leave a token that a later Start trusts unconfirmed.
+	if err := e.setAccountCheckPending(ctx, true); err != nil {
+		return err
+	}
+	// Hold workers, the poll and Full Scan until the new token's account is
+	// confirmed, so nothing syncs it against another account's baselines.
+	e.loginPending.Store(true)
 	if err := e.auth.SetRefreshToken(ctx, token); err != nil {
+		e.loginPending.Store(false)
+		_ = e.setAccountCheckPending(ctx, false)
 		return err
 	}
 	e.setNeedsLogin(false)
 	e.setOffline(false)
 
-	if _, err := e.ensureSyncRootID(ctx); err != nil {
+	e.syncRootVerified.Store(false)
+	if err := e.syncDriveAccount(ctx, func() error { return e.resetSyncScopeLive(ctx) }); err != nil {
+		e.handleIOError(err, "Drive account check")
+		// Undo the login: syncing a possibly different account against the previous
+		// account's baselines could pull its files over local ones. Use a context
+		// the interruption can't cancel. If the undo fails, the pending check stays
+		// recorded and keeps sync blocked until a check succeeds.
+		undoCtx := context.WithoutCancel(ctx)
+		if logoutErr := e.auth.Logout(undoCtx); logoutErr != nil {
+			e.log(settings.LogError, "Failed to undo login after account check failure", logoutErr.Error())
+		} else {
+			_ = e.setAccountCheckPending(undoCtx, false)
+			e.loginPending.Store(false)
+		}
+		e.setNeedsLogin(true)
+		e.emitGlobalStatusIfChanged()
+		return fmt.Errorf("couldn't confirm which Google account signed in, so the login was undone; sign in again: %w", err)
+	}
+	e.loginPending.Store(false)
+
+	if _, err := e.ensureSyncRootID(ctx); err != nil && !errors.Is(err, errSyncRootMissing) {
 		e.handleIOError(err, "EnsureSyncRoot")
 		return err
 	}
@@ -563,6 +654,10 @@ func (e *Engine) Pause(ctx context.Context) error {
 
 // Resume clears persisted pause state and wakes sync workers and Drive polling.
 func (e *Engine) Resume(ctx context.Context) error {
+	// A missing sync folder is re-created first; if that fails, stay paused.
+	if err := e.recreateSyncRootIfMissing(ctx); err != nil {
+		return err
+	}
 	e.stateMu.Lock()
 	e.paused = false
 	e.stateMu.Unlock()
@@ -594,7 +689,7 @@ func (e *Engine) TriggerFullScan(ctx context.Context) error {
 func (e *Engine) FlushHighPriority(ctx context.Context) (bool, error) {
 	e.FlushDebounces()
 	e.FlushPendingDeletes()
-	if e.IsPaused() || e.NeedsLogin() {
+	if e.syncBlocked() {
 		return false, nil
 	}
 	for {
@@ -743,108 +838,6 @@ func (e *Engine) GetConflictContent(ctx context.Context, req settings.GetConflic
 	}, nil
 }
 
-// ResolveVersionConflict applies the user's explicit winner choice ("local", "drive",
-// or "delete") for ConflictVersions or ConflictMissing records.
-func (e *Engine) ResolveVersionConflict(ctx context.Context, req settings.ResolveVersionConflictRequest) error {
-	relPath := normalizeRelPath(req.Path)
-	if relPath == "" {
-		return errors.New("path is required")
-	}
-	return e.withPathLock(ctx, relPath, func() error {
-		return e.resolveVersionConflictLocked(ctx, relPath, req)
-	})
-}
-
-func (e *Engine) resolveVersionConflictLocked(ctx context.Context, relPath string, req settings.ResolveVersionConflictRequest) error {
-	rec, hasRec := e.cache.GetFile(relPath)
-
-	switch req.Winner {
-	case "local":
-		rootID, err := e.ensureSyncRootID(ctx)
-		if err != nil {
-			e.handleIOError(err, "EnsureSyncRoot")
-			return err
-		}
-		data, st, err := e.vault.ReadBytes(ctx, relPath)
-		if err != nil {
-			return err
-		}
-		shaHex, md5Hex := computeHashes(data)
-		targetID := req.DriveFileID
-		if targetID == "" && hasRec && rec.LastSynced != nil {
-			targetID = rec.LastSynced.DriveFileID
-		}
-		if targetID == "" && hasRec && len(rec.DriveVersions) > 0 {
-			for _, dv := range rec.DriveVersions {
-				if !dv.Trashed {
-					targetID = dv.FileID
-					break
-				}
-			}
-		}
-		if targetID != "" {
-			if err := e.pushExistingLocalFile(ctx, relPath, targetID, "", st, data, shaHex, md5Hex); err != nil {
-				return err
-			}
-			e.trashExtraDriveIDs(ctx, rec, targetID)
-		} else {
-			if err := e.pushNewLocalFile(ctx, rootID, relPath, st, data, shaHex, md5Hex); err != nil {
-				return err
-			}
-		}
-		e.metrics.IncResolution(func(c *settings.ResolutionCounters) { c.KeptLocal++ })
-
-	case "drive":
-		fileID := req.DriveFileID
-		if fileID == "" && hasRec && len(rec.DriveVersions) > 0 {
-			fileID = rec.DriveVersions[0].FileID
-		}
-		if fileID == "" {
-			return errors.New("missing Drive fileId for Drive winner")
-		}
-		meta, found, err := e.drive.GetFileMeta(ctx, fileID)
-		if err != nil {
-			e.handleIOError(err, "GetFileMeta "+fileID)
-			return err
-		}
-		if !found || meta.Trashed {
-			e.markInSessionDelete(relPath)
-			if err := e.vault.Trash(ctx, relPath); err != nil {
-				return err
-			}
-			if err := e.cache.DeleteFile(ctx, relPath); err != nil {
-				return err
-			}
-			e.metrics.IncResolution(func(c *settings.ResolutionCounters) { c.Trashed++ })
-		} else {
-			if err := e.pullDriveFile(ctx, relPath, meta, pullOptions{
-				isNew:          !hasRec || rec.LastSynced == nil,
-				forceOverwrite: true,
-			}); err != nil {
-				return err
-			}
-			e.trashExtraDriveIDs(ctx, rec, meta.ID)
-			e.metrics.IncResolution(func(c *settings.ResolutionCounters) { c.KeptDrive++ })
-		}
-
-	case "delete":
-		e.markInSessionDelete(relPath)
-		_ = e.vault.Trash(ctx, relPath)
-		e.trashExtraDriveIDs(ctx, rec, "")
-		if err := e.cache.DeleteFile(ctx, relPath); err != nil {
-			return err
-		}
-		e.metrics.IncResolution(func(c *settings.ResolutionCounters) { c.Trashed++ })
-
-	default:
-		return fmt.Errorf("unknown conflict winner %q", req.Winner)
-	}
-
-	e.log(settings.LogInfo, "Resolved conflict manually ("+req.Winner+")", relPath)
-	e.emitGlobalStatusIfChanged()
-	return nil
-}
-
 // ClearMarkerConflict verifies conflict markers have been removed from the local
 // note, clears its ConflictMarkers flag, and enqueues the note at PriorityHigh.
 func (e *Engine) ClearMarkerConflict(ctx context.Context, rawPath string) error {
@@ -880,6 +873,12 @@ func (e *Engine) isPathBusy(path string) bool {
 	return e.queue.IsInFlight(path) || e.pathLocks.IsBusy(path)
 }
 
+// isPathBusyUnder reports whether any queued, in-flight, or locked work touches a
+// path inside the vault folder dir.
+func (e *Engine) isPathBusyUnder(dir string) bool {
+	return e.queue.HasPathUnder(dir) || e.pathLocks.BusyUnder(dir)
+}
+
 func (e *Engine) withPathLock(ctx context.Context, path string, fn func() error) error {
 	return e.withPathLocks(ctx, []string{path}, fn)
 }
@@ -889,12 +888,17 @@ func (e *Engine) withPathLocks(ctx context.Context, paths []string, fn func() er
 	if err != nil {
 		return err
 	}
-	defer release()
-	return fn()
+	err = fn()
+	release()
+	e.retryDeferredFolderTrash()
+	return err
 }
 
 // ClearAllState halts active background work, clears queues/timers and the Sync
 // State DB under an epoch barrier, and restarts cleanly while keeping auth intact.
+// The recorded Google account is kept too (the store's ClearAll keeps it in the
+// same write): the token survives the clear, and forgetting its account would let
+// a later login with another account go undetected.
 func (e *Engine) ClearAllState(ctx context.Context) error {
 	err := e.resetEpoch(func() error {
 		if err := e.cache.ClearAll(ctx); err != nil {
@@ -912,6 +916,12 @@ func (e *Engine) ClearAllState(ctx context.Context) error {
 	e.log(settings.LogInfo, "Cleared all local sync state", "")
 	e.emitGlobalStatusIfChanged()
 	return nil
+}
+
+// syncBlocked reports whether workers, the Drive poll, and Full Scan must hold
+// off: paused, needing login, or a login whose Google account is being confirmed.
+func (e *Engine) syncBlocked() bool {
+	return e.IsPaused() || e.NeedsLogin() || e.loginPending.Load()
 }
 
 // IsPaused reports whether conflict resolution is currently paused by the user.
@@ -963,6 +973,13 @@ func (e *Engine) getSettings() settings.PluginSettings {
 	return e.cfg
 }
 
+// ensureSyncRootID returns the Drive sync-root folder ID, resolving it by name when
+// none is cached. A cached ID is checked against Drive once per start or login. If
+// Drive no longer finds it (purged, or access lost), that is a missing item:
+// handleSyncRootMissing pauses sync with a Notice and this returns
+// errSyncRootMissing (Resume then re-creates it). A network error during the check
+// keeps the cached ID and retries the check on the next call. A trashed root is
+// kept; its trash is trusted like any other (see checkSyncRoot).
 func (e *Engine) ensureSyncRootID(ctx context.Context) (string, error) {
 	meta := e.cache.SyncRoot()
 	e.stateMu.RLock()
@@ -970,7 +987,19 @@ func (e *Engine) ensureSyncRootID(ctx context.Context) (string, error) {
 	e.stateMu.RUnlock()
 
 	if meta.RootFolderID != "" && meta.RootFolderName == desiredName {
-		return meta.RootFolderID, nil
+		if e.syncRootVerified.Load() {
+			return meta.RootFolderID, nil
+		}
+		rootMeta, found, err := e.drive.GetFileMeta(ctx, meta.RootFolderID)
+		switch {
+		case err != nil:
+			return meta.RootFolderID, nil
+		case found:
+			e.setSyncRootTrashed(rootMeta.Trashed)
+			e.syncRootVerified.Store(true)
+			return meta.RootFolderID, nil
+		}
+		return "", e.handleSyncRootMissing(ctx)
 	}
 	ids, err := e.drive.EnsureSyncRoot(ctx, desiredName)
 	if err != nil {
@@ -983,21 +1012,242 @@ func (e *Engine) ensureSyncRootID(ctx context.Context) (string, error) {
 	}); err != nil {
 		return "", err
 	}
+	e.setSyncRootTrashed(false)
+	e.syncRootVerified.Store(true)
 	return ids.RootFolderID, nil
 }
 
-func (e *Engine) trashExtraDriveIDs(ctx context.Context, rec syncstate.FileRecord, keepID string) {
-	for _, id := range rec.DriveFileIDs {
-		if id == "" || id == keepID {
+// syncRootState is what Drive currently says about the sync-root folder.
+type syncRootState int
+
+const (
+	syncRootLive syncRootState = iota
+	syncRootIsTrashed
+	syncRootIsMissing
+)
+
+// checkSyncRoot asks Drive about the sync-root folder right now. A trashed root
+// updates syncRootTrashed (and its Notice); a missing one goes to
+// handleSyncRootMissing, whose errSyncRootMissing is returned.
+func (e *Engine) checkSyncRoot(ctx context.Context) (syncRootState, error) {
+	meta, found, err := e.drive.GetFileMeta(ctx, e.cache.SyncRoot().RootFolderID)
+	if err != nil {
+		return syncRootLive, err
+	}
+	if !found {
+		return syncRootIsMissing, e.handleSyncRootMissing(ctx)
+	}
+	e.setSyncRootTrashed(meta.Trashed)
+	if meta.Trashed {
+		return syncRootIsTrashed, nil
+	}
+	return syncRootLive, nil
+}
+
+// errSyncRootMissing reports that the cached Drive sync-root folder can't be found
+// and sync is paused until the user resumes (see handleSyncRootMissing).
+var errSyncRootMissing = errors.New("the VaultShare folder in Google Drive can't be found; sync is paused until you resume it")
+
+// handleSyncRootMissing pauses sync because the cached Drive sync-root folder is
+// gone (deleted permanently, or the account lost access), shows a persistent
+// Notice once, and returns errSyncRootMissing. A missing item is never guessed
+// at: Resume decides (recreateSyncRootIfMissing).
+func (e *Engine) handleSyncRootMissing(ctx context.Context) error {
+	if !e.syncRootMissing.Swap(true) {
+		name := e.cache.SyncRoot().RootFolderName
+		e.log(settings.LogWarning, "Drive sync root folder can't be found; pausing sync", name)
+		if e.sink != nil {
+			e.sink.EmitNotice(fmt.Sprintf(syncRootMissingNoticeFormat, name))
+		}
+	}
+	if !e.IsPaused() {
+		if err := e.Pause(ctx); err != nil {
+			e.log(settings.LogError, "Failed to pause sync", err.Error())
+		}
+	}
+	return errSyncRootMissing
+}
+
+// recreateSyncRootIfMissing runs on Resume after handleSyncRootMissing paused sync.
+// If the folder is back, sync just continues. Otherwise the sync scope is reset,
+// which re-creates the folder by name; that is safe because with no baselines
+// nothing is deleted, and files are matched again by content or uploaded again.
+func (e *Engine) recreateSyncRootIfMissing(ctx context.Context) error {
+	if !e.syncRootMissing.Load() {
+		return nil
+	}
+	name := e.cache.SyncRoot().RootFolderName
+	if _, found, err := e.drive.GetFileMeta(ctx, e.cache.SyncRoot().RootFolderID); err != nil {
+		e.handleIOError(err, "check Drive sync root")
+		return err
+	} else if found {
+		e.syncRootMissing.Store(false)
+		e.syncRootVerified.Store(false)
+		return nil
+	}
+	// Clear the flag first: the reset's own ensureSyncRootID must create the folder,
+	// not report it missing again.
+	e.syncRootMissing.Store(false)
+	if err := e.resetSyncScopeLive(ctx); err != nil {
+		e.syncRootMissing.Store(true)
+		return err
+	}
+	e.log(settings.LogInfo, "Re-created the Drive sync root folder and started fresh", name)
+	if e.sink != nil {
+		e.sink.EmitNotice(fmt.Sprintf(syncRootRecreatedNoticeFormat, name))
+	}
+	return nil
+}
+
+// setSyncRootTrashed records whether the Drive sync-root folder is in the Drive
+// trash, logging each transition and showing a persistent Notice when it becomes
+// trashed.
+func (e *Engine) setSyncRootTrashed(trashed bool) {
+	if e.syncRootTrashed.Swap(trashed) == trashed {
+		return
+	}
+	name := e.cache.SyncRoot().RootFolderName
+	if !trashed {
+		e.log(settings.LogInfo, "Drive sync root folder restored from the Drive trash", name)
+		return
+	}
+	e.log(settings.LogWarning, "Drive sync root folder is in the Drive trash; mirroring its trash and holding uploads", name)
+	if e.sink != nil {
+		e.sink.EmitNotice(fmt.Sprintf(syncRootTrashedNoticeFormat, name))
+	}
+}
+
+// errAccountResetFailed wraps a failed sync-scope reset after syncDriveAccount
+// detected a different Google account: unlike a failed lookup, sync must not go on.
+var errAccountResetFailed = errors.New("reset sync state for a different Google account")
+
+// syncDriveAccount compares the signed-in Google account with the one the sync
+// state belongs to. On a change it calls reset, which must clear the sync scope,
+// before recording the new account, so a failed reset is retried by the next
+// check. Clearing baselines is safe: with no baselines nothing is deleted, and the
+// next scan re-links files by content.
+func (e *Engine) syncDriveAccount(ctx context.Context, reset func() error) error {
+	id, err := e.drive.AccountID(ctx)
+	if err != nil {
+		return err
+	}
+	acct := e.cache.DriveAccount()
+	prev := acct.PermissionID
+	if prev == id {
+		if !acct.CheckPending {
+			return nil
+		}
+		return e.cache.PutDriveAccount(ctx, syncstate.DriveAccountMeta{PermissionID: id})
+	}
+	if prev != "" {
+		e.log(settings.LogWarning, "Signed in with a different Google account; resetting sync baseline", "")
+		if err := reset(); err != nil {
+			return fmt.Errorf("%w: %w", errAccountResetFailed, err)
+		}
+		if e.sink != nil {
+			e.sink.EmitNotice(accountChangedNoticeMessage)
+		}
+	}
+	return e.cache.PutDriveAccount(ctx, syncstate.DriveAccountMeta{PermissionID: id})
+}
+
+// resetSyncScopeLive clears the sync scope under the epoch barrier and, when
+// logged in, re-resolves the Drive root, captures a fresh change cursor, and
+// re-diffs the vault before loops restart.
+func (e *Engine) resetSyncScopeLive(ctx context.Context) error {
+	return e.resetEpoch(func() error { return e.resetSyncScopeAndRelink(ctx) }, !e.NeedsLogin())
+}
+
+// resetSyncScopeAndRelink is resetSyncScopeLive without the epoch barrier. Call
+// it directly only where no task can be running (sync is blocked) or from loop
+// goroutines, which must not wait on the barrier for themselves.
+func (e *Engine) resetSyncScopeAndRelink(ctx context.Context) error {
+	if err := e.cache.ResetSyncScope(ctx); err != nil {
+		return err
+	}
+	if !e.NeedsLogin() {
+		if _, err := e.ensureSyncRootID(ctx); err != nil {
+			e.handleIOError(err, "EnsureSyncRoot")
+		} else if tok, err := e.drive.GetStartPageToken(ctx); err == nil && tok != "" {
+			_ = e.cache.PutChangeToken(ctx, syncstate.ChangeTokenMeta{
+				StartPageToken: tok,
+				UpdatedAtMs:    e.now().UnixMilli(),
+			})
+		}
+		_ = e.StartupLocalDiff(ctx)
+	}
+	return nil
+}
+
+// setAccountCheckPending records (persistently) whether a login's account check
+// is still outstanding; see syncstate.DriveAccountMeta.CheckPending.
+func (e *Engine) setAccountCheckPending(ctx context.Context, pending bool) error {
+	acct := e.cache.DriveAccount()
+	if acct.CheckPending == pending {
+		return nil
+	}
+	acct.CheckPending = pending
+	return e.cache.PutDriveAccount(ctx, acct)
+}
+
+// retryAccountCheck re-runs an outstanding account check (a login interrupted
+// mid-check, or a start that couldn't reach Drive) so sync can resume once the
+// account is confirmed. It runs on the coordinator's heartbeat, so it resets
+// without the epoch barrier; that is safe because sync is blocked until now.
+func (e *Engine) retryAccountCheck(ctx context.Context) {
+	if !e.loginPending.Load() || e.NeedsLogin() {
+		return
+	}
+	if err := e.syncDriveAccount(ctx, func() error { return e.resetSyncScopeAndRelink(ctx) }); err != nil {
+		e.handleIOError(err, "Drive account check")
+		if errors.Is(err, errAccountResetFailed) {
+			e.setNeedsLogin(true)
+		}
+		return
+	}
+	e.loginPending.Store(false)
+	e.log(settings.LogInfo, "Google account confirmed; sync resumes", "")
+	e.queue.Wake()
+	e.wakePoller()
+	e.emitGlobalStatusIfChanged()
+}
+
+// trashDriveIDs trashes each distinct non-empty Drive file ID (recording echo
+// suppression first) and returns every failure joined. A 404 counts as success:
+// the file is already gone.
+func (e *Engine) trashDriveIDs(ctx context.Context, ids []string) error {
+	var errs []error
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id == "" || seen[id] {
 			continue
 		}
+		seen[id] = true
 		e.recordDriveEcho(id, "")
-		_ = e.drive.TrashFile(ctx, id)
+		if err := e.drive.TrashFile(ctx, id); err != nil && !gdrive.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("trash Drive file %s: %w", id, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// trashDuplicateDriveFiles trashes every file in files except keepID. Failures
+// are logged rather than returned: the saved record already names the winner,
+// and a leftover duplicate resurfaces as a conflict on the next resolve.
+func (e *Engine) trashDuplicateDriveFiles(ctx context.Context, relPath string, files []gdrive.DriveFile, keepID string) {
+	ids := make([]string, 0, len(files))
+	for _, f := range files {
+		if f.ID != keepID {
+			ids = append(ids, f.ID)
+		}
+	}
+	if err := e.trashDriveIDs(ctx, ids); err != nil {
+		e.handleIOError(err, "TrashFile duplicates "+relPath)
 	}
 }
 
 func (e *Engine) handleIOError(err error, op string) {
-	if err == nil || errors.Is(err, context.Canceled) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, errSyncRootMissing) {
 		return
 	}
 	if gdrive.IsAuthError(err) {

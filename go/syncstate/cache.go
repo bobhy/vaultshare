@@ -29,11 +29,12 @@ type Cache struct {
 	foldersByPath map[string][]FolderRecord
 	conflictPaths map[string]string
 
-	syncRoot    SyncRootMeta
-	changeToken ChangeTokenMeta
-	engineState EngineStateMeta
-	clientID    ClientIDMeta
-	fullScan    FullScanMeta
+	syncRoot     SyncRootMeta
+	changeToken  ChangeTokenMeta
+	engineState  EngineStateMeta
+	clientID     ClientIDMeta
+	fullScan     FullScanMeta
+	driveAccount DriveAccountMeta
 }
 
 // NewCache creates an empty Cache backed by store. Call LoadAll before use.
@@ -101,6 +102,7 @@ func (c *Cache) loadAllLocked(ctx context.Context) error {
 	var engineState EngineStateMeta
 	var clientID ClientIDMeta
 	var fullScan FullScanMeta
+	var driveAccount DriveAccountMeta
 
 	if err := unmarshalMeta(snap.Meta, MetaKeySyncRoot, &syncRoot); err != nil {
 		return err
@@ -117,6 +119,9 @@ func (c *Cache) loadAllLocked(ctx context.Context) error {
 	if err := unmarshalMeta(snap.Meta, MetaKeyFullScan, &fullScan); err != nil {
 		return err
 	}
+	if err := unmarshalMeta(snap.Meta, MetaKeyDriveAccount, &driveAccount); err != nil {
+		return err
+	}
 
 	c.mu.Lock()
 	c.filesByPath = filesByPath
@@ -129,6 +134,7 @@ func (c *Cache) loadAllLocked(ctx context.Context) error {
 	c.engineState = engineState
 	c.clientID = clientID
 	c.fullScan = fullScan
+	c.driveAccount = driveAccount
 	c.mu.Unlock()
 	return nil
 }
@@ -512,6 +518,26 @@ func (c *Cache) PutClientID(ctx context.Context, meta ClientIDMeta) error {
 	})
 }
 
+// DriveAccount returns the cached DriveAccountMeta.
+func (c *Cache) DriveAccount() DriveAccountMeta {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.driveAccount
+}
+
+// PutDriveAccount persists DriveAccountMeta and updates the cache.
+func (c *Cache) PutDriveAccount(ctx context.Context, meta DriveAccountMeta) error {
+	return c.withWriteGate(ctx, func() error {
+		if err := c.store.PutMeta(ctx, MetaKeyDriveAccount, meta); err != nil {
+			return err
+		}
+		c.mu.Lock()
+		c.driveAccount = meta
+		c.mu.Unlock()
+		return nil
+	})
+}
+
 // FullScan returns the cached FullScanMeta.
 func (c *Cache) FullScan() FullScanMeta {
 	c.mu.RLock()
@@ -533,7 +559,7 @@ func (c *Cache) PutFullScan(ctx context.Context, meta FullScanMeta) error {
 }
 
 // ResetSyncScope clears files, folders, syncRoot, changeToken, and fullScan
-// in Store and Cache while preserving clientId and engineState.
+// in Store and Cache while preserving clientId, engineState, and driveAccount.
 func (c *Cache) ResetSyncScope(ctx context.Context) error {
 	return c.withWriteGate(ctx, func() error {
 		if err := c.store.ResetSyncScope(ctx); err != nil {
@@ -553,7 +579,8 @@ func (c *Cache) ResetSyncScope(ctx context.Context) error {
 	})
 }
 
-// ClearAll clears all 3 stores and resets all in-memory maps and metadata.
+// ClearAll clears all 3 stores and resets all in-memory maps and metadata except
+// driveAccount, which the store keeps in the same write (see ClearAllMetaKeys).
 func (c *Cache) ClearAll(ctx context.Context) error {
 	return c.withWriteGate(ctx, func() error {
 		if err := c.store.ClearAll(ctx); err != nil {

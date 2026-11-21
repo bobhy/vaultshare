@@ -22,7 +22,17 @@ const (
 	MetaKeyEngineState = "engineState"
 	MetaKeyClientID    = "clientId"
 	MetaKeyFullScan    = "fullScan"
+	// MetaKeyDriveAccount holds DriveAccountMeta. ResetSyncScope and ClearAll keep
+	// it, because the OAuth token it describes outlives both.
+	MetaKeyDriveAccount = "driveAccount"
 )
+
+// ResetSyncScopeMetaKeys are the meta rows Store.ResetSyncScope deletes.
+var ResetSyncScopeMetaKeys = []string{MetaKeySyncRoot, MetaKeyChangeToken, MetaKeyFullScan}
+
+// ClearAllMetaKeys are the meta rows Store.ClearAll deletes: every row except
+// MetaKeyDriveAccount.
+var ClearAllMetaKeys = []string{MetaKeySyncRoot, MetaKeyChangeToken, MetaKeyEngineState, MetaKeyClientID, MetaKeyFullScan}
 
 // FileRecord represents one logical Obsidian file, its last-synced baseline,
 // observed local and Drive versions, and any active manual conflict flag.
@@ -106,6 +116,17 @@ type ChangeTokenMeta struct {
 // EngineStateMeta persists whether conflict resolution is paused by the user.
 type EngineStateMeta struct {
 	Paused bool `json:"paused"`
+}
+
+// DriveAccountMeta records which Google account the sync state belongs to, as the
+// account's Drive permission ID. The engine resets the sync scope when a login
+// reports a different account, because every stored Drive ID belongs to the old one.
+type DriveAccountMeta struct {
+	PermissionID string `json:"permissionId"`
+	// CheckPending is set before a new login's token is saved and cleared once its
+	// account is confirmed. While set, sync stays blocked, even across a restart,
+	// so an interrupted login never leaves a token that is trusted unconfirmed.
+	CheckPending bool `json:"checkPending,omitempty"`
 }
 
 // ClientIDMeta persists the per-vault client identifier used in diagnostics.

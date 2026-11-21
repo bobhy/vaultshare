@@ -444,7 +444,7 @@ func (s *idbStore) ResetSyncScope(ctx context.Context) error {
 	if _, err := foldersOS.Clear(); err != nil {
 		return err
 	}
-	for _, k := range []string{syncstate.MetaKeySyncRoot, syncstate.MetaKeyChangeToken, syncstate.MetaKeyFullScan} {
+	for _, k := range syncstate.ResetSyncScopeMetaKeys {
 		if _, err := metaOS.Delete(js.ValueOf(k)); err != nil {
 			return err
 		}
@@ -452,6 +452,9 @@ func (s *idbStore) ResetSyncScope(ctx context.Context) error {
 	return tx.Await(ctx)
 }
 
+// ClearAll clears files and folders and deletes the meta rows in
+// syncstate.ClearAllMetaKeys, keeping driveAccount, all in one transaction (the
+// deletes are queued without awaiting, so the transaction can't auto-commit early).
 func (s *idbStore) ClearAll(ctx context.Context) error {
 	db, err := s.openDB(ctx)
 	if err != nil {
@@ -461,12 +464,21 @@ func (s *idbStore) ClearAll(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for _, name := range []string{storeFiles, storeFolders, storeMeta} {
+	for _, name := range []string{storeFiles, storeFolders} {
 		os, err := tx.ObjectStore(name)
 		if err != nil {
 			return err
 		}
 		if _, err := os.Clear(); err != nil {
+			return err
+		}
+	}
+	metaOS, err := tx.ObjectStore(storeMeta)
+	if err != nil {
+		return err
+	}
+	for _, k := range syncstate.ClearAllMetaKeys {
+		if _, err := metaOS.Delete(js.ValueOf(k)); err != nil {
 			return err
 		}
 	}

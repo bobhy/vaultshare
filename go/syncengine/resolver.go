@@ -18,11 +18,45 @@ import (
 
 var errLocalChangedDuringPull = errors.New("syncengine: local file changed during Drive download")
 
+// errSyncRootTrashed blocks uploads while the Drive sync folder is in the Drive trash.
+var errSyncRootTrashed = errors.New("the VaultShare folder in Google Drive is in the Drive trash; restore it in Google Drive to resume uploads")
+
+// localSnapshot is the local file as the resolver last saw it: absent, or present
+// with these hashes. A pull overwrites the local file only while it still matches.
+type localSnapshot struct {
+	present bool
+	sha     string
+	md5     string
+}
+
+// pullOptions configures pullDriveFile.
 type pullOptions struct {
-	isNew          bool
-	forceOverwrite bool
-	expectLocalSHA string
-	expectLocalMD5 string
+	// isNew marks the first download of a file the vault doesn't have yet (logging).
+	isNew bool
+	// local is what the local file must still be, after the editor flushes, for the
+	// download to be written. Every pull checks it, including resolutions that
+	// deliberately replace local content, so keystrokes typed while the Drive
+	// version downloads are never overwritten.
+	local localSnapshot
+}
+
+// hasMissingConflict reports whether rec is flagged ConflictMissing. Such a path
+// waits for the user: the resolver never trashes it automatically on either side,
+// even if a later resolve would otherwise confirm the deletion.
+func hasMissingConflict(rec syncstate.FileRecord) bool {
+	return rec.Conflict != nil && rec.Conflict.Kind == syncstate.ConflictMissing
+}
+
+// retryIfLocalChanged turns errLocalChangedDuringPull into a high-priority retry
+// of relPath, so the next resolve sees the fresh local edit, and passes any other
+// error through.
+func (e *Engine) retryIfLocalChanged(relPath, source string, err error) error {
+	if !errors.Is(err, errLocalChangedDuringPull) {
+		return err
+	}
+	e.log(settings.LogInfo, "Local file changed during sync; retrying", relPath)
+	e.queue.Enqueue(relPath, PriorityHigh, source, e.now(), 0)
+	return nil
 }
 
 func (e *Engine) resolvePath(ctx context.Context, relPath string) error {
@@ -45,6 +79,7 @@ func (e *Engine) resolvePathLocked(ctx context.Context, relPath string) error {
 	}
 
 	// Phase 1: Parallel metadata gather (zero open-file lock).
+	checkStarted := e.now()
 	var (
 		localStat  LocalStat
 		localFound bool
@@ -60,7 +95,7 @@ func (e *Engine) resolvePathLocked(ctx context.Context, relPath string) error {
 	}()
 	go func() {
 		defer wg.Done()
-		driveFiles, driveErr = e.findDriveFilesAtPath(ctx, rootID, relPath)
+		driveFiles, driveErr = e.liveDriveFilesAtPath(ctx, rootID, relPath)
 	}()
 	wg.Wait()
 
@@ -68,13 +103,15 @@ func (e *Engine) resolvePathLocked(ctx context.Context, relPath string) error {
 		return localErr
 	}
 	if driveErr != nil {
-		e.handleIOError(driveErr, "FindByPath "+relPath)
 		return driveErr
 	}
 
 	rec, hasRec := e.cache.GetFile(relPath)
 	if !hasRec {
 		rec = syncstate.FileRecord{Path: relPath}
+	}
+	if localFound {
+		e.clearInSessionDeleteBefore(relPath, checkStarted)
 	}
 
 	// Fast-path exit when both sides match LastSynced (including unchanged
@@ -121,9 +158,16 @@ func (e *Engine) resolvePathLocked(ctx context.Context, relPath string) error {
 
 	// Case 1: Absent on both sides -> clean up stale record.
 	if !localFound && len(driveFiles) == 0 {
-		if hasRec {
-			return e.cache.DeleteFile(ctx, relPath)
+		e.consumeInSessionDelete(relPath)
+		if !hasRec {
+			return nil
 		}
+		if err := e.cache.DeleteFile(ctx, relPath); err != nil {
+			return err
+		}
+		// This may have been the last record in a deleted folder.
+		dir, _ := splitParentAndName(relPath)
+		e.enqueueFolderTrashCheck(dir, "stale-record-parent")
 		return nil
 	}
 
@@ -132,15 +176,18 @@ func (e *Engine) resolvePathLocked(ctx context.Context, relPath string) error {
 		if rec.LastSynced == nil {
 			return e.pushNewLocalFile(ctx, rootID, relPath, localStat, localData, localSHA, localMD5)
 		}
-		// Previously synced Drive file is missing: verify whether Drive trashed it or local was also edited.
+		// The previously synced Drive file is no longer at this path. A trash (the
+		// file's own trashed flag, which includes a trashed parent, even the sync
+		// folder itself) is trusted and mirrored; a Drive 404 never is.
 		localChanged := !localMatchesBaseline(localStat, localSHA, localMD5, rec.LastSynced)
-		driveTrashed, trashErr := e.isDriveFileTrashed(ctx, rec.LastSynced.DriveFileID)
-		if trashErr != nil {
-			e.handleIOError(trashErr, "check Drive trash "+relPath)
-			return trashErr
+		fate, lastMeta, fateErr := e.driveFileFate(ctx, rec.LastSynced.DriveFileID)
+		if fateErr != nil {
+			e.handleIOError(fateErr, "check Drive trash "+relPath)
+			return fateErr
 		}
-		if driveTrashed && !localChanged {
-			if err := e.vault.Trash(ctx, relPath); err != nil {
+		held := hasMissingConflict(rec)
+		if fate == driveFateTrashed && !localChanged && !held {
+			if err := e.trashLocal(ctx, relPath); err != nil {
 				return err
 			}
 			_ = e.cache.DeleteFile(ctx, relPath)
@@ -148,7 +195,25 @@ func (e *Engine) resolvePathLocked(ctx context.Context, relPath string) error {
 			e.log(settings.LogInfo, "Mirrored Drive trash locally", relPath)
 			return nil
 		}
-		return e.flagMissingConflict(ctx, &rec, &localStat, localSHA, localMD5, nil, "Drive file missing or modify-vs-delete conflict")
+		var candidates []syncstate.DriveVersionState
+		var summary string
+		switch fate {
+		case driveFateTrashed:
+			// Offer the trashed Drive version so the user can restore it.
+			trashed := driveFileToState(lastMeta)
+			trashed.Trashed = true
+			candidates = []syncstate.DriveVersionState{trashed}
+			if localChanged {
+				summary = "Drive copy was trashed after a local edit"
+			} else {
+				summary = "Drive copy was trashed; deletion held for review"
+			}
+		case driveFateMissing:
+			summary = "Drive file not found: it was permanently deleted, access was lost, or a different Google account is signed in"
+		default:
+			summary = "Drive file is no longer at this path"
+		}
+		return e.flagMissingConflict(ctx, &rec, &localStat, localSHA, localMD5, candidates, summary)
 	}
 
 	// Case 3: Only Drive exists (1 or N versions).
@@ -161,28 +226,29 @@ func (e *Engine) resolvePathLocked(ctx context.Context, relPath string) error {
 			return e.resolveConflictVersions(ctx, rootID, relPath, &rec, false, LocalStat{}, nil, "", "", driveFiles)
 		}
 		driveChanged := len(driveFiles) > 1 || !driveMatchesBaseline(driveFiles[0], rec.LastSynced)
-		localConfirmedTrash := e.consumeInSessionDelete(relPath)
-		if !localConfirmedTrash {
-			inTrash, err := e.vault.ExistsInTrash(ctx, relPath, rec.LastSynced.Size)
-			if err == nil && inTrash {
-				localConfirmedTrash = true
-			}
-		}
-		if localConfirmedTrash && !driveChanged {
+		// Peeks at the delete mark rather than consuming it: if the Drive trash
+		// below fails, the retry still needs this confirmation.
+		localConfirmedTrash := e.localDeleteConfirmed(ctx, relPath, rec.LastSynced.Size)
+		if localConfirmedTrash && !driveChanged && !hasMissingConflict(rec) {
 			e.recordDriveEcho(driveFiles[0].ID, "")
 			if err := e.drive.TrashFile(ctx, driveFiles[0].ID); err != nil {
 				e.handleIOError(err, "TrashFile "+relPath)
 				return err
 			}
+			e.consumeInSessionDelete(relPath)
 			_ = e.cache.DeleteFile(ctx, relPath)
 			e.metrics.IncResolution(func(c *settings.ResolutionCounters) { c.Trashed++ })
 			e.log(settings.LogInfo, "Mirrored local trash to Drive", relPath)
-			if parentDir, _ := splitParentAndName(relPath); parentDir != "" {
-				e.trashDriveFolderIfEmpty(ctx, parentDir)
-			}
+			parentDir, _ := splitParentAndName(relPath)
+			e.enqueueFolderTrashCheck(parentDir, "trash-empty-parent")
 			return nil
 		}
-		return e.flagMissingConflict(ctx, &rec, nil, "", "", driveStates, "Local file missing or modify-vs-delete conflict")
+		summary := "Local file missing or modify-vs-delete conflict"
+		if localConfirmedTrash && !driveChanged {
+			summary = "Local file was deleted; deletion held for review"
+		}
+		e.consumeInSessionDelete(relPath)
+		return e.flagMissingConflict(ctx, &rec, nil, "", "", driveStates, summary)
 	}
 
 	// Case 4: Both sides exist. Check if all versions are identical.
@@ -196,78 +262,125 @@ func (e *Engine) resolvePathLocked(ctx context.Context, relPath string) error {
 		driveChanged := !driveMatchesBaseline(driveFiles[0], rec.LastSynced)
 		switch {
 		case localChanged && !driveChanged:
-			return e.pushExistingLocalFile(ctx, relPath, driveFiles[0].ID, driveFiles[0].HeadRevisionID, localStat, localData, localSHA, localMD5)
+			_, err := e.pushExistingLocalFile(ctx, relPath, driveFiles[0].ID, driveFiles[0].HeadRevisionID, localStat, localData, localSHA, localMD5)
+			return err
 		case !localChanged && driveChanged:
 			err := e.pullDriveFile(ctx, relPath, driveFiles[0], pullOptions{
-				isNew:          false,
-				forceOverwrite: false,
-				expectLocalSHA: localSHA,
-				expectLocalMD5: localMD5,
+				local: localSnapshot{present: true, sha: localSHA, md5: localMD5},
 			})
-			if errors.Is(err, errLocalChangedDuringPull) {
-				e.log(settings.LogInfo, "Local file changed during Drive download; retrying merge", relPath)
-				e.queue.Enqueue(relPath, PriorityHigh, "pull-retry", e.now(), 0)
-				return nil
-			}
-			return err
+			return e.retryIfLocalChanged(relPath, "pull-retry", err)
 		}
 	}
 
 	return e.resolveConflictVersions(ctx, rootID, relPath, &rec, true, localStat, localData, localSHA, localMD5, driveFiles)
 }
 
+// parentIDsForDir returns the Drive folder IDs a file in vault folder dir can live
+// in: the sync root for the vault root, else every cached non-trashed folder at dir.
+func (e *Engine) parentIDsForDir(rootID, dir string) []string {
+	if dir == "" {
+		return []string{rootID}
+	}
+	var parentIDs []string
+	for _, f := range e.cache.GetFoldersByPath(dir) {
+		if !f.Trashed {
+			parentIDs = append(parentIDs, f.DriveFolderID)
+		}
+	}
+	return parentIDs
+}
+
 func (e *Engine) findDriveFilesAtPath(ctx context.Context, rootID, relPath string) ([]gdrive.DriveFile, error) {
 	dir, name := splitParentAndName(relPath)
-	var parentIDs []string
-	if dir == "" {
-		parentIDs = []string{rootID}
-	} else {
-		folders := e.cache.GetFoldersByPath(dir)
-		for _, f := range folders {
-			if !f.Trashed {
-				parentIDs = append(parentIDs, f.DriveFolderID)
-			}
-		}
-		if len(parentIDs) == 0 {
-			return nil, nil
-		}
+	parentIDs := e.parentIDsForDir(rootID, dir)
+	if len(parentIDs) == 0 {
+		return nil, nil
 	}
 	return e.drive.FindInParents(ctx, parentIDs, name)
 }
 
-func (e *Engine) isDriveFileTrashed(ctx context.Context, driveFileID string) (bool, error) {
+// liveDriveFilesAtPath is findDriveFilesAtPath that also reports a lookup error
+// through handleIOError.
+func (e *Engine) liveDriveFilesAtPath(ctx context.Context, rootID, relPath string) ([]gdrive.DriveFile, error) {
+	files, err := e.findDriveFilesAtPath(ctx, rootID, relPath)
+	if err != nil {
+		e.handleIOError(err, "FindByPath "+relPath)
+	}
+	return files, err
+}
+
+// isLiveAtPath reports, from meta alone, whether a Drive file is a live (not
+// trashed) copy of relPath: right name, inside one of the path's folders. Use it
+// instead of a search right after changing a file, since search results can lag.
+func (e *Engine) isLiveAtPath(meta gdrive.DriveFile, rootID, relPath string) bool {
+	dir, name := splitParentAndName(relPath)
+	return !meta.Trashed && meta.Name == name && slices.Contains(e.parentIDsForDir(rootID, dir), meta.FirstParent())
+}
+
+// driveFate classifies what happened to a previously synced Drive file that is no
+// longer at its path.
+type driveFate int
+
+const (
+	// driveFateLive means the file exists and isn't trashed (it may have moved).
+	driveFateLive driveFate = iota
+	// driveFateTrashed means Drive reports the file trashed (its flag includes
+	// trash inherited from a parent folder), which confirms a deletion.
+	driveFateTrashed
+	// driveFateMissing means Drive can't see the file or an ancestor folder: it was
+	// purged, access was lost, or a different account is signed in. This is never
+	// treated as a confirmed deletion.
+	driveFateMissing
+)
+
+// driveFileFate looks up driveFileID; meta is its metadata whenever Drive can see
+// it. Only the file's own trashed flag confirms a trash: Drive sets it for trash
+// inherited from any parent, so an ancestor marked trashed in the cache while the
+// file isn't can only be stale. The ancestor walk only detects an ancestor Drive
+// can no longer see.
+func (e *Engine) driveFileFate(ctx context.Context, driveFileID string) (fate driveFate, meta gdrive.DriveFile, err error) {
 	if driveFileID == "" {
-		return false, nil
+		return driveFateMissing, gdrive.DriveFile{}, nil
 	}
 	meta, found, err := e.drive.GetFileMeta(ctx, driveFileID)
 	if err != nil {
-		return false, err
+		return driveFateLive, gdrive.DriveFile{}, err
 	}
-	if !found || meta.Trashed {
-		return true, nil
+	if !found {
+		return driveFateMissing, gdrive.DriveFile{}, nil
+	}
+	if meta.Trashed {
+		return driveFateTrashed, meta, nil
 	}
 	rootID := e.cache.SyncRoot().RootFolderID
 	parentID := meta.FirstParent()
 	for hops := 0; hops < 64 && parentID != "" && parentID != rootID; hops++ {
-		if fld, ok := e.cache.GetFolder(parentID); ok {
-			if fld.Trashed {
-				return true, nil
-			}
-			if fld.ParentID != "" {
-				parentID = fld.ParentID
-				continue
-			}
+		if fld, ok := e.cache.GetFolder(parentID); ok && fld.ParentID != "" {
+			parentID = fld.ParentID
+			continue
 		}
 		pm, pFound, pErr := e.drive.GetFileMeta(ctx, parentID)
 		if pErr != nil {
-			return false, pErr
+			return driveFateLive, meta, pErr
 		}
-		if !pFound || pm.Trashed {
-			return true, nil
+		if !pFound {
+			return driveFateMissing, meta, nil
 		}
 		parentID = pm.FirstParent()
 	}
-	return false, nil
+	return driveFateLive, meta, nil
+}
+
+// localDeleteConfirmed reports whether a trash signal confirms that the local
+// copy of relPath was deleted: an in-session delete mark (peeked, not consumed) or
+// a copy in Obsidian's trash of the synced size. The resolver and the
+// mass-deletion guard share it, so they agree on what counts as a trash.
+func (e *Engine) localDeleteConfirmed(ctx context.Context, relPath string, size int64) bool {
+	if e.hasInSessionDelete(relPath) {
+		return true
+	}
+	inTrash, err := e.vault.ExistsInTrash(ctx, relPath, size)
+	return err == nil && inTrash
 }
 
 func (e *Engine) pushNewLocalFile(
@@ -277,6 +390,15 @@ func (e *Engine) pushNewLocalFile(
 	data []byte,
 	shaHex, md5Hex string,
 ) error {
+	// Ask Drive each time rather than trust a cached flag: a file created inside a
+	// trashed sync folder is itself trashed, and the next resolve would then
+	// delete the local copy. A missing folder pauses sync instead.
+	switch state, err := e.checkSyncRoot(ctx); {
+	case err != nil:
+		return err
+	case state == syncRootIsTrashed:
+		return errSyncRootTrashed
+	}
 	dir, name := splitParentAndName(relPath)
 	parentID := rootID
 	if dir != "" {
@@ -304,23 +426,27 @@ func (e *Engine) pushNewLocalFile(
 	return e.saveSyncedRecord(ctx, relPath, st, data, shaHex, md5Hex, created)
 }
 
+// pushExistingLocalFile uploads local content into driveFileID. When
+// expectedHeadRev is set and the Drive file has moved on, vanished, or been
+// trashed, it re-enqueues the path instead and reports pushed=false, so callers
+// skip follow-up steps such as trashing duplicates.
 func (e *Engine) pushExistingLocalFile(
 	ctx context.Context,
 	relPath, driveFileID, expectedHeadRev string,
 	st LocalStat,
 	data []byte,
 	shaHex, md5Hex string,
-) error {
+) (pushed bool, err error) {
 	if expectedHeadRev != "" {
 		meta, found, metaErr := e.drive.GetFileMeta(ctx, driveFileID)
 		if metaErr != nil {
 			e.handleIOError(metaErr, "GetFileMeta pre-upload "+relPath)
-			return metaErr
+			return false, metaErr
 		}
 		if !found || meta.Trashed || (meta.HeadRevisionID != "" && meta.HeadRevisionID != expectedHeadRev) {
 			e.log(settings.LogInfo, "Drive file changed before upload; retrying sync", relPath)
 			e.queue.Enqueue(relPath, PriorityHigh, "push-retry", e.now(), 0)
-			return nil
+			return false, nil
 		}
 	}
 
@@ -329,26 +455,23 @@ func (e *Engine) pushExistingLocalFile(
 	updated, err := e.drive.UpdateFile(ctx, driveFileID, mimeType, st.MTimeMs, data)
 	if err != nil {
 		e.handleIOError(err, "UpdateFile "+relPath)
-		return err
+		return false, err
 	}
 	e.recordDriveEcho(updated.ID, md5Hex)
 	e.metrics.IncResolution(func(c *settings.ResolutionCounters) { c.Pushed++ })
 	e.log(settings.LogInfo, "Pushed local edit to Drive", relPath)
-	return e.saveSyncedRecord(ctx, relPath, st, data, shaHex, md5Hex, updated)
+	return true, e.saveSyncedRecord(ctx, relPath, st, data, shaHex, md5Hex, updated)
 }
 
 func (e *Engine) pullNewDriveFile(ctx context.Context, relPath string, df gdrive.DriveFile) error {
 	err := e.pullDriveFile(ctx, relPath, df, pullOptions{isNew: true})
-	if errors.Is(err, errLocalChangedDuringPull) {
-		e.log(settings.LogInfo, "Local file appeared during Drive download; retrying sync", relPath)
-		e.queue.Enqueue(relPath, PriorityHigh, "pull-retry", e.now(), 0)
-		return nil
-	}
-	return err
+	return e.retryIfLocalChanged(relPath, "pull-retry", err)
 }
 
-func (e *Engine) pullExistingDriveFile(ctx context.Context, relPath string, df gdrive.DriveFile) error {
-	return e.pullDriveFile(ctx, relPath, df, pullOptions{isNew: false, forceOverwrite: true})
+// pullExistingDriveFile replaces the local file with df's content, provided the
+// local file still matches local (what the resolver classified).
+func (e *Engine) pullExistingDriveFile(ctx context.Context, relPath string, df gdrive.DriveFile, local localSnapshot) error {
+	return e.pullDriveFile(ctx, relPath, df, pullOptions{local: local})
 }
 
 func (e *Engine) pullDriveFile(ctx context.Context, relPath string, df gdrive.DriveFile, opts pullOptions) error {
@@ -363,18 +486,20 @@ func (e *Engine) pullDriveFile(ctx context.Context, relPath string, df gdrive.Dr
 	var newStat LocalStat
 	err = e.vault.WithOpenFileLock(ctx, relPath, func(lockCtx context.Context) error {
 		// Re-verify local file state AFTER flushing the open editor buffer so
-		// keystrokes typed during DownloadFile are never silently overwritten.
-		if !opts.forceOverwrite {
-			curBytes, _, readErr := e.vault.ReadBytes(lockCtx, relPath)
-			if opts.isNew {
-				if readErr == nil {
-					return errLocalChangedDuringPull
-				}
-			} else if readErr == nil {
-				curSHA, curMD5 := computeHashes(curBytes)
-				if !hashesMatch(curSHA, curMD5, opts.expectLocalSHA, opts.expectLocalMD5) {
-					return errLocalChangedDuringPull
-				}
+		// keystrokes typed during DownloadFile are never silently overwritten,
+		// and a file deleted meanwhile isn't recreated.
+		curBytes, _, readErr := e.vault.ReadBytes(lockCtx, relPath)
+		switch {
+		case !opts.local.present:
+			if readErr == nil {
+				return errLocalChangedDuringPull
+			}
+		case readErr != nil:
+			return errLocalChangedDuringPull
+		default:
+			curSHA, curMD5 := computeHashes(curBytes)
+			if !hashesMatch(curSHA, curMD5, opts.local.sha, opts.local.md5) {
+				return errLocalChangedDuringPull
 			}
 		}
 
@@ -426,7 +551,7 @@ func (e *Engine) resolveConflictVersions(
 			if cfg.DisableTextMerge || !merge.IsTextMergePath(relPath) {
 				continue
 			}
-			handled, err := e.tryMergeConflict(ctx, rootID, relPath, rec, hasLocal, localStat, localData, driveFiles)
+			handled, err := e.tryMergeConflict(ctx, rootID, relPath, rec, hasLocal, driveFiles)
 			if err != nil {
 				return err
 			}
@@ -449,8 +574,9 @@ func (e *Engine) resolveConflictVersions(
 			if len(driveFiles) != 1 {
 				continue
 			}
-			if err := e.pullExistingDriveFile(ctx, relPath, driveFiles[0]); err != nil {
-				return err
+			local := localSnapshot{present: hasLocal, sha: localSHA, md5: localMD5}
+			if err := e.pullExistingDriveFile(ctx, relPath, driveFiles[0], local); err != nil {
+				return e.retryIfLocalChanged(relPath, "pull-retry", err)
 			}
 			e.metrics.IncResolution(func(c *settings.ResolutionCounters) { c.KeptDrive++ })
 			return nil
@@ -462,13 +588,14 @@ func (e *Engine) resolveConflictVersions(
 	return e.flagVersionsConflict(ctx, rec, hasLocal, localStat, localSHA, localMD5, driveFiles)
 }
 
+// tryMergeConflict runs the Merge rule. The local side is read fresh inside the
+// open-file lock rather than taken from classification, so hasLocal only says
+// whether a local file is expected to exist.
 func (e *Engine) tryMergeConflict(
 	ctx context.Context,
 	rootID, relPath string,
 	rec *syncstate.FileRecord,
 	hasLocal bool,
-	localStat LocalStat,
-	localData []byte,
 	driveFiles []gdrive.DriveFile,
 ) (bool, error) {
 	style := merge.StyleForPath(relPath)
@@ -504,12 +631,16 @@ func (e *Engine) tryMergeConflict(
 	var postWriteStat LocalStat
 
 	err := e.vault.WithOpenFileLock(ctx, relPath, func(lockCtx context.Context) error {
-		curLocal := string(localData)
-		if hasLocal {
-			freshBytes, _, readErr := e.vault.ReadBytes(lockCtx, relPath)
-			if readErr == nil {
-				curLocal = string(freshBytes)
-			}
+		// Re-read after the editor flush so the merge includes the latest keystrokes,
+		// and re-resolve if the file vanished or appeared during the downloads.
+		curLocal := ""
+		freshBytes, freshStat, readErr := e.vault.ReadBytes(lockCtx, relPath)
+		switch {
+		case hasLocal && readErr != nil, !hasLocal && readErr == nil:
+			return errLocalChangedDuringPull
+		case hasLocal:
+			curLocal = string(freshBytes)
+			postWriteStat = freshStat
 		}
 
 		versions := make([]string, 0, len(driveContents)+1)
@@ -535,9 +666,11 @@ func (e *Engine) tryMergeConflict(
 			endEcho(true, mergedMD5, postWriteStat.MTimeMs)
 			return nil
 		}
-		postWriteStat = localStat
 		return nil
 	})
+	if errors.Is(err, errLocalChangedDuringPull) {
+		return true, e.retryIfLocalChanged(relPath, "merge-retry", err)
+	}
 	if err != nil {
 		return false, err
 	}
@@ -545,15 +678,16 @@ func (e *Engine) tryMergeConflict(
 		return false, nil
 	}
 
-	// Re-check primary Drive headRevisionId right before UpdateFile to avoid silent overwrite.
+	// Re-check the primary Drive file right before UpdateFile: if it moved on,
+	// vanished, or was trashed while merging, re-resolve against fresh Drive state
+	// instead of overwriting it or uploading into the trash.
 	primary := pickPrimaryDriveFile(driveFiles)
 	latestMeta, found, metaErr := e.drive.GetFileMeta(ctx, primary.ID)
 	if metaErr != nil {
 		e.handleIOError(metaErr, "GetFileMeta pre-upload "+relPath)
 		return false, metaErr
 	}
-	if found && latestMeta.HeadRevisionID != primary.HeadRevisionID {
-		// Remote moved while merging; re-enqueue so fresh remote revision merges cleanly.
+	if !found || latestMeta.Trashed || latestMeta.HeadRevisionID != primary.HeadRevisionID {
 		e.queue.Enqueue(relPath, PriorityHigh, "merge-retry", e.now(), 0)
 		return true, nil
 	}
@@ -567,12 +701,7 @@ func (e *Engine) tryMergeConflict(
 	e.recordDriveEcho(updatedDrive.ID, mergedMD5)
 
 	// Trash any extra Drive duplicates folded into the merged result.
-	for _, df := range driveFiles {
-		if df.ID != primary.ID {
-			e.recordDriveEcho(df.ID, "")
-			_ = e.drive.TrashFile(ctx, df.ID)
-		}
-	}
+	e.trashDuplicateDriveFiles(ctx, relPath, driveFiles, primary.ID)
 
 	var conflict *syncstate.ConflictState
 	if merge.HasConflictMarkersWith(mergedRes.Content, style) {
@@ -619,25 +748,17 @@ func (e *Engine) resolveByTimestamp(
 
 	if localWins {
 		primary := pickPrimaryDriveFile(driveFiles)
-		if err := e.pushExistingLocalFile(ctx, relPath, primary.ID, primary.HeadRevisionID, localStat, localData, localSHA, localMD5); err != nil {
+		pushed, err := e.pushExistingLocalFile(ctx, relPath, primary.ID, primary.HeadRevisionID, localStat, localData, localSHA, localMD5)
+		if err != nil || !pushed {
 			return err
 		}
-		for _, df := range driveFiles {
-			if df.ID != primary.ID {
-				e.recordDriveEcho(df.ID, "")
-				_ = e.drive.TrashFile(ctx, df.ID)
-			}
-		}
+		e.trashDuplicateDriveFiles(ctx, relPath, driveFiles, primary.ID)
 	} else {
-		if err := e.pullExistingDriveFile(ctx, relPath, bestDrive); err != nil {
-			return err
+		local := localSnapshot{present: hasLocal, sha: localSHA, md5: localMD5}
+		if err := e.pullExistingDriveFile(ctx, relPath, bestDrive, local); err != nil {
+			return e.retryIfLocalChanged(relPath, "pull-retry", err)
 		}
-		for _, df := range driveFiles {
-			if df.ID != bestDrive.ID {
-				e.recordDriveEcho(df.ID, "")
-				_ = e.drive.TrashFile(ctx, df.ID)
-			}
-		}
+		e.trashDuplicateDriveFiles(ctx, relPath, driveFiles, bestDrive.ID)
 	}
 
 	e.metrics.IncResolution(func(c *settings.ResolutionCounters) {
@@ -664,15 +785,11 @@ func (e *Engine) resolveKeepLocal(
 		}
 	} else {
 		primary := pickPrimaryDriveFile(driveFiles)
-		if err := e.pushExistingLocalFile(ctx, relPath, primary.ID, primary.HeadRevisionID, localStat, localData, localSHA, localMD5); err != nil {
+		pushed, err := e.pushExistingLocalFile(ctx, relPath, primary.ID, primary.HeadRevisionID, localStat, localData, localSHA, localMD5)
+		if err != nil || !pushed {
 			return err
 		}
-		for _, df := range driveFiles {
-			if df.ID != primary.ID {
-				e.recordDriveEcho(df.ID, "")
-				_ = e.drive.TrashFile(ctx, df.ID)
-			}
-		}
+		e.trashDuplicateDriveFiles(ctx, relPath, driveFiles, primary.ID)
 	}
 	e.metrics.IncResolution(func(c *settings.ResolutionCounters) { c.KeptLocal++ })
 	return nil
@@ -697,16 +814,25 @@ func (e *Engine) flagMissingConflict(
 		rec.Local = nil
 	}
 	rec.DriveVersions = driveStates
+	// Refreshing an existing missing conflict keeps when it was first detected and
+	// isn't counted as a new manual flag.
+	alreadyFlagged := hasMissingConflict(*rec)
+	detectedAt := e.now().UnixMilli()
+	if alreadyFlagged {
+		detectedAt = rec.Conflict.DetectedAtMs
+	}
 	rec.Conflict = &syncstate.ConflictState{
 		Kind:         syncstate.ConflictMissing,
-		DetectedAtMs: e.now().UnixMilli(),
+		DetectedAtMs: detectedAt,
 		Summary:      summary,
 	}
 	rec.UpdatedAtMs = e.now().UnixMilli()
 	if err := e.cache.PutFile(ctx, *rec); err != nil {
 		return err
 	}
-	e.metrics.IncResolution(func(c *settings.ResolutionCounters) { c.ManualFlagged++ })
+	if !alreadyFlagged {
+		e.metrics.IncResolution(func(c *settings.ResolutionCounters) { c.ManualFlagged++ })
+	}
 	e.emitGlobalStatusIfChanged()
 	return nil
 }

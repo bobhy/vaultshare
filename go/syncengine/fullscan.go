@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sort"
 
 	"vaultshare/go/gdrive"
@@ -25,7 +26,7 @@ type scanFolderItem struct {
 // discrepancy warnings; resolvePath (holding the exclusive per-path lock with
 // fresh Vault, Drive, and Cache state) is the sole authority for file judgments.
 func (e *Engine) runFullScan(ctx context.Context) error {
-	if e.IsPaused() || e.NeedsLogin() {
+	if e.syncBlocked() {
 		return nil
 	}
 
@@ -44,6 +45,9 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 		e.emitGlobalStatusIfChanged()
 	}()
 
+	// Re-check the sync-root folder with Drive on every scan (one call): a trashed or
+	// missing root may not have produced a change entry of its own.
+	e.syncRootVerified.Store(false)
 	rootID, err := e.ensureSyncRootID(ctx)
 	if err != nil {
 		e.handleIOError(err, "EnsureSyncRoot")
@@ -84,12 +88,24 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 	seenDrivePaths := make(map[string]bool, len(localPaths))
 	stack := []scanFolderItem{{folderID: rootID, relDir: ""}}
 	visitedFolders := make(map[string]bool)
+	// Synced files found gone locally are held back until the walk ends so the
+	// mass-deletion guard can count them. If the walk stops early, they're queued
+	// anyway (individually; each resolves as a trusted trash or a missing file).
+	var goneLocally []string
+	goneLocallyQueued := false
+	defer func() {
+		if !goneLocallyQueued {
+			for _, relPath := range goneLocally {
+				e.queue.Enqueue(relPath, PriorityBulk, "fullscan", e.now(), 0)
+			}
+		}
+	}()
 
 	for len(stack) > 0 {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if e.IsPaused() || e.NeedsLogin() {
+		if e.syncBlocked() {
 			e.log(settings.LogInfo, "Full Scan paused before completion", "")
 			return nil
 		}
@@ -111,7 +127,7 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 			return err
 		}
 
-		e.processScanFiles(ctx, cur, childFiles, cfgDir, localPaths, seenDrivePaths, &scanned, &totalEstimate)
+		e.processScanFiles(ctx, cur, childFiles, cfgDir, localPaths, seenDrivePaths, &goneLocally, &scanned, &totalEstimate)
 		e.metrics.UpdateFullScan(scanned, totalEstimate, e.now())
 	}
 
@@ -125,11 +141,31 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 	rand.Shuffle(len(localOnly), func(i, j int) {
 		localOnly[i], localOnly[j] = localOnly[j], localOnly[i]
 	})
+
+	// Synced files gone on either side go past the mass-deletion guard before any
+	// is dispatched.
+	gone := slices.Clone(goneLocally)
+	for _, relPath := range localOnly {
+		if rec, ok := e.cache.GetFile(relPath); ok && isGuardCandidate(rec) {
+			gone = append(gone, relPath)
+		}
+	}
+	enqueueNow := goneLocally
+	if e.guardMassMissing(ctx, guardSourceFullScan, gone) {
+		// The guard paused the engine, which stops the loop below early; queue every
+		// candidate now so its conflict is refreshed after Resume sync.
+		enqueueNow = gone
+	}
+	for _, relPath := range enqueueNow {
+		e.queue.Enqueue(relPath, PriorityBulk, "fullscan", e.now(), 0)
+	}
+	goneLocallyQueued = true
+
 	for _, relPath := range localOnly {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if e.IsPaused() || e.NeedsLogin() {
+		if e.syncBlocked() {
 			e.log(settings.LogInfo, "Full Scan paused before completion", "")
 			return nil
 		}
@@ -227,6 +263,7 @@ func (e *Engine) processScanFiles(
 	cfgDir string,
 	localPaths map[string]bool,
 	seenDrivePaths map[string]bool,
+	goneLocally *[]string,
 	scanned *int,
 	totalEstimate *int,
 ) {
@@ -271,6 +308,10 @@ func (e *Engine) processScanFiles(
 		rec, hasRec := e.cache.GetFile(relPath)
 		localStat, localFound, statErr := e.vault.Stat(ctx, relPath)
 		if statErr != nil {
+			continue
+		}
+		if !localFound && hasRec && isGuardCandidate(rec) {
+			*goneLocally = append(*goneLocally, relPath)
 			continue
 		}
 

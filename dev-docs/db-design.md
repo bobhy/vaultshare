@@ -124,9 +124,10 @@ type FolderRecord struct {
 | `"engineState"` | `EngineStateMeta` | `Paused bool` — persisted across restarts; if `true` on load, show persistent Notice (`duration = 0`) |
 | `"clientId"` | `ClientIDMeta` | `ID string` — per-vault UUID for diagnostics/logging |
 | `"fullScan"` | `FullScanMeta` | `Initialized bool`, `LastStartedAtMs`, `LastCompletedAtMs` |
+| `"driveAccount"` | `DriveAccountMeta` | `PermissionID string` — Google account the sync state belongs to; a login with another account resets the sync scope. `CheckPending bool` — set before a new login's token is saved, cleared once its account is confirmed; while set, sync stays blocked, even across restarts. Kept by both `ResetSyncScope` and `ClearAll` (in the same write), since the token outlives them; see `syncstate.ResetSyncScopeMetaKeys` / `ClearAllMetaKeys` |
 
 - **`syncRootFolder` change handling**: When `settings.syncRootFolder` differs from `meta["syncRoot"].RootFolderName`, confirm with the user,
-  clear `files`, `folders`, and `changeToken` (preserving `clientId` and `engineState`), resolve/create the new `RootFolderID`, capture a fresh
+  clear `files`, `folders`, and `changeToken` (preserving `clientId`, `engineState`, and `driveAccount`), resolve/create the new `RootFolderID`, capture a fresh
   `GetStartPageToken()`, and run `Full Scan`.
 
 ## 4. Crash-Safety & Recovery Invariants (No `pending_tasks` Store)
@@ -176,4 +177,4 @@ Run a shared behavioral test suite against `MemoryStore` + `Cache` covering:
 - Duplicate-named Drive folders stored at the same `Path` in `foldersByPath` without overwriting each other.
 - Subtree path updates via `PutFolders` + `MigrateFilePath` on folder rename/move.
 - `conflictPaths` secondary index consistency across setting/clearing `FileRecord.Conflict`.
-- Meta persistence round-trip for all 5 keys (`syncRoot`, `changeToken`, `engineState`, `clientId`, `fullScan`).
+- Meta persistence round-trip for all 6 keys (`syncRoot`, `changeToken`, `engineState`, `clientId`, `fullScan`, `driveAccount`).

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"path"
 	"slices"
 	"sort"
 	"strconv"
@@ -126,26 +127,59 @@ func (v *fakeVault) Rename(_ context.Context, oldPath, newPath string) error {
 	return nil
 }
 
+// Trash mimics Obsidian's .trash folder, which is flat: a trashed file keeps only
+// its basename, and a name collision gets a " N" suffix before the extension.
 func (v *fakeVault) Trash(_ context.Context, relPath string) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	p := normalizeRelPath(relPath)
 	if e, ok := v.files[p]; ok {
-		v.trashed[p] = e
+		v.trashed[flatTrashName(v.trashed, path.Base(p))] = e
 		delete(v.files, p)
 	}
 	return nil
 }
 
+// flatTrashName returns base, or base with the first free " N" suffix when
+// trashed already holds that name.
+func flatTrashName(trashed map[string]fakeFileEntry, base string) string {
+	if _, taken := trashed[base]; !taken {
+		return base
+	}
+	ext := path.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	for n := 1; ; n++ {
+		name := fmt.Sprintf("%s %d%s", stem, n, ext)
+		if _, taken := trashed[name]; !taken {
+			return name
+		}
+	}
+}
+
+// ExistsInTrash matches a flat trash the way the real vault port must: by basename,
+// allowing a " N" collision suffix, and by size.
 func (v *fakeVault) ExistsInTrash(_ context.Context, relPath string, size int64) (bool, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	p := normalizeRelPath(relPath)
-	e, ok := v.trashed[p]
-	if !ok {
-		return false, nil
+	base := path.Base(normalizeRelPath(relPath))
+	ext := path.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	for name, e := range v.trashed {
+		if name != base {
+			mid, ok := strings.CutPrefix(name, stem+" ")
+			if !ok {
+				continue
+			}
+			mid, ok = strings.CutSuffix(mid, ext)
+			if _, err := strconv.Atoi(mid); !ok || err != nil {
+				continue
+			}
+		}
+		if size < 0 || int64(len(e.data)) == size {
+			return true, nil
+		}
 	}
-	return size < 0 || int64(len(e.data)) == size, nil
+	return false, nil
 }
 
 func (v *fakeVault) WithOpenFileLock(ctx context.Context, _ string, fn func(context.Context) error) error {
@@ -159,21 +193,28 @@ type fakeDriveNode struct {
 }
 
 type fakeDrive struct {
-	mu               sync.Mutex
-	nextID           int
-	nextRev          int
-	rootID           string
-	vaultShareID     string
-	nodes            map[string]*fakeDriveNode
-	startPageToken   string
-	changes          []gdrive.ChangeItem
-	newStartToken    string
-	failDownloadID   string
-	beforeCreateHook func()
-	beforeUpdateHook func(fileID string)
-	onListChildren   func(folderID string)
-	onDownloadFile   func(fileID string)
-	onGetFileMeta    func(fileID string)
+	mu             sync.Mutex
+	nextID         int
+	nextRev        int
+	rootID         string
+	vaultShareID   string
+	nodes          map[string]*fakeDriveNode
+	startPageToken string
+	changes        []gdrive.ChangeItem
+	newStartToken  string
+	failDownloadID string
+	// failListChildrenID makes ListChildren fail for that folder.
+	failListChildrenID string
+	failTrashID        string
+	accountID          string
+	accountErr         error
+	onAccountID        func()
+	onFindInParents    func()
+	beforeCreateHook   func()
+	beforeUpdateHook   func(fileID string)
+	onListChildren     func(folderID string)
+	onDownloadFile     func(fileID string)
+	onGetFileMeta      func(fileID string)
 }
 
 func newFakeDrive() *fakeDrive {
@@ -185,6 +226,7 @@ func newFakeDrive() *fakeDrive {
 		nodes:          make(map[string]*fakeDriveNode),
 		startPageToken: "tok-1",
 		newStartToken:  "tok-2",
+		accountID:      "acct-1",
 	}
 	d.nodes[d.vaultShareID] = &fakeDriveNode{
 		file: gdrive.DriveFile{ID: d.vaultShareID, Name: "VaultShare", MimeType: gdrive.FolderMimeType},
@@ -281,6 +323,9 @@ func (d *fakeDrive) ListChildren(_ context.Context, folderID string) ([]gdrive.D
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.failListChildrenID != "" && d.failListChildrenID == folderID {
+		return nil, nil, errors.New("injected ListChildren error")
+	}
 	var folders, files []gdrive.DriveFile
 	for _, n := range d.nodes {
 		if n.file.Trashed || !slices.Contains(n.file.Parents, folderID) {
@@ -298,6 +343,9 @@ func (d *fakeDrive) ListChildren(_ context.Context, folderID string) ([]gdrive.D
 }
 
 func (d *fakeDrive) FindInParents(_ context.Context, parentIDs []string, name string) ([]gdrive.DriveFile, error) {
+	if d.onFindInParents != nil {
+		d.onFindInParents()
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	var out []gdrive.DriveFile
@@ -416,10 +464,55 @@ func (d *fakeDrive) MoveRenameFile(_ context.Context, fileID, newParentID, _, ne
 func (d *fakeDrive) TrashFile(_ context.Context, fileID string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if n, ok := d.nodes[fileID]; ok {
-		n.file.Trashed = true
+	if d.failTrashID != "" && d.failTrashID == fileID {
+		return errors.New("injected trash error")
 	}
+	if _, ok := d.nodes[fileID]; !ok {
+		return &gdrive.APIError{StatusCode: 404, Message: "File not found: " + fileID}
+	}
+	d.setTrashedLocked(fileID, true)
 	return nil
+}
+
+// setTrashedLocked sets the trashed flag on id and, as Drive does for a folder,
+// on everything inside it. Caller holds d.mu.
+func (d *fakeDrive) setTrashedLocked(id string, trashed bool) {
+	n, ok := d.nodes[id]
+	if !ok {
+		return
+	}
+	n.file.Trashed = trashed
+	if n.file.MimeType != gdrive.FolderMimeType {
+		return
+	}
+	for childID, c := range d.nodes {
+		if slices.Contains(c.file.Parents, id) {
+			d.setTrashedLocked(childID, trashed)
+		}
+	}
+}
+
+func (d *fakeDrive) UntrashFile(_ context.Context, fileID string) (gdrive.DriveFile, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n, ok := d.nodes[fileID]
+	if !ok {
+		return gdrive.DriveFile{}, fmt.Errorf("drive file not found: %s", fileID)
+	}
+	d.setTrashedLocked(fileID, false)
+	return n.file, nil
+}
+
+func (d *fakeDrive) AccountID(_ context.Context) (string, error) {
+	if d.onAccountID != nil {
+		d.onAccountID()
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.accountErr != nil {
+		return "", d.accountErr
+	}
+	return d.accountID, nil
 }
 
 func (d *fakeDrive) EnsureFolderPath(_ context.Context, rootID, relDir string) (string, []syncstate.FolderRecord, error) {
@@ -484,6 +577,10 @@ func (d *fakeDrive) ListChanges(_ context.Context, _ string) (gdrive.ChangePage,
 type fakeAuth struct {
 	mu    sync.Mutex
 	token string
+	// logoutErr, when set, makes Logout fail (keeping the token).
+	logoutErr error
+	// logoutCtxErr records ctx.Err() as seen by the last Logout.
+	logoutCtxErr error
 }
 
 func (a *fakeAuth) LoadFromSecrets(_ context.Context) (bool, error) {
@@ -505,9 +602,13 @@ func (a *fakeAuth) SetRefreshToken(_ context.Context, token string) error {
 	return nil
 }
 
-func (a *fakeAuth) Logout(_ context.Context) error {
+func (a *fakeAuth) Logout(ctx context.Context) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.logoutCtxErr = ctx.Err()
+	if a.logoutErr != nil {
+		return a.logoutErr
+	}
 	a.token = ""
 	return nil
 }
@@ -534,11 +635,16 @@ func (s *fakeSink) EmitNotice(message string) {
 
 func newTestEngine(t *testing.T) (*Engine, *fakeVault, *fakeDrive, *fakeAuth, *fakeSink) {
 	t.Helper()
+	return newTestEngineWithStore(t, syncstate.NewMemoryStore())
+}
+
+// newTestEngineWithStore is newTestEngine backed by store (for fault injection).
+func newTestEngineWithStore(t *testing.T, store syncstate.Store) (*Engine, *fakeVault, *fakeDrive, *fakeAuth, *fakeSink) {
+	t.Helper()
 	v := newFakeVault()
 	d := newFakeDrive()
 	a := &fakeAuth{token: "refresh-tok"}
 	s := &fakeSink{}
-	store := syncstate.NewMemoryStore()
 	now := time.UnixMilli(1_700_000_000_000)
 	eng := NewEngine(EngineDeps{
 		Vault: v,
@@ -740,52 +846,76 @@ func TestFolderRenameAndDeleteCascades(t *testing.T) {
 	eng.Stop()
 }
 
-func TestRemoteRemovedDriveFolderDeletesLocalDescendants(t *testing.T) {
-	ctx := context.Background()
-	eng, v, d, _, _ := newTestEngine(t)
-	v.SetFile("Sub/note.md", "hi", 1_700_000_000_100)
-	fld := d.SeedFolder(d.rootID, "Sub")
-	_ = d.SeedFile(fld.ID, "note.md", "hi", 1_700_000_000_100, "rev-1")
+func TestRemoteDriveFolderTrashedOrRemoved(t *testing.T) {
+	tests := []struct {
+		name string
+		// change mutates the fake Drive and returns the change entry to report.
+		change        func(d *fakeDrive, fld gdrive.DriveFile) gdrive.ChangeItem
+		wantLocalKept bool
+	}{
+		{
+			name: "trashed Drive folder deletes local descendants",
+			change: func(d *fakeDrive, fld gdrive.DriveFile) gdrive.ChangeItem {
+				d.setTrashedLocked(fld.ID, true)
+				cp := d.nodes[fld.ID].file
+				return gdrive.ChangeItem{FileID: fld.ID, File: &cp}
+			},
+		},
+		{
+			name: "removed (purged) Drive folder flags descendants missing",
+			change: func(d *fakeDrive, fld gdrive.DriveFile) gdrive.ChangeItem {
+				for id, n := range d.nodes {
+					if id == fld.ID || slices.Contains(n.file.Parents, fld.ID) {
+						delete(d.nodes, id)
+					}
+				}
+				return gdrive.ChangeItem{FileID: fld.ID, Removed: true}
+			},
+			wantLocalKept: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			eng, v, d, _, _ := newTestEngine(t)
+			defer eng.Stop()
+			v.SetFile("Sub/note.md", "hi", 1_700_000_000_100)
+			fld := d.SeedFolder(d.rootID, "Sub")
+			_ = d.SeedFile(fld.ID, "note.md", "hi", 1_700_000_000_100, "rev-1")
 
-	if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", false); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	_ = eng.cache.PutFolders(ctx, []syncstate.FolderRecord{{
-		DriveFolderID: fld.ID,
-		ParentID:      d.rootID,
-		Name:          "Sub",
-		Path:          "Sub",
-	}})
-	if err := eng.resolvePath(ctx, "Sub/note.md"); err != nil {
-		t.Fatalf("resolvePath: %v", err)
-	}
+			if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", false); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			_ = eng.cache.PutFolders(ctx, []syncstate.FolderRecord{{
+				DriveFolderID: fld.ID,
+				ParentID:      d.rootID,
+				Name:          "Sub",
+				Path:          "Sub",
+			}})
+			if err := eng.resolvePath(ctx, "Sub/note.md"); err != nil {
+				t.Fatalf("resolvePath: %v", err)
+			}
 
-	d.mu.Lock()
-	d.nodes[fld.ID].file.Trashed = true
-	d.changes = []gdrive.ChangeItem{{FileID: fld.ID, Removed: true}}
-	d.mu.Unlock()
+			d.mu.Lock()
+			d.changes = []gdrive.ChangeItem{tc.change(d, fld)}
+			d.mu.Unlock()
 
-	if err := eng.pollDriveChangesOnce(ctx); err != nil {
-		t.Fatalf("pollDriveChangesOnce: %v", err)
-	}
-	// Process enqueued path.
-	for {
-		task, ok := eng.queue.PopNext(false)
-		if !ok {
-			break
-		}
-		err := eng.resolvePath(ctx, task.Path)
-		eng.completeBatchTask(ctx, task.Path, task.BatchIDs, err)
-		eng.queue.Finish(task.Path)
-	}
+			if err := eng.pollDriveChangesOnce(ctx); err != nil {
+				t.Fatalf("pollDriveChangesOnce: %v", err)
+			}
+			drainQueueForTest(t, ctx, eng)
 
-	if _, ok := v.GetText("Sub/note.md"); ok {
-		t.Fatalf("expected Sub/note.md trashed locally after Drive folder removal")
+			if _, ok := v.GetText("Sub/note.md"); ok != tc.wantLocalKept {
+				t.Fatalf("local note kept = %v, want %v", ok, tc.wantLocalKept)
+			}
+			if rec, _ := eng.cache.GetFile("Sub/note.md"); tc.wantLocalKept && !hasMissingConflict(rec) {
+				t.Fatalf("expected a missing conflict for the kept note, got %+v", rec.Conflict)
+			}
+			if got := eng.cache.ChangeToken().StartPageToken; got != "tok-2" {
+				t.Fatalf("expected change token committed to tok-2 after batch completion, got %q", got)
+			}
+		})
 	}
-	if got := eng.cache.ChangeToken().StartPageToken; got != "tok-2" {
-		t.Fatalf("expected change token committed to tok-2 after batch completion, got %q", got)
-	}
-	eng.Stop()
 }
 
 func TestBatchGatedChangeTokenSkipsCommitOnTaskError(t *testing.T) {
@@ -1049,7 +1179,7 @@ func drainQueueForTest(t *testing.T, ctx context.Context, eng *Engine) {
 		}
 		err := eng.executeTask(ctx, task)
 		eng.completeBatchTask(ctx, task.Path, task.BatchIDs, err)
-		eng.queue.FinishTask(task)
+		eng.finishTask(task)
 		if err != nil {
 			t.Fatalf("executeTask(%+v): %v", task, err)
 		}

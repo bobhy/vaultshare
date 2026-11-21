@@ -85,6 +85,8 @@ All requests use explicit `fields` projections. Standard file projection:
 | `UpdateFile` | `files.update` upload (`uploadType=multipart`/`resumable`) | Sets `modifiedTime` from local mtime. |
 | `MoveRenameFile` | `files.update?addParents=&removeParents=` + `name` | `parents` is not writable in the body. |
 | `TrashFile` | `files.update` body `{"trashed": true}` | Recoverable; other clients see `trashed` via `changes.list`. |
+| `UntrashFile` | `files.update` body `{"trashed": false}` | Google's documented restore. Behavior for a file trashed only via a trashed parent is undocumented, so callers check the returned `trashed` and location. |
+| `AccountID` | `about.get?fields=user(permissionId)` | `fields` is required; allowed with `drive.file`. Detects a login with a different account. |
 | `GetStartPageToken` | `changes.getStartPageToken` | |
 | `ListChanges` | `changes.list` (see below) | |
 

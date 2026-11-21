@@ -191,8 +191,17 @@ rather than skipping files, randomizing its starting place / traversal order eac
 When auditing the Sync State DB, Full Scan logs INFO messages for any unknown or newer files it finds (compared to info in Sync State DB), but
 logs WARN messages for any discrepancies it finds (e.g file on disk appears *older* than info in Sync State DB).
 
-Full Scan might have a planning phase, where it estimates the number of operations.  
-And if so, it might have "reasonability" checks and warn or require confirmation if too much work or the wrong kind of work is planned.
+Full Scan, each batch of Drive changes, and the startup check also run a "reasonability" check. Deletions visible in a trash are
+trusted and mirrored, however many there are. But if one of them finds more than 20 synced files simply missing (gone with no trace in
+either trash), the plugin pauses sync, flags each file for manual intervention, and shows a persistent notice: that many missing files
+usually means something systemic, such as a moved or unmounted vault folder, lost access in Google Drive, or files deleted permanently.
+A single missing file just becomes a conflict.
+
+The vault's own folder in Google Drive follows the same rule:
+- If it is in the Drive trash, that trash is trusted: every note in it is removed from each device too (into that device's trash), and
+  new notes aren't uploaded until the folder is restored. Restoring the folder in Google Drive within 30 days brings everything back.
+- If it can't be found at all, the plugin pauses sync with a notice. Resuming sync creates a new folder and starts fresh: nothing is
+  deleted, and files are matched again by content or uploaded again.
 
 ### conflict handling tasks 
 

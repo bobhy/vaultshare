@@ -1,7 +1,8 @@
 {
   "default": true,
   "MD009": false,
-  "MD013": false,
+  "MD013": false
+  ,
   "MD022": false,
   "MD024": false,
   "MD032": false

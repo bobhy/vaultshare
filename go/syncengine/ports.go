@@ -42,6 +42,11 @@ type DrivePort interface {
 	UpdateFile(ctx context.Context, fileID, mimeType string, mtimeMs int64, data []byte) (gdrive.DriveFile, error)
 	MoveRenameFile(ctx context.Context, fileID, newParentID, oldParentID, newName string) (gdrive.DriveFile, error)
 	TrashFile(ctx context.Context, fileID string) error
+	// UntrashFile restores fileID from the Drive trash and returns its refreshed
+	// metadata; the result may still be trashed if a parent folder is.
+	UntrashFile(ctx context.Context, fileID string) (gdrive.DriveFile, error)
+	// AccountID returns the signed-in Google account's Drive permission ID.
+	AccountID(ctx context.Context) (string, error)
 	EnsureFolderPath(ctx context.Context, rootID, relDir string) (folderID string, created []syncstate.FolderRecord, err error)
 	GetStartPageToken(ctx context.Context) (string, error)
 	ListChanges(ctx context.Context, pageToken string) (gdrive.ChangePage, error)

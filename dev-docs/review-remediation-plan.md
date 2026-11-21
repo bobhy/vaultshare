@@ -4,6 +4,12 @@ Tracks the multi-batch remediation of all findings from the whole-codebase revie
 
 Items tagged `IR-*` come from the independent second-opinion review in `dev-docs/independent-review.md` (merged 2026-11-20), which has the mechanism and evidence for each. Sub-bullets starting **Added (IR-xx):** extend an existing item; new items are appended at the end of their batch so existing IDs stay stable.
 
+**Status (2026-11-20): paused for a design review.**
+
+- Sub-batch 1a: done and committed.
+- Sub-batch 2a (B2.6, B2.9, B2.11, B2.12): implemented through three review-and-fix rounds; staged, not committed. The fourth review's 11 findings are open as B2.14.
+- Every other batch and sub-batch is on hold until we've reviewed how the engine's deletion, sync-folder and account state fits together.
+
 ## Workflow & Verification Rules
 
 - Work through one batch at a time.
@@ -13,6 +19,7 @@ Items tagged `IR-*` come from the independent second-opinion review in `dev-docs
   ```
 - Mark completed items `[x]` in this file as they are verified.
 - For bugs marked **reproduced**, add the regression test first and confirm it fails before the fix. Reproduction tests from the independent review live (until the scratchpad is cleared) in `/tmp/claude-1000/-shares-src-obsidian-vaultshare/7a78068b-c29c-49ae-b71e-cc1e6cb76e00/scratchpad/{enginerepro,mergeprop}/`; if they are gone, rewrite them from `dev-docs/independent-review.md`.
+- When a full batch has been completed, run `/code-review` on the sub-batch's uncommitted changes. Fix its important findings (or list any deliberately deferred, with the reason, under the item), add a test for each fix, and re-run the verification suite. Added 2026-11-20 after the review of 2a found seven important bugs that the tests had missed.
 - Stop at the end of each sub-batch for manual testing and git commit. Batches run in order 1 → 5; sub-batches:
 
   | Sub-batch | Items | Theme |
@@ -82,7 +89,7 @@ Items tagged `IR-*` come from the independent second-opinion review in `dev-docs
   - After `mirrorDriveRenameLocally` succeeds, check if `ch.File` also differs from `LastSynced` (`headRevisionId` / `md5Checksum`) and add `newPath` to `affectedPaths`; if `mirrorDriveRenameLocally` fails, add both `prevRec.Path` and `newPath` to `affectedPaths`.
   - On local rename `oldPath -> newPath`, after `handleLocalFileRenameLocked` migrates the record, enqueue `newPath` (or check if local content diverged from `LastSynced`) so pending debounced edits made right before rename are uploaded.
   - **Added (IR-M4):** a local folder rename moves each descendant file separately (`events.go:659`) and leaves the old Drive folder behind. Do one `MoveRenameFile` on the Drive folder plus a subtree path rewrite in `PutFolders` instead.
-- [ ] **B2.6 (`H3`, `H4`) Fix `ResolveVersionConflict` and `resolver.go` races (`engine.go`, `resolver.go`, `events.go`):**
+- [x] **B2.6 (`H3`, `H4`) Fix `ResolveVersionConflict` and `resolver.go` races (`engine.go`, `resolver.go`, `events.go`):**
   - In `ResolveVersionConflict(winner="local")`, verify the target Drive file is non-trashed (if trashed or missing, create a new Drive file via `pushNewLocalFile`), and read local content under `WithOpenFileLock`.
   - In `ResolveVersionConflict(winner="delete")`, propagate `TrashFile` / `vault.Trash` errors before deleting the DB record.
   - Have `pushExistingLocalFile` return `(pushed bool, err error)` so `resolveByTimestamp` and `resolveKeepLocal` do not trash extra Drive duplicates when a `push-retry` was scheduled.
@@ -91,6 +98,7 @@ Items tagged `IR-*` come from the independent second-opinion review in `dev-docs
   - Suppress local delete echo when mirroring Drive trash locally (`resolver.go`), and guard `trashDriveFolderIfEmpty` against racing with concurrent uploads.
   - **Added (IR-H3), reproduced:** add regression tests first. (A) **Keep local** on a `missing` conflict uploads into the trashed `LastSynced` file (`UpdateFile` never untrashes, `go/gdrive/upload.go`), so the next resolve trashes the local file the user chose to keep. Give `UpdateFile` an untrash option (`trashed: false` in the metadata) as the alternative to `pushNewLocalFile`. (B) **Keep Drive** or manual `drive` on a candidate shown as trashed takes the `drive` branch (`engine.go:810`) and trashes the local file. It must untrash that Drive file and pull it. **Delete everywhere** stays the only path that deletes.
   - **Added (IR-M3):** force-overwrite pulls (`pullExistingDriveFile`, `resolver.go:350`, used by Keep newest/oldest, Keep Drive and manual `drive`) decide from a local stat taken before `WithOpenFileLock` flushes the editor. Re-hash local content inside the lock; if it changed since classification, abort and re-enqueue, as the merge and non-forced pull paths already do.
+  - Done 2026-11-20 (sub-batch 2a). As implemented: manual resolution moved to `manual.go`. **Keep local** uploads into a Drive file live at the path or creates a new one; it never untrashes, so no `UpdateFile` untrash option was needed. **Keep Drive** untrashes with the new `DrivePort.UntrashFile`, then requires the version to be live at the path, because Google doesn't document untrashing a file inside a trashed folder (checked in the Drive API docs). Case 2 now lists the trashed Drive version as a candidate so it can be restored. `trashDriveFolderIfEmpty` is queued as an action after the file's lock is released, and skips folders with busy paths inside. Unused `recordLocalEcho` removed.
 - [ ] **B2.7 (`H5`) Queue startup offline renames on `actionLane` (`engine.go`, `events.go`):**
   - In `StartupLocalDiff`, enqueue `TaskLocalRename` onto `queue.EnqueueAction` instead of making synchronous Drive HTTP calls before `ensureSyncRootID`.
   - Dropped after verification (2026-11-20): the `H6` half, "resume an interrupted Full Scan on `Resume()`", is not needed. An interrupted scan never updates `LastCompletedAtMs`, so it reruns on the next poll after `Resume()` (`engine.go:437`); it only looked stuck because of B2.1.
@@ -99,25 +107,62 @@ Items tagged `IR-*` come from the independent second-opinion review in `dev-docs
   - In `initResumableSession`, track `invalidatedOnce` for `401` retry; in `CreateFile`, check MD5 on `409` and check `GetFileMeta(generatedID)` on final-attempt error; in `createFolder`, pre-generate folder ID via `generateFileID`; validate `splitFolderPath` (no `.`/`..`, no whitespace stripping) and non-empty `fileID` / `syncRootFolder`; fix `MoveRenameFile` when `oldParentID == ""`; implement full jitter in `backoffDelay` and safe integer/clamped `parseRetryAfter`; map all mergeable text extensions in `ContentMimeType`.
   - Enforce minimum timer bounds in `settings.NormalizeSettings`, prune expired entries in `recentLocalWrites`/`recentDriveWrites`/`inSessionDeletes`, and add unit tests across `go/gdrive/` and `go/syncengine/`.
   - **Added (IR-M7):** also enforce upper bounds on the poll intervals in `NormalizeSettings`. (The `splitFolderPath` sub-bullet above also covers `IR-L10`. Note that B2.12 changes how `inSessionDeletes` expire, so prune that map accordingly.)
-- [ ] **B2.9 (`IR-H2`) Treat a Drive `404` as missing, not trashed; detect a Google account change (`resolver.go`, `engine.go`, `go/gdrive/`, `go/syncstate/`):**
+- [x] **B2.9 (`IR-H2`) Treat a Drive `404` as missing, not trashed; detect a Google account change (`resolver.go`, `engine.go`, `go/gdrive/`, `go/syncstate/`):**
   - **Reproduced:** add the regression test first. `isDriveFileTrashed` (`resolver.go:246`) returns `true` for `!found || meta.Trashed`, so a Drive `404` (file purged, access lost, different account) trashes an unchanged local file through Case 2 (`resolver.go:131-152`). Only `meta.Trashed` (on the file or a cached ancestor) confirms a deletion; `!found` flags `Conflict{Kind: "missing"}`, as the functional spec requires. Apply the same rule in the parent walk.
   - Record the Drive account identity: add a `gdrive` method calling `about.get` (`fields=user(permissionId)`), store it in a new `syncstate` meta row on login, and call `ResetSyncScope` automatically (with a log entry and Notice) when it changes. This is safe because with no baselines nothing is deleted; it just re-links by content. Today `Logout` (`engine.go:540`) keeps all sync state, so logging in with another account would 404 every `LastSynced` ID.
   - After login, verify the cached sync-root ID with `GetFileMeta` instead of trusting it by name (`ensureSyncRootID`, `engine.go:966`).
   - Update `sync-engine-design.md` (missing handling, account check), `db-design.md` (new meta row) and `drive-api-design.md` (`about.get`).
+  - Done 2026-11-20 (sub-batch 2a). As implemented: `driveFileFate` returns live/trashed/missing. The account check runs in `Start` before the startup diff and on every login. The cached sync root is verified once per start or login; a 404 re-resolves it by name, while a trashed root is kept and logged.
 - [ ] **B2.10 (`IR-H4`, `IR-M10`, `IR-L11`) Keep the change cursor moving past failing paths (`events.go`):**
   - Any task error aborts the change batch and the token is not advanced (`completeBatchTask`, `events.go:1064`), so one persistently failing path re-lists a growing backlog every poll. Move failing paths to an in-memory retry set with backoff, still advance the cursor, and surface repeat failures in the Sync Status view and logs. Full Scan is the backstop after a restart. Replace `TestBatchGatedChangeTokenSkipsCommitOnTaskError`, which locks in the current behavior. This implements the design doc's "move to retry so they cannot starve Drive polling".
   - When `changes.list` rejects the stored token (400/404; account switch, expiry), `pollDriveChangesOnce` (`events.go:788`) fails every cycle. Fetch a new start token and run a Full Scan.
   - Cross-platform name hazards (characters invalid on this OS such as `:` `?` `*` on Windows/Android, case-only collisions on case-insensitive file systems) become conflicts with a clear message instead of failing forever.
-- [ ] **B2.11 (`IR-H5`) Mass-deletion guard (`events.go`, `resolver.go`, `fullscan.go`):**
+- [x] **B2.11 (`IR-H5`) Mass-deletion guard (`events.go`, `resolver.go`, `fullscan.go`):**
   - Before dispatching a poll batch, Full Scan or startup diff, count the deletions it would apply (local trash or Drive trash of tracked files). Above the Go constant `massDeleteThreshold = 20`, flag those paths as `Conflict{Kind: "missing"}` instead of trashing, pause the engine (so later batches can't apply the rest piecemeal), and show a persistent Notice naming the count and scope. The bulk **Apply all N deletions** action is B4.4.
   - Implements the functional spec's Full Scan "reasonability checks"; update the spec and `sync-engine-design.md`.
-- [ ] **B2.12 (`IR-M1`, engine side) Confirm deletions made while paused, offline or closed (`events.go`, `engine_test.go`):**
+  - Done 2026-11-20 (sub-batch 2a) in `deleteguard.go`. Needed one more rule so a hold sticks: the resolver never deletes a path already flagged `missing`, on either side; only the user's choice does.
+  - Review follow-up (2026-11-20, `/code-review` of 2a; all fixed with tests):
+    - The guard counts only confirmed deletions; a Drive `removed` (file or folder) is treated as missing, not trashed.
+    - **Delete everywhere** trashes only Drive copies live at the path, Drive first, and treats a 404 as gone.
+    - Delete marks survive a delete landing mid-check and a failed Drive trash, and are cleared when a file is gone on both sides.
+    - The empty-folder trash is deferred and re-queued after busy work finishes.
+    - A login is undone if the account check fails.
+    - A trashed sync root (`syncRootTrashed`) holds uploads, local deletions and **Keep local**.
+    - **Keep Drive** verifies the restore from metadata; Full Scan enqueues held paths; there's no pause or Notice when nothing was held.
+    - A shared live-files lookup helper.
+  - Second review follow-up (2026-11-20, all 14 findings fixed with tests):
+    - Before mirroring a Drive trash or counting one for the guard, the engine re-checks whether the sync root itself is trashed. *(Superseded by the third follow-up: a trashed root is now trusted.)*
+    - A login holds all sync until its account is confirmed; **Clear all local sync state** keeps the recorded account; at startup, a detected account switch whose reset fails needs login.
+    - A removed sync root is resolved again at once *(superseded by the third follow-up: it now pauses)*; forgetting a removed folder follows parent links, so a same-named twin keeps its subfolders.
+    - Decided by the user: a Drive folder moved out of the vault, or renamed to an excluded name, keeps its local files as `missing` conflicts instead of deleting them.
+    - Guard: works on a copy of the caller's list, dedupes before the threshold, and reports the number actually held plus any unprotected paths.
+    - Smaller fixes: `trashLocal` records an echo only for an existing file; dropping a stale record queues the parent folder check, which also defers while records inside are busy; **Keep Drive** snapshots local first; `enqueueFolderTrashCheck` replaces three copies.
+  - Third review follow-up (2026-11-20; all 12 findings addressed with tests). Rules decided by the user:
+    - **Trust a deletion visible in a trash; an item that is simply missing is flagged.** The mass-deletion guard counts only missing synced files (gone with no trace in either trash). Over 20 in one batch pauses sync with a Notice; a single missing file is just a `missing` conflict; trashes are mirrored however many.
+    - The vault's Drive folder: **trashed** is trusted (local copies are mirrored as deletions; new notes aren't uploaded until it's restored, checked with Drive each time). This is harsh but recoverable within Drive's 30 days, and it's documented in the README. **Missing** pauses sync with a Notice; **Resume sync** re-creates it and starts fresh (nothing is deleted).
+    - Fixed as well: the guard fails closed when marks fail; a login's account check is recorded before its token is saved, and sync stays blocked across restarts until a check succeeds (retried on the heartbeat; the undo-logout can't be cancelled); `Store.ClearAll` keeps the account in the same write; a stale cached trashed folder is never trusted (only the file's own trashed flag, which Drive sets for inherited trash); the guard and the resolver share one trash check; deferred folder checks re-run after any path lock is released; Full Scan queues held-back candidates on early exit and re-checks the root on every scan; held conflicts drop the gone side's candidate.
+    - Findings 3, 4 and 9 (stale trashed-root flag, conflict flood, missing root reported as trashed) went away with the new rules. Finding 7 (deletions trickling in per batch) is moot: missing files are never deleted, and trashes are trusted.
+- [x] **B2.12 (`IR-M1`, engine side) Confirm deletions made while paused, offline or closed (`events.go`, `engine_test.go`):**
   - Keep in-session deletes until they are processed rather than for a fixed 5-minute TTL (`events.go:342`).
   - Fix `fakeVault.ExistsInTrash` (`engine_test.go:140`) to Obsidian's flat-trash behavior (`.trash/<basename>`, verified in Obsidian 1.15), so engine tests catch nested-path assumptions. The real `ExistsInTrash` is fixed in B3.4.
 - [ ] **B2.13 (`IR-L1`, `IR-L3`, `IR-L7`) Worker wakeup race, startup scan, Full Scan performance (`engine.go`, `queue.go`, `fullscan.go`, `go/syncstate/cache.go`):**
   - `workerLoop` (`engine.go:342`) calls `PopNext` and `WakeChan` under separate locks (lost-wakeup race); return the wake channel from `PopNext`.
   - Run a Full Scan once per startup, as the spec says, rather than only when the interval has elapsed (`engine.go:209-213`).
   - Full Scan reads every clean text file to audit markers (`fullscan.go:297`); skip files unchanged since the last sync. `Cache.PutFolders` rebuilds the whole path index on every call (quadratic over a scan); update it incrementally.
+- [ ] **B2.14 Fourth review of sub-batch 2a (2026-11-20): open findings, on hold pending the design review**
+  - Important:
+    - [ ] A failed token save in `SetRefreshToken` clears an account-check hold that existed before the call (`loginPending` and the persisted `CheckPending`), so sync resumes on an unconfirmed token (`engine.go`).
+    - [ ] The heartbeat's `retryAccountCheck` can run during a login: it can lift the hold before the new token's account is checked, or reset concurrently and end the login in `NeedsLogin`. Account checks need serializing (`engine.go`).
+    - [ ] The mass-deletion guard counts files that are live at their path, for example under a surviving same-named twin folder or missed by a lagging Full Scan listing; `wouldBeMissing` should treat a Drive copy live at the path as not missing (`deleteguard.go`).
+  - Nits:
+    - [ ] **Resume** can announce "created a new folder" when `EnsureSyncRoot` failed; check that the root exists before unpausing (`recreateSyncRootIfMissing`).
+    - [ ] Choosing another sync folder (or **Clear all**) leaves `syncRootMissing` / `syncRootTrashed` stale and sync paused; clear them on a sync-scope reset and make the Notice say to run **Resume sync** afterwards.
+    - [ ] A pending account check blocks sync while the status UI looks healthy. Show a Notice now; the status field belongs with B4.4.
+    - [ ] `withPathLocks` no longer releases in a `defer`, so a recovered panic leaves the path locked forever.
+    - [ ] The guard can hold a file that recovered between its count and its hold; re-check "still missing" under the lock (`holdMissingLocked`).
+    - [ ] Every stale-record cleanup queues its own empty-folder check; duplicates in the FIFO action lane stall High and Bulk work. Deduplicate per folder.
+    - [ ] While the sync folder is trashed, each new note logs a "Sync task failed" error and fails its change batch; treat it as an expected hold (log once, no batch failure).
+    - [ ] The README's deletion section describes the `fileManager.trashFile` behavior that B3.4 will introduce; the vault port still uses `vault.trash(file, false)`. Make it true with B3.4.
 
 ---
 

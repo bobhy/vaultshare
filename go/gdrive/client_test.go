@@ -218,3 +218,47 @@ func TestLockCreateContextCancelAndEviction(t *testing.T) {
 		t.Fatalf("expected createLocks entry evicted after unlock, got len=%d", remaining)
 	}
 }
+
+func TestAccountIDAndUntrashFile(t *testing.T) {
+	ctx := context.Background()
+	var untrashBody string
+	client, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/google/token/refresh":
+			writeTokenRefresh(w)
+		case r.URL.Path == "/drive/v3/about" && r.Method == http.MethodGet:
+			if got := r.URL.Query().Get("fields"); got != "user(permissionId)" {
+				http.Error(w, "fields="+got, http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{"user":{"permissionId":"perm-123"}}`))
+		case r.URL.Path == "/drive/v3/files/f-9" && r.Method == http.MethodPatch:
+			b := new(bytes.Buffer)
+			_, _ = b.ReadFrom(r.Body)
+			untrashBody = b.String()
+			_, _ = w.Write([]byte(`{"id":"f-9","name":"n.md","trashed":false,"parents":["p-1"]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	t.Run("AccountID reads user.permissionId", func(t *testing.T) {
+		id, err := client.AccountID(ctx)
+		if err != nil || id != "perm-123" {
+			t.Fatalf("AccountID = %q, %v; want perm-123", id, err)
+		}
+	})
+	t.Run("UntrashFile patches trashed=false and returns metadata", func(t *testing.T) {
+		meta, err := client.UntrashFile(ctx, "f-9")
+		if err != nil {
+			t.Fatalf("UntrashFile: %v", err)
+		}
+		var body map[string]any
+		if err := json.Unmarshal([]byte(untrashBody), &body); err != nil || body["trashed"] != false {
+			t.Fatalf("expected {\"trashed\":false} body, got %q", untrashBody)
+		}
+		if meta.ID != "f-9" || meta.Trashed || meta.FirstParent() != "p-1" {
+			t.Fatalf("unexpected metadata %+v", meta)
+		}
+	})
+}

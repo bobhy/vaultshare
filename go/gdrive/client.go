@@ -69,6 +69,13 @@ func (e *APIError) Error() string {
 	return e.Message
 }
 
+// IsNotFound reports whether err is a Drive 404: the file was permanently
+// deleted, or the signed-in account can't see it.
+func IsNotFound(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound
+}
+
 // DriveFile represents a Google Drive v3 File resource projected for sync.
 type DriveFile struct {
 	ID             string   `json:"id"`
@@ -486,6 +493,57 @@ func (c *Client) TrashFile(ctx context.Context, fileID string) error {
 		return err
 	}
 	return checkStatus(status, respBody)
+}
+
+// UntrashFile restores fileID from the Drive trash (files.update with
+// trashed=false, as Google documents for recovering a file) and returns its
+// refreshed metadata. Google doesn't document what happens to a file that is
+// trashed only because a parent folder is, so callers must check the returned
+// Trashed flag and the file's location rather than assume it is live.
+func (c *Client) UntrashFile(ctx context.Context, fileID string) (DriveFile, error) {
+	payload := []byte(`{"trashed":false}`)
+	reqURL := fmt.Sprintf("%s/files/%s?fields=%s", c.apiBase, url.PathEscape(fileID), url.QueryEscape(fileFields))
+	status, body, err := c.doAuthenticated(ctx, http.MethodPatch, reqURL, map[string]string{"Content-Type": "application/json"}, payload)
+	if err != nil {
+		return DriveFile{}, err
+	}
+	if err := checkStatus(status, body); err != nil {
+		return DriveFile{}, err
+	}
+	var meta DriveFile
+	if err := json.Unmarshal(body, &meta); err != nil {
+		return DriveFile{}, fmt.Errorf("parse untrashed Drive file metadata: %w", err)
+	}
+	return meta, nil
+}
+
+type aboutUserResp struct {
+	User struct {
+		PermissionID string `json:"permissionId"`
+	} `json:"user"`
+}
+
+// AccountID returns the signed-in Google account's Drive permission ID
+// (about.get with fields=user(permissionId); the fields parameter is required).
+// It is stable per account, so the engine uses it to detect a login with a
+// different account.
+func (c *Client) AccountID(ctx context.Context) (string, error) {
+	reqURL := fmt.Sprintf("%s/about?fields=%s", c.apiBase, url.QueryEscape("user(permissionId)"))
+	status, body, err := c.doAuthenticated(ctx, http.MethodGet, reqURL, nil, nil)
+	if err != nil {
+		return "", err
+	}
+	if err := checkStatus(status, body); err != nil {
+		return "", err
+	}
+	var parsed aboutUserResp
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return "", fmt.Errorf("parse about.get response: %w", err)
+	}
+	if parsed.User.PermissionID == "" {
+		return "", errors.New("gdrive: about.get returned no user permissionId")
+	}
+	return parsed.User.PermissionID, nil
 }
 
 type startPageTokenResp struct {

@@ -3,7 +3,6 @@ package syncstate
 import (
 	"context"
 	"encoding/json"
-	"maps"
 	"slices"
 	"sort"
 	"sync"
@@ -118,24 +117,27 @@ func (m *MemoryStore) PutMeta(_ context.Context, key string, value any) error {
 }
 
 // ResetSyncScope clears files, folders, syncRoot, changeToken, and fullScan
-// while retaining clientId and engineState.
+// while retaining clientId, engineState, and driveAccount.
 func (m *MemoryStore) ResetSyncScope(_ context.Context) error {
 	m.mu.Lock()
 	m.files = make(map[string]FileRecord)
 	m.folders = make(map[string]FolderRecord)
-	delete(m.meta, MetaKeySyncRoot)
-	delete(m.meta, MetaKeyChangeToken)
-	delete(m.meta, MetaKeyFullScan)
+	for _, k := range ResetSyncScopeMetaKeys {
+		delete(m.meta, k)
+	}
 	m.mu.Unlock()
 	return nil
 }
 
-// ClearAll wipes all 3 stores.
+// ClearAll wipes files and folders and every meta row in ClearAllMetaKeys
+// (all but driveAccount).
 func (m *MemoryStore) ClearAll(_ context.Context) error {
 	m.mu.Lock()
 	clear(m.files)
 	clear(m.folders)
-	maps.DeleteFunc(m.meta, func(_ string, _ json.RawMessage) bool { return true })
+	for _, k := range ClearAllMetaKeys {
+		delete(m.meta, k)
+	}
 	m.mu.Unlock()
 	return nil
 }

@@ -12,6 +12,22 @@ It is a complete rewrite of Vault-Share V 1.x, using name VaultShare V2.x for ea
 ## Routine use
 (daily user experience)
 
+### Deleting notes, and getting them back
+
+- Deleting a note in Obsidian moves its Google Drive copy to the Drive trash, and your other devices then move their copies to their
+  trash too. Trashing a note in Google Drive works the same way in reverse.
+- **Trashing the vault's folder in Google Drive** (`My Drive/VaultShare/<vault name>`) removes every note in it from all your devices.
+  This is by design: a trash is treated as intentional. To undo it, restore the folder from the Google Drive trash within 30 days
+  (Google empties its trash after that), and the notes sync back to every device. Until you restore it, new notes aren't uploaded.
+- Each device puts removed notes where **Settings → Files and links → Deleted files** says. **Move to Obsidian trash (.trash folder)**
+  is recommended: it keeps a copy on the device and lets VaultShare recognize deletions you make while offline. With
+  **Permanently delete**, a removed note is gone from that device and only the Google Drive trash keeps it.
+- If many synced notes go missing at once without being in either trash (say, the vault folder was moved, or a drive was unmounted),
+  VaultShare pauses sync and shows a notice instead of acting on it. Review the notes with the **Reconcile conflicts** command, then
+  run **Resume sync**.
+- If the vault's folder in Google Drive disappears entirely (deleted permanently), sync pauses. **Resume sync** creates a new folder
+  and uploads your notes again; nothing is deleted.
+
 ## Development
 
 This plugin was forked from https://github.com/bobhy/sample-go-plugin (q.v.)

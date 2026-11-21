@@ -40,7 +40,7 @@ Runtime validators in `src/wasm/validators.ts` narrow parsed JSON without `any`.
 | `getLogs` / `setLogStream` | `{minSeverity}` / `{enabled}` | Hydrates ring buffer on `LogView` open; toggles live `logEntry` pushes. |
 | `listConflicts` | `{}` → `ConflictItem[]` | Lists all flagged `markers`, `versions`, and `missing` files. |
 | `getConflictContent` | `{path, source, fileId?}` → `{text?, binary?, mime, size}` | Lazy preview for non-modal `ReconcileView`. |
-| `resolveVersionConflict` | `{path, winner, driveFileId?}` → `{}` | Keeps chosen local/Drive version (or restores/deletes `missing`). |
+| `resolveVersionConflict` | `{path, winner, driveFileId?}` → `{}` | Keeps the chosen local/Drive version or deletes everywhere (see sync-engine-design.md, Manual Resolution). On an error the conflict stays listed. A failed `drive` may already have restored the Drive version from the trash; a failed `delete` may have trashed some Drive copies but leaves the local file when a Drive trash fails. |
 | `clearMarkerConflict` | `{path}` → `{}` | Verifies no conflict markers remain and clears `Conflict` flag. |
 
 ### Go → TS Single-Root Host (`window.__vaultshareHost`)

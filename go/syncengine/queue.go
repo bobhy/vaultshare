@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -270,6 +271,30 @@ func (q *workQueue) IsInFlight(path string) bool {
 	return busy
 }
 
+// HasPathUnder reports whether any queued or in-flight task touches a path inside
+// dir (a vault-relative folder path).
+func (q *workQueue) HasPathUnder(dir string) bool {
+	prefix := dir + "/"
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for p := range q.queued {
+		if strings.HasPrefix(p, prefix) {
+			return true
+		}
+	}
+	for p := range q.inFlight {
+		if strings.HasPrefix(p, prefix) {
+			return true
+		}
+	}
+	for _, t := range q.actionLane {
+		if strings.HasPrefix(t.Path, prefix) || strings.HasPrefix(t.OldPath, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // pathLocker serializes all async mutations (workers, RPC conflict actions, and
 // rename handlers) on the same vault path without holding any sync.Mutex across I/O.
 type pathLocker struct {
@@ -287,6 +312,19 @@ func (l *pathLocker) IsBusy(path string) bool {
 	_, busy := l.active[path]
 	l.mu.Unlock()
 	return busy
+}
+
+// BusyUnder reports whether any mutator holds the lock for a path inside dir.
+func (l *pathLocker) BusyUnder(dir string) bool {
+	prefix := dir + "/"
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for p := range l.active {
+		if strings.HasPrefix(p, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *pathLocker) Acquire(ctx context.Context, paths ...string) (func(), error) {

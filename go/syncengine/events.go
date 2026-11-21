@@ -5,7 +5,9 @@ import (
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
+	"maps"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -124,17 +126,6 @@ func (e *Engine) beginLocalWrite(relPath string) func(ok bool, md5Hex string, mt
 	}
 }
 
-// recordLocalEcho suppresses watcher echo events triggered by our own Vault writes.
-func (e *Engine) recordLocalEcho(relPath, md5Hex string, mtimeMs int64) {
-	e.echoMu.Lock()
-	e.recentLocalWrites[relPath] = echoEntry{
-		expiresAt: e.now().Add(echoTTL),
-		md5Hex:    md5Hex,
-		mtimeMs:   mtimeMs,
-	}
-	e.echoMu.Unlock()
-}
-
 func (e *Engine) consumeLocalEcho(relPath string, mtimeMs int64) bool {
 	now := e.now()
 	e.echoMu.Lock()
@@ -155,6 +146,40 @@ func (e *Engine) consumeLocalEcho(relPath string, mtimeMs int64) bool {
 		return true
 	}
 	return false
+}
+
+// trashLocal moves relPath to the trash on the engine's behalf and suppresses
+// the delete event this causes, so it isn't recorded as a user deletion.
+func (e *Engine) trashLocal(ctx context.Context, relPath string) error {
+	// Trash is a no-op for a missing file and no delete event follows, so an echo
+	// entry would linger and swallow a real delete at this path.
+	if _, found, err := e.vault.Stat(ctx, relPath); err != nil || !found {
+		return err
+	}
+	e.echoMu.Lock()
+	e.recentLocalTrashes[relPath] = e.now().Add(echoTTL)
+	e.echoMu.Unlock()
+	if err := e.vault.Trash(ctx, relPath); err != nil {
+		e.echoMu.Lock()
+		delete(e.recentLocalTrashes, relPath)
+		e.echoMu.Unlock()
+		return err
+	}
+	return nil
+}
+
+// consumeLocalTrashEcho reports whether a delete event for relPath was caused by
+// trashLocal, and forgets it.
+func (e *Engine) consumeLocalTrashEcho(relPath string) bool {
+	now := e.now()
+	e.echoMu.Lock()
+	defer e.echoMu.Unlock()
+	exp, ok := e.recentLocalTrashes[relPath]
+	if !ok {
+		return false
+	}
+	delete(e.recentLocalTrashes, relPath)
+	return !now.After(exp)
 }
 
 func (e *Engine) recordDriveEcho(fileID, md5Hex string) {
@@ -293,16 +318,14 @@ func (e *Engine) processVaultEventOrdered(ctx context.Context, ev settings.Vault
 				e.queue.Enqueue(rec.Path, PriorityHigh, "folder-delete", e.now(), 0)
 			}
 			if len(descendants) == 0 {
-				e.queue.EnqueueAction(SyncTask{
-					Kind:       TaskTrashEmptyFolder,
-					Path:       relPath,
-					Source:     "folder-delete",
-					EnqueuedAt: e.now(),
-				})
+				e.enqueueFolderTrashCheck(relPath, "folder-delete")
 			}
 			return nil
 		}
 		e.cancelDebounce(relPath)
+		if e.consumeLocalTrashEcho(relPath) {
+			return nil
+		}
 		e.markInSessionDelete(relPath)
 		if e.tryMatchDeleteWithPendingCreate(ctx, relPath) {
 			return nil
@@ -314,7 +337,7 @@ func (e *Engine) processVaultEventOrdered(ctx context.Context, ev settings.Vault
 }
 
 func (e *Engine) trashDriveFolderIfEmpty(ctx context.Context, relDir string) {
-	if e.IsPaused() || e.NeedsLogin() {
+	if e.syncBlocked() {
 		return
 	}
 	relDir = normalizeRelPath(relDir)
@@ -322,6 +345,12 @@ func (e *Engine) trashDriveFolderIfEmpty(ctx context.Context, relDir string) {
 		return
 	}
 	if _, exists, err := e.vault.Stat(ctx, relDir); err != nil || exists {
+		return
+	}
+	if e.isPathBusyUnder(relDir) {
+		// Work inside may still delete the remaining records or add files; check
+		// again when it finishes.
+		e.deferFolderTrash(relDir)
 		return
 	}
 	if len(e.cache.ListDescendantFiles(relDir)) > 0 {
@@ -332,6 +361,12 @@ func (e *Engine) trashDriveFolderIfEmpty(ctx context.Context, relDir string) {
 		if err != nil || len(subFolders) > 0 || len(subFiles) > 0 {
 			continue
 		}
+		// Re-check just before trashing: an upload into this folder may have
+		// started while its children were listed.
+		if e.isPathBusyUnder(relDir) {
+			e.deferFolderTrash(relDir)
+			return
+		}
 		e.recordDriveEcho(fld.DriveFolderID, "")
 		if err := e.drive.TrashFile(ctx, fld.DriveFolderID); err == nil {
 			_ = e.cache.DeleteFolder(ctx, fld.DriveFolderID)
@@ -339,22 +374,95 @@ func (e *Engine) trashDriveFolderIfEmpty(ctx context.Context, relDir string) {
 	}
 }
 
+// markInSessionDelete records that the user deleted relPath in Obsidian, which
+// later confirms the deletion for resolvePath. The mark has no time limit: it
+// lasts until resolvePath processes the path (consuming it) or finds the file
+// present again, so deletions made while paused, logged out, or offline are still
+// confirmed when sync resumes.
 func (e *Engine) markInSessionDelete(relPath string) {
 	e.echoMu.Lock()
-	e.inSessionDeletes[relPath] = e.now().Add(5 * time.Minute)
+	e.inSessionDeletes[relPath] = e.now()
 	e.echoMu.Unlock()
 }
 
-func (e *Engine) consumeInSessionDelete(relPath string) bool {
-	now := e.now()
+// deferFolderTrash remembers relDir for another empty-folder check once the work
+// inside it finishes (see finishTask).
+func (e *Engine) deferFolderTrash(relDir string) {
+	e.folderTrashMu.Lock()
+	e.deferredFolderTrash[relDir] = true
+	e.folderTrashMu.Unlock()
+}
+
+// finishTask marks task done in the queue, then re-queues deferred empty-folder
+// checks (see retryDeferredFolderTrash).
+func (e *Engine) finishTask(task *SyncTask) {
+	e.queue.FinishTask(task)
+	e.retryDeferredFolderTrash()
+}
+
+// retryDeferredFolderTrash re-queues the empty-folder check for every deferred
+// folder that no longer has work inside it. It runs after every worker task and
+// whenever a path lock is released (withPathLocks), so whatever made a folder busy
+// (a task, a manual resolution, the guard's holds) triggers the check when done.
+func (e *Engine) retryDeferredFolderTrash() {
+	e.folderTrashMu.Lock()
+	var ready []string
+	for dir := range e.deferredFolderTrash {
+		if !e.isPathBusyUnder(dir) {
+			ready = append(ready, dir)
+			delete(e.deferredFolderTrash, dir)
+		}
+	}
+	e.folderTrashMu.Unlock()
+	for _, dir := range ready {
+		e.enqueueFolderTrashCheck(dir, "trash-empty-deferred")
+	}
+}
+
+// enqueueFolderTrashCheck queues a TaskTrashEmptyFolder action for vault folder
+// dir (no-op for the vault root). It runs as its own task, after the caller's
+// path lock is released, so its busy check never sees the caller.
+func (e *Engine) enqueueFolderTrashCheck(dir, source string) {
+	if dir == "" {
+		return
+	}
+	e.queue.EnqueueAction(SyncTask{
+		Kind:       TaskTrashEmptyFolder,
+		Path:       dir,
+		Source:     source,
+		EnqueuedAt: e.now(),
+	})
+}
+
+// clearInSessionDeleteBefore drops relPath's in-session delete mark if it was
+// made before t. resolvePath calls it with the time it began checking the file,
+// after finding the file present: an older mark is moot because the file came
+// back, while a newer one may be a delete landing mid-check and must be kept.
+func (e *Engine) clearInSessionDeleteBefore(relPath string, t time.Time) {
 	e.echoMu.Lock()
 	defer e.echoMu.Unlock()
-	exp, ok := e.inSessionDeletes[relPath]
-	if !ok {
-		return false
+	if at, ok := e.inSessionDeletes[relPath]; ok && at.Before(t) {
+		delete(e.inSessionDeletes, relPath)
 	}
+}
+
+// hasInSessionDelete reports whether relPath has an in-session delete mark,
+// leaving it in place.
+func (e *Engine) hasInSessionDelete(relPath string) bool {
+	e.echoMu.Lock()
+	defer e.echoMu.Unlock()
+	_, ok := e.inSessionDeletes[relPath]
+	return ok
+}
+
+// consumeInSessionDelete reports whether relPath has an in-session delete mark,
+// and removes it.
+func (e *Engine) consumeInSessionDelete(relPath string) bool {
+	e.echoMu.Lock()
+	defer e.echoMu.Unlock()
+	_, ok := e.inSessionDeletes[relPath]
 	delete(e.inSessionDeletes, relPath)
-	return !now.After(exp)
+	return ok
 }
 
 func (e *Engine) scheduleDebouncedEnqueue(relPath, source string) {
@@ -608,7 +716,7 @@ func (e *Engine) handleLocalFileRename(ctx context.Context, oldPath, newPath str
 
 func (e *Engine) handleLocalFileRenameLocked(ctx context.Context, oldPath, newPath string) error {
 	rec, ok := e.cache.GetFile(oldPath)
-	if !ok || rec.LastSynced == nil || rec.LastSynced.DriveFileID == "" || e.IsPaused() || e.NeedsLogin() {
+	if !ok || rec.LastSynced == nil || rec.LastSynced.DriveFileID == "" || e.syncBlocked() {
 		e.queue.Enqueue(oldPath, PriorityHigh, "rename-old", e.now(), 0)
 		e.queue.Enqueue(newPath, PriorityHigh, "rename-new", e.now(), 0)
 		return nil
@@ -747,6 +855,13 @@ func (e *Engine) StartupLocalDiff(ctx context.Context) error {
 			e.queue.Enqueue(nf.Path, PriorityHigh, "startup-new", now, 0)
 		}
 	}
+	var gone []string
+	for _, v := range vanished {
+		if !matchedVanished[v.Path] && isGuardCandidate(v) {
+			gone = append(gone, v.Path)
+		}
+	}
+	e.guardMassMissing(ctx, guardSourceStartup, gone)
 	for _, v := range vanished {
 		if !matchedVanished[v.Path] {
 			e.queue.Enqueue(v.Path, PriorityHigh, "startup-missing", now, 0)
@@ -759,7 +874,7 @@ func (e *Engine) StartupLocalDiff(ctx context.Context) error {
 // folder updates, enqueues affected file paths at High priority, and commits
 // newStartPageToken only once all non-errored paths in the batch complete.
 func (e *Engine) pollDriveChangesOnce(ctx context.Context) error {
-	if e.IsPaused() || e.NeedsLogin() {
+	if e.syncBlocked() {
 		return nil
 	}
 	e.batchMu.Lock()
@@ -794,20 +909,36 @@ func (e *Engine) pollDriveChangesOnce(ctx context.Context) error {
 	rootID := e.cache.SyncRoot().RootFolderID
 	cfgDir := e.vault.ConfigDir()
 	affectedPaths := make(map[string]bool)
+	// missing collects the affected synced paths this batch found gone without a
+	// trash signal, for the mass-deletion guard. Trashes are trusted and not counted.
+	missing := make(map[string]bool)
 
 	// Pass 1: Process folder transitions first (check foldersByID before change.File
 	// because removed: true omits change.File).
 	for _, ch := range page.Changes {
+		if ch.FileID == rootID {
+			if ch.Removed || ch.File == nil {
+				// Purged or no longer visible: pause and ask (Resume re-creates it).
+				_ = e.handleSyncRootMissing(ctx)
+			} else {
+				e.setSyncRootTrashed(ch.File.Trashed)
+			}
+			continue
+		}
 		if prevFolder, knownFolder := e.cache.GetFolder(ch.FileID); knownFolder {
-			if ch.Removed || ch.File == nil || ch.File.Trashed {
+			switch {
+			case ch.File != nil && ch.File.Trashed:
 				prevFolder.Trashed = true
 				_ = e.cache.PutFolders(ctx, []syncstate.FolderRecord{prevFolder})
 				for _, f := range e.cache.ListDescendantFiles(prevFolder.Path) {
 					affectedPaths[f.Path] = true
 				}
-				continue
+			case ch.Removed || ch.File == nil:
+				// Purged or no longer visible: like a Drive 404, not a confirmed deletion.
+				e.leaveFolderScope(ctx, prevFolder, affectedPaths, missing)
+			default:
+				e.handleKnownDriveFolderChange(ctx, prevFolder, *ch.File, affectedPaths, missing)
 			}
-			e.handleKnownDriveFolderChange(ctx, prevFolder, *ch.File, affectedPaths)
 			continue
 		}
 
@@ -860,12 +991,19 @@ func (e *Engine) pollDriveChangesOnce(ctx context.Context) error {
 		if prevRec, known := e.cache.GetFileByDriveID(ch.FileID); known {
 			if ch.Removed || ch.File == nil || ch.File.Trashed {
 				affectedPaths[prevRec.Path] = true
+				// A trash is trusted; a removal (purge, lost access) is a missing file.
+				if (ch.File == nil || !ch.File.Trashed) && isGuardCandidate(prevRec) {
+					missing[prevRec.Path] = true
+				}
 				continue
 			}
 			parentRel, inScope := e.cache.ResolveFolderPath(ch.File.FirstParent())
 			if !inScope {
-				// Moved out of sync root.
+				// Moved out of sync root: missing from the vault's point of view.
 				affectedPaths[prevRec.Path] = true
+				if isGuardCandidate(prevRec) {
+					missing[prevRec.Path] = true
+				}
 				continue
 			}
 			newPath := ch.File.Name
@@ -908,6 +1046,8 @@ func (e *Engine) pollDriveChangesOnce(ctx context.Context) error {
 		return nil
 	}
 
+	e.guardMassMissing(ctx, guardSourcePoll, slices.Collect(maps.Keys(missing)))
+
 	e.batchMu.Lock()
 	e.nextBatchID++
 	bid := e.nextBatchID
@@ -929,27 +1069,59 @@ func (e *Engine) pollDriveChangesOnce(ctx context.Context) error {
 	return nil
 }
 
+// leaveFolderScope handles a known Drive folder that left the vault's sync scope
+// without being trashed (removed, moved out, or renamed to an excluded name): its
+// files are queued (and counted in missing, for the mass-deletion guard) and
+// resolve as missing conflicts, never as local deletions.
+func (e *Engine) leaveFolderScope(ctx context.Context, fld syncstate.FolderRecord, affectedPaths, missing map[string]bool) {
+	for _, f := range e.cache.ListDescendantFiles(fld.Path) {
+		affectedPaths[f.Path] = true
+		if isGuardCandidate(f) {
+			missing[f.Path] = true
+		}
+	}
+	e.forgetFolderSubtree(ctx, fld)
+}
+
+// forgetFolderSubtree drops the cached FolderRecords for fld and every folder
+// below it, found by parent links: a same-named duplicate folder shares fld's
+// path, and its subfolders must stay.
+func (e *Engine) forgetFolderSubtree(ctx context.Context, fld syncstate.FolderRecord) {
+	folders := e.cache.ListFolders()
+	doomed := map[string]bool{fld.DriveFolderID: true}
+	for grew := true; grew; {
+		grew = false
+		for _, f := range folders {
+			if !doomed[f.DriveFolderID] && doomed[f.ParentID] {
+				doomed[f.DriveFolderID] = true
+				grew = true
+			}
+		}
+	}
+	for id := range doomed {
+		_ = e.cache.DeleteFolder(ctx, id)
+	}
+}
+
+// handleKnownDriveFolderChange applies a Drive rename or move of a known folder,
+// adding affected descendant paths to affectedPaths. A folder that leaves the
+// vault folder, or is renamed to an excluded name, goes to leaveFolderScope.
 func (e *Engine) handleKnownDriveFolderChange(
 	ctx context.Context,
 	prev syncstate.FolderRecord,
 	cur gdrive.DriveFile,
-	affectedPaths map[string]bool,
+	affectedPaths, missing map[string]bool,
 ) {
 	parentRel, inScope := e.cache.ResolveFolderPath(cur.FirstParent())
-	if !inScope {
-		// Moved out of sync root: mark trashed in cache and queue descendants.
-		prev.Trashed = true
-		_ = e.cache.PutFolders(ctx, []syncstate.FolderRecord{prev})
-		for _, f := range e.cache.ListDescendantFiles(prev.Path) {
-			affectedPaths[f.Path] = true
-		}
-		return
-	}
-
 	newPath := cur.Name
 	if parentRel != "" {
 		newPath = parentRel + "/" + cur.Name
 	}
+	if !inScope || isExcludedPath(newPath, e.vault.ConfigDir()) {
+		e.leaveFolderScope(ctx, prev, affectedPaths, missing)
+		return
+	}
+
 	oldPath := prev.Path
 	prev.ParentID = cur.FirstParent()
 	prev.Name = cur.Name
