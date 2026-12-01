@@ -17,6 +17,12 @@ Note: `manifest.json` has `minAppVersion: "1.13.0"` and `isDesktopOnly: false` (
    - Initialize `GoWasmBridge`, inject `window.__vaultshareHost`, call `bridge.start(settings)` (loads DB, secret token, starts engine).
    - Register `vault` events (`create`, `modify`, `delete`, `rename`), `workspace.on('file-open')`, and `document` `visibilitychange` (calls
      `bridge.flushHighPriority()` when hidden).
+   - **(multi-client, not implemented yet)** Also register the Drive poll triggers of `sync-engine-design.md` §2, each calling
+     `bridge.requestPoll(reason)`: `visibilitychange` when visible (`"visible"`), `window` `online` (`"online"`), and
+     `workspace.on('active-leaf-change')` (`"focus"`). `file-open` needs no extra call: Go triggers a poll from the `"open"` vault event.
+     All use `this.registerDomEvent` / `this.registerEvent`.
+   - **(multi-client, not implemented yet)** Call `bridge.setOpenPaths(...)` once after `bridge.start` and on every
+     `workspace.on('layout-change')`, with the paths of all open file views and the active file.
 3. `onunload()`:
    - Call `bridge.unload()` (`__vaultshare.shutdown()`), closing IDB, canceling Go goroutines, releasing `js.Func` callbacks, deleting globals.
 
@@ -33,7 +39,9 @@ Runtime validators in `src/wasm/validators.ts` narrow parsed JSON without `any`.
 | `setRefreshToken` | `{token}` → `GlobalStatusEvent` | Stores in `SecretStorage`, clears `NeedsLogin`, triggers immediate sync. |
 | `logout` | `{}` → `GlobalStatusEvent` | Clears local SecretStorage secret (no Google `/revoke`), enters `NeedsLogin`. |
 | `onVaultEvent` | `VaultEventPayload` → `{}` | `kind`: `"open"\|"create"\|"modify"\|"delete"\|"rename"`. |
+| `setOpenPaths` **(multi-client)** | `{paths: string[], active?: string}` → `{}` | Replaces Go's `openPaths` set in one call (never one call per path). Used to promote pending Drive changes for open files to `PriorityInteractive`. |
 | `flushHighPriority` | `{}` → `{drained: bool}` | Cancels local debounces and waits for High-pri queue + in-flight High. |
+| `requestPoll` **(multi-client)** | `{reason}` → `{}` | `reason`: `"visible"\|"online"\|"focus"`. Asks the coordinator for a `changes.list` poll and returns at once; Go coalesces bursts and ignores it while paused or `NeedsLogin`. `"visible"` also restarts the poll timer, which stops while hidden. |
 | `pause` / `resume` | `{}` → `GlobalStatusEvent` | Persists `engineState.Paused`; pauses/resumes workers and Full Scan. |
 | `startFullScan` | `{}` → `{}` | Manually triggers Full Scan walker (`PriorityBulk`). |
 | `getStatusSnapshot` | `{}` → `SyncStatusSnapshot` | O(1) read from Go memory; polled by `SyncStatusView` only while open. |
@@ -67,6 +75,10 @@ Extend `gents` (currently primitive-only) in Milestone 1 to emit recursive struc
      2 s `requestSave` buffer flushes before Go reads (keystrokes during the lock are blocked, not buffered).
 3. Suppress local `modify` echoes during the lock, run `await fn()` (`WriteText`/`WriteBytes`), then restore `EditorView.editable.of(true)` and
    remove overlays in `finally`.
+4. **(multi-client, not implemented yet) Early lock**: step 1 has one exception. When the user opens a file with a known pending Drive
+   change, Go calls `withOpenFileLock` *before* the download completes, and `fn` waits for the download or for `openLockTimeoutMs`
+   (`sync-engine-design.md` §7). The host side is unchanged: it shows the overlay for as long as `fn` runs. The timeout lives in Go,
+   so `fn` always returns and the overlay is always removed, including when the device is offline.
 
 ## 4. Global Conflict Indicator (`src/ui/global-status-bar.ts`)
 
@@ -114,6 +126,10 @@ Path A (`minAppVersion: "1.13.0"`): implement `getSettingDefinitions()` only (no
   system trash).
 - **Advanced (Timers & Concurrency)**: `localDebounceMs`, `localMaxWaitMs`, `drivePollActiveMs`, `drivePollIdleMs`, `fullScanIntervalMin`,
   `maxPendingRequests` (1–10 slider), `logMinSeverity`, `logHorizon`.
+  - **(multi-client)** `openLockTimeoutMs` (**Open file wait limit**; default 5000, `0` = never make the user wait, max 60000): the
+    longest the **Synchronizing...** overlay holds a newly opened file while a known Drive change is fetched.
+  - **(multi-client)** No other new setting: `drivePollActiveMs` also applies while another device was recently seen writing, and
+    `drivePollIdleMs` otherwise. Event-triggered polls are not configurable.
 - Mutating settings calls `saveSettings()` + `bridge.updateSettings(settings)`.
 
 ## 7. Testing (`npm test` via Vitest + `npm run build && npm run lint`)

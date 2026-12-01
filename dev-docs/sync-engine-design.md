@@ -3,6 +3,51 @@
 Compact architectural reference for the VaultShare V2 sync engine (`go/syncengine/`) and N-way text merge (`go/merge/`).
 Human-readable design docs live in package/symbol godoc under `go/syncengine/` and `go/merge/`.
 
+**Multi-client scope**: one Google account, one OAuth client, one Drive sync folder, several devices active at the same time. Sharing
+between different Google accounts is out of scope (`drive.file` visibility and owner-only trash make it a different design).
+
+> **Status (2026-12-01)**: §0, §7 and §8, and every item tagged **(multi-client)**, are target design and are not implemented yet.
+> The matching parts of `drive-api-design.md` (stamps, file projection), `db-design.md` (`SyncedBaseline`, `DriveVersionState`),
+> `bridge-ui-design.md` (`requestPoll`) and `functional spec.md` (Multiple devices) carry the same tag.
+
+## 0. Drive API Features Relied Upon
+
+Drive v3 has **no conditional write**: `files.update` takes no `If-Match` or other precondition, and the v3 `File` has no `etag`. A client
+therefore cannot prevent another client from overwriting a revision it has not seen. The engine makes such overwrites rare (timely
+polling), detects them (stamps) and repairs them (merge). Everything below serves one of those three.
+
+| Drive feature | What Google documents | How the engine uses it |
+| :--- | :--- | :--- |
+| `changes.list` + page token | Chronological feed of every change visible to the user; tokens don't expire; `removed` means deleted or access lost. | The only remote-change notification. One call covers the whole vault and returns an empty page when idle. A persisted token lets a client catch up after any time offline. |
+| `headRevisionId` | New ID for each content upload of a binary-content file (any uploaded file: `.md`, PNG, MP4). Not changed by metadata edits (inferred). | Identity of a content version. Baselines, echo detection and merge bases compare revision IDs, never timestamps. |
+| `md5Checksum` / `sha256Checksum` | Server-computed content hashes. | Detect identical content without downloading; recover from a crash between upload and local commit; never upload bytes equal to the head. |
+| `appProperties` | Private to the app; 30 per file; 124 bytes per key + value; writable in the same `files.update` / `files.create` as content or `trashed`. | **Stamps** (§7): which client wrote the head, and from which base revision; which client trashed a file, and which revision it had seen. Absent stamp = external application. |
+| Revisions (`revisions.get?alt=media`) | Old revisions are kept 30 days after newer content, or until 100 newer unkept revisions; `keepForever` on at most 200 per file. | Merge base for three-way merge, so no local copy of every base is stored. A pruned base degrades to two-way (§8, C12). |
+| `trashed` / `explicitlyTrashed` | Trash is recoverable for 30 days. A file inside a trashed folder reports `trashed` with `explicitlyTrashed=false`. | A trash is a trusted, visible deletion signal (unlike a `404`). `explicitlyTrashed` tells a file trash from an inherited folder trash. |
+| `files.generateIds` | A retried create with a pre-generated ID returns `409` instead of a second file. | Idempotent creates: one client never produces its own duplicates. |
+| Stable file ID across rename/move | `files.update` with `name` / `addParents` / `removeParents` keeps the ID; a file has exactly one parent. | A rename by one client is seen by the others as a rename of the same file, not a delete plus a create. |
+| Duplicate names allowed | Drive does not enforce unique names in a folder. | Not a benefit: two clients creating the same path both succeed. The engine must detect and consolidate (§8, C4, C5). |
+| Quota units | 325,000 units per minute per user; list 100, edit 50, download 200, read 5. | Polling is not quota-bound (one poll per second would use 2% of the budget). Cadence is tuned for battery and traffic only. |
+| Batch requests | Up to 100 metadata calls, not atomic, no media. | Optional for bulk moves, trashes and stamp writes. Never for content. |
+
+Not available, and designed around: conditional writes (above); push notifications (they need a public HTTPS webhook, which a plugin
+cannot host); any documented bound on how long a change takes to appear in the feed.
+
+### Assumptions to Verify by Live Test
+
+Each is undocumented or documented ambiguously. The design depends on them, so each needs one scripted check against real Drive.
+
+- **V1 Revision download**: the manage-revisions guide says only revisions marked Keep Forever can be downloaded
+  (`downloadRestrictedForRevision`). If true, uploads of mergeable text files must pass `keepRevisionForever=true`, and the engine must
+  delete old kept revisions to stay under 200 and to free quota.
+- **V2 Atomic stamp**: content + `appProperties`, and `trashed` + `appProperties`, in one request are applied together and reported as
+  one feed entry.
+- **V3 Metadata edits keep `headRevisionId`**: writing `appProperties`, renaming, moving and trashing do not create a revision.
+- **V4 Feed completeness**: a change is not skipped when two clients write at nearly the same time; note the typical delay between a
+  write and its feed entry.
+- **V5 Interrupted resumable update**: no partial revision becomes the head.
+- **V6 Trashed entries**: a trash appears in the feed as a normal entry with `file.trashed=true`, not as `removed`.
+
 ## 1. Pure-Go Packages & Port Interfaces (Zero `syscall/js`)
 
 All orchestration, scheduling, conflict resolution, and metrics live in pure Go so `go test ./go/...` runs natively without Electron/Wasm.
@@ -30,11 +75,12 @@ type DrivePort interface {
 	GetFileMeta(ctx context.Context, fileID string) (DriveFile, bool, error)
 	DownloadFile(ctx context.Context, fileID string) ([]byte, DriveFile, error)
 	DownloadRevision(ctx context.Context, fileID, revisionID string) ([]byte, bool, error)
-	CreateFile(ctx context.Context, parentID, name, mimeType string, mtimeMs int64, data []byte) (DriveFile, error)
-	UpdateFile(ctx context.Context, fileID string, mtimeMs int64, data []byte) (DriveFile, error)
+	// (multi-client) Writes carry a stamp, sent in the same request as the content or the trashed flag (§7).
+	CreateFile(ctx context.Context, parentID, name, mimeType string, mtimeMs int64, data []byte, stamp syncstate.Stamp) (DriveFile, error)
+	UpdateFile(ctx context.Context, fileID string, mtimeMs int64, data []byte, stamp syncstate.Stamp) (DriveFile, error)
 	MoveRenameFile(ctx context.Context, fileID, newParentID, newName string) (DriveFile, error)
-	TrashFile(ctx context.Context, fileID string) error
-	UntrashFile(ctx context.Context, fileID string) (DriveFile, error) // result may stay trashed if a parent folder is
+	TrashFile(ctx context.Context, fileID string, stamp syncstate.Stamp) error
+	UntrashFile(ctx context.Context, fileID string) (DriveFile, error) // clears the trash stamp; may stay trashed if a parent folder is
 	AccountID(ctx context.Context) (string, error)                     // about.get user.permissionId
 	EnsureFolderPath(ctx context.Context, rootID, relDir string) (folderID string, created []FolderRecord, err error)
 	GetStartPageToken(ctx context.Context) (string, error)
@@ -49,7 +95,10 @@ type EventSink interface {
 ```
 
 - **Upload timestamps**: `CreateFile` and `UpdateFile` pass the local file's `mtimeMs` as Drive `modifiedTime` so `Keep newest` / `Keep oldest`
-  compare real edit timestamps instead of upload times.
+  compare real edit timestamps instead of upload times. Timestamps come from device clocks, so they serve only those two user-chosen
+  rules; the engine never uses them to decide which version descends from which.
+- **(multi-client)** `DriveFile` (and so `FindByPath`, `GetFileMeta`, `ListChildren`, `ListChanges`) carries the parsed stamps and
+  `ExplicitlyTrashed`; `appProperties` and `explicitlyTrashed` join the standard file projection.
 
 ### `go/merge/` Extensions (Ported from `../test-gdoc/go/merge`)
 - Add `MarkerStyle`: `MarkerStyleBacktick` for `.md` (`\`<<<<< conflict\``, `\`===== base\``, `\`>>>>> conflict\``) and `MarkerStylePlain`
@@ -59,11 +108,18 @@ type EventSink interface {
 - Line endings: inputs are LF-normalized for diffing, and versions differing only in line endings count as one. `ReconcileTextWith` and
   `ReconcileVersions` re-emit `Content` in the dominant line ending of the first input with a line break (the resolver passes local first),
   so a merge keeps a CRLF file CRLF. Mixed-ending files come out uniform.
+- **(multi-client) Order-independent output**: two clients merging the same set of versions must produce identical bytes, or each sees
+  the other's result as a new change (§7, Convergence). Today the result depends on which version is passed first (local first: marker
+  order and dominant line ending). Versions must instead be ordered by a key every client computes alike (content MD5).
 
 ## 2. Event Ingestion, Debouncing, Echo Suppression & Rename Handling
 
 ### Local Vault Events (`src/main.ts` → Go)
 - **`OnLocalOpen(path)`** (`workspace.on('file-open')`): **never debounced**; enqueues immediately at `PriorityHigh`.
+  **(multi-client)** Enqueues at `PriorityInteractive` instead, and locks the file at once if a Drive change for it is already known
+  (§7, Open file with a known pending change).
+- **(multi-client) `SetOpenPaths(paths, active)`**: the paths open in a view and the active one, pushed by TypeScript at start and on each
+  `layout-change`. Go keeps them as the in-memory `openPaths` set, so "is this file open?" costs no call into JS.
 - **`OnLocalRename(oldPath, newPath)`** (`vault.on('rename')`): authoritative in-Obsidian rename (for `TFolder`, walks all tracked descendant paths
   in `Cache`). Suppresses follow-up echo, mirrors via `DrivePort.MoveRenameFile` + `Cache.MigrateFilePath` (preserving `LastSyncedRevisionID`),
   or falls back to conflict check if missing on Drive. Remote renames mirror locally via `VaultPort.Rename` (`vault.rename`, no link rewrites).
@@ -92,6 +148,14 @@ type EventSink interface {
 
 ### Google Drive Poller (`changes.list`)
 - Capture `GetStartPageToken()` **before** startup `Full Scan` begins. Poll on active/idle cadence (Advanced settings); skip while `Paused`.
+- **(multi-client) Poll triggers**, in addition to the timer. All coalesce into one pending poll in the `coordinatorLoop`, with a short
+  minimum spacing so a burst of triggers costs one call:
+  - `file-open` and active-leaf change (the user is about to edit; see §7, Fresh on focus).
+  - Window or app becoming visible, and network coming back online.
+  - Start, login and **Resume sync** (the drain gate, §7).
+  - Before a worker's first upload after an idle period.
+- **(multi-client) Cadence**: active cadence while the user is editing, or while another client's stamp was seen in the feed recently
+  (a peer is active); idle cadence otherwise; no timer polls while the window is hidden (the visibility trigger covers the return).
 - Processes `ChangePage` entries:
   1. Check `foldersByID[change.FileID]` **before** inspecting `change.File` (permanently deleted folders with `removed: true` omit `file`).
      Update `folders` cache across all transitions: rename in place, move within sync root, move into sync root (walk subtree), move out of
@@ -104,19 +168,34 @@ type EventSink interface {
   2. Filter scope in O(depth) memory via `foldersByID` parent chain (ignore items outside `syncRoot.RootFolderID` or in excluded paths/MIME).
   3. Resolve path (via `driveIDToPath[fileId]` for existing/renamed/trashed files, or `folder.Path + "/" + name` for new files).
   4. Filter echoes via `recentDriveWrites` and `LastSynced` revision/checksum match; enqueue affected paths at `PriorityHigh`.
-- **Duplicate Drive folders**: When `len(foldersByPath[p]) > 1`, `FindByPath` queries all matching parent IDs, writes target one canonical folder,
-  and `Full Scan` consolidates/cleans duplicate folders.
+- **Duplicate Drive folders**: When `len(foldersByPath[p]) > 1`, `FindByPath` queries all matching parent IDs, writes target one canonical folder
+  (smallest ID; §7, Convergence), and `Full Scan` consolidates/cleans duplicate folders: it moves the children of every other duplicate
+  into the canonical folder, then trashes the emptied duplicates.
 - **Crash-safe token commit**: Track batch completion via a `pendingBatchPaths` set; persist `meta["changeToken"]` once non-errored batch paths
   finish (errored/offline paths move to retry so they cannot starve Drive polling).
+- **(multi-client) Page-by-page ingest**: each `ChangePage` is processed as it arrives, not after the whole drain, so the engine learns
+  of a pending change as early as possible during a long catch-up. The token is still committed only for the completed drain.
+- **(multi-client) `pendingRemote`**: in-memory set of paths that have a Drive change the engine has seen but not resolved. A path is
+  added when the poller enqueues it and when Full Scan finds its Drive side differs from the baseline; it is removed when that path's
+  task finishes. It is not persisted: after a restart, the uncommitted token replays the same entries.
 
 ### Dual Echo Suppression
 - `recentLocalWrites[path]` and `recentDriveWrites[fileID]` store `{expiresAtMs, md5, mtimeMs}` (~15 s TTL) to drop immediate watcher/poll echoes.
 - Secondary check against `FileRecord.LastSynced` handles delayed polls or expired TTLs deterministically.
+- **(multi-client)** A feed entry is this client's own echo exactly when its `headRevisionId` equals `LastSynced.LastSyncedRevisionID`
+  (and its name, parent and `trashed` match the record). The TTL map is only a shortcut. After a crash between an upload and the local
+  commit, the head carries this client's writer stamp and its MD5 equals the local file's: the task re-baselines without transfer.
 
 ## 3. Two-Lane Priority Queue, Worker Pool & Lifecycle
 
 - **Strict priority lanes**: `PriorityHigh` (live Vault/Drive events, `file-open`, startup local stat diff) drains completely before any
   `PriorityBulk` (Full Scan) item is popped.
+- **(multi-client) `PriorityInteractive`**, above `PriorityHigh`: the file the user is looking at. A path enters it when the user opens
+  it (`OnLocalOpen`), or when it is in both `openPaths` and `pendingRemote` (already queued lower: upgraded, like `Bulk → High`). The
+  active file is popped first. The lane is small by construction (open tabs only), so it cannot starve `PriorityHigh`.
+- **(multi-client) Nothing here delays plugin load**: `onload` starts no sync work; `start` returns once the DB is loaded and the local
+  stat diff is queued. The feed drain, Full Scan and all tasks run afterwards in the coordinator and workers. The only thing that ever
+  holds the user is the open-file lock, and only for one file at a time.
 - **Queue deduplication & per-path execution lock**:
   - `queued map[string]*Task` indexes items currently waiting in either lane (`High` or `Bulk`).
   - `inFlight map[string]bool` tracks paths currently executing in a worker; tasks are removed from `queued` upon worker pickup.
@@ -165,6 +244,11 @@ Every task ignores stale trigger payloads and evaluates fresh state in two phase
 3. Lazily compute local SHA-256/MD5 only when local `(size, mtimeMs)` changed or `LastSynced == nil` with matching size (rebaseline check).
 
 ### Phase 2: Classify & Execute
+
+**(multi-client)** Classification first runs the stamp checks of §7 on each Drive version: a lost write (C3) or a stale trash (C6) turns
+an apparent single-sided change into a conflict. Every upload and trash below carries a stamp. Which conflicts are resolved automatically
+and which wait for the user is decided per entry in §8; the rules below are the current behavior.
+
 1. **Identical versions** (equal checksum, or equal `size + mtime + mime` when checksums absent) → update `FileRecord.LastSynced` and return.
 2. **Single-sided change**:
    - Local modified/created, Drive unchanged/absent → upload (`UpdateFile` / `CreateFile` with local `mtimeMs`).
@@ -186,6 +270,9 @@ Every task ignores stale trigger payloads and evaluates fresh state in two phase
 3. **Modify-vs-delete conflict** (one side modified, other side trashed/missing) → flag directly as `Conflict{Kind: "missing"}` for manual
    resolution (no v1 placeholder side-files).
 4. **Content / duplicate conflict (`N >= 2` distinct versions)** → walk `PluginSettings.SyncResolution` in configured order:
+   - **Primary Drive file**: when several Drive files share the path, the one with the smallest ID receives the result and the others
+     are trashed after it is written (§7, Convergence). This choice only decides which file ID survives. Which *content* survives is
+     decided by the rule below, and timestamps take part in that only under `Keep newest` / `Keep oldest`, where the user asked for it.
    - **`Merge (text only)`**: Skip if `DisableTextMerge` or non-text extension. Pre-fetch all Drive version contents + `DownloadRevision(fileID,
      LastSyncedRevisionID)` **before** locking. Inside `WithOpenFileLock`, re-read local, run N-way merge (clean text uses 3-way `diff3`; any
      marker-bearing text uses `nway` `ReconcileText` union, never raw `diff3`), write local. Release lock, re-check `GetFileMeta(fileID).
@@ -272,6 +359,11 @@ Every task ignores stale trigger payloads and evaluates fresh state in two phase
   same path).
 - Symmetric external rename correlation (`Delete→Create` and `Create→Delete`), in-app `OnLocalRename`, and startup offline rename diff.
 - Open-file lock ordering (verify `DownloadFile` / `DownloadRevision` complete *before* `WithOpenFileLock` enters).
+- **(multi-client)** Open with a known pending change: the lock is entered before the download finishes; it is released at
+  `OpenLockTimeoutMs` with the file untouched, and the late write then merges edits typed after the release; `0` never locks early; an
+  open with no known change never locks before its write. `PriorityInteractive` preempts `PriorityHigh`, active file first; an
+  interactive task on a known Drive ID runs while the drain gate is closed and a create does not; `pendingRemote` is filled per page
+  and by Full Scan, and cleared on task completion; `start` returns before the first `changes.list` call.
 - N-version resolution: duplicate Drive files folded by `Merge`, skipped by `Keep Drive` to fall through to `Manual resolution`.
 - Modify-vs-delete and missing-without-trash → `Conflict{Kind: "missing"}`; a Drive `404` flags `missing`, never a local trash; a path
   already flagged `missing` is never deleted automatically.
@@ -285,3 +377,138 @@ Every task ignores stale trigger payloads and evaluates fresh state in two phase
   succeeds; a missing sync root pauses and **Resume** re-creates it; a trashed one mirrors deletions and holds uploads until restored.
 - Full Scan pausing cleanly when conflict resolution pauses, and randomized traversal visiting 100% of vault/Drive entries.
 - `changeToken` persisted only after all tasks in a `changes.list` batch finish (remains unadvanced if paused/canceled mid-batch).
+- **(multi-client)** Two engines sharing one fake Drive (which allows duplicate names, has no conditional write, and delivers the feed
+  with a controllable delay), one parameterized case per §8 entry: both engines reach the same final state, no content is lost, and
+  neither uploads again once they agree. Plus: drain gate holds uploads until the feed is applied; poll triggers coalesce; own echo and
+  crash-after-upload re-baseline without transfer; unstamped writes are reported as external.
+
+## 7. Multi-Client Protocol
+
+### Stamps (`appProperties`)
+
+Written in the same request as the change they describe. Keys are short because key + value is limited to 124 bytes.
+
+| Key | Set by | Value |
+| :--- | :--- | :--- |
+| `vsw` | `CreateFile`, `UpdateFile` | Writer: `meta["clientId"]` of the uploading client. |
+| `vsb` | `CreateFile`, `UpdateFile` | Base: the `headRevisionId` the uploaded content was derived from (the client's baseline at upload; empty on create; for a merge, the Drive head that was merged in). |
+| `vst` | `TrashFile` | Trasher: `clientId` of the client that trashed the file. Cleared (`null`) by `UntrashFile` and by any content upload. |
+| `vstb` | `TrashFile` | The `headRevisionId` the trashing client had as its baseline. Cleared with `vst`. |
+
+- Stamps live on the file, not on each revision: they describe only the latest write and the latest trash.
+- A head with no `vsw`, or a trashed file with no `vst` (and `explicitlyTrashed=true`), was changed outside the plugin (§8, C14).
+- One Go type, `syncstate.Stamp{Client, Base}`, carries both kinds: (`vsw`, `vsb`) as a file's `Write` stamp and (`vst`, `vstb`) as
+  its `Trash` stamp.
+- `SyncedBaseline` gains `Write *Stamp`: the write stamp of the baseline revision, copied from the Drive head whenever the baseline
+  advances (upload or pull). A baseline is **authored here** when `Write.Client` is this client's `clientId`; then `Write.Base` is the
+  revision that upload started from. This is derived on use, not stored, so a client can later tell whether its own write survived.
+
+### Pull Before Push (Client Was Offline, or Just Started)
+
+- **Drain gate**: at start, login, **Resume sync** and on coming back online, workers stay parked until one full `changes.list` drain
+  from the persisted token has been ingested. Reason: folder renames, moves and trashes made by other clients must reach the `folders`
+  cache before any path-based task runs, or a queued upload would re-create a file at its old path.
+  - **Exception**: a `PriorityInteractive` task for a file whose Drive ID is known (from its record or its feed entry) runs while the
+    gate is closed. It reads and writes that file by ID, so it cannot re-create anything at a stale path. A task that would *create* a
+    Drive file waits for the gate like every other.
+- **Per-task fresh state**: each task then gathers both sides anew (§4, Phase 1) and compares the Drive head with its baseline. If the
+  head is still the baseline revision, the local change uploads. Otherwise it is a content conflict (C1, C2), resolved before upload.
+- **Last check**: `GetFileMeta` immediately before `UpdateFile` (existing), now also reading the stamps.
+
+### Fresh on Focus (Client Starts Editing a File Another Client Changed)
+
+- `OnLocalOpen` runs a never-debounced `PriorityInteractive` task for the opened path; it also triggers a poll (§2).
+- If the local file is unchanged since its baseline, the newer Drive content replaces it under `WithOpenFileLock` before the user types.
+- Obsidian cannot hold back typing while that runs. Edits made in the gap make the same file a content conflict (C1), so the merge path
+  is required regardless of how fast notification is.
+
+### Open File With a Known Pending Change
+
+The feed drain and Full Scan run in the background and never hold the user. The one case where the user is made to wait is opening a
+file the engine already knows is out of date:
+
+- **Lock early**: when `OnLocalOpen(path)` finds `path` in `pendingRemote`, the task takes the open-file lock *before* downloading, so
+  the **Synchronizing...** overlay is up before the user can type. Everywhere else the lock is taken late, around the local write only.
+  - The download starts first, in a child goroutine. Inside `WithOpenFileLock`, the task waits for the download or for the timeout,
+    whichever comes first. If the download wins, it writes the file and releases. The existing API is enough; no new lock primitive.
+- **Bounded wait**: `PluginSettings.OpenLockTimeoutMs` (default 5000; `0` turns early locking off; clamped to 60000). At the timeout,
+  or at once when the engine is offline, paused or `NeedsLogin`, the lock is released with the file unchanged. The task keeps running:
+  when the content arrives it takes the normal late lock, and the existing `localSnapshot` re-check sends anything the user typed
+  meanwhile to the merge path (C1) instead of overwriting it.
+- **Only on the open event**: a change that arrives for a file that is already open does not lock early, because the user may be
+  mid-edit. It is still promoted to `PriorityInteractive`, and locks late as today.
+- **Only when already known**: if the file's change has not been ingested yet, the file opens unlocked. The open task's own fresh
+  check of that file (§4, Phase 1) still finds the change and locks late. Tabs restored at startup are in this case until the drain
+  reaches their entries.
+- **Priority while waiting**: the task is in `PriorityInteractive` and passes the drain gate (exception above), so the file the user is
+  waiting on is resolved ahead of the rest of the catch-up.
+
+### Lost-Write Detection (No Conditional Write)
+
+Two clients can both pass the last check and upload; the second upload silently replaces the first as head. The client whose write was
+replaced detects it, because it still holds that content locally:
+
+- On seeing a Drive head `H` that is not its baseline revision, a client reads `H`'s `vsb`:
+  - `vsb` = its baseline revision → `H` descends from what this client has. Ordinary remote change.
+  - `vsb` ≠ its baseline revision, and the baseline is not authored here → this client only missed intermediate revisions. Ordinary remote change;
+    the authors of those revisions check their own.
+  - `vsb` ≠ its baseline revision, and the baseline is authored here → this client's write is not the direct base of `H`. It was either
+    overwritten, or included through a revision this client never saw. Both are handled by one three-way merge: base = the baseline's
+    `Write.Base`, sides = the local file and `H`. If the write was included, the merge reproduces `H` and nothing is uploaded; if it
+    was lost, the merge restores it (C3).
+  - No `vsw` on `H` → external write (C14); if the baseline is authored here, also treat as the previous case.
+- A client offline when its write is replaced runs the same check when it returns; its local file keeps the content until then.
+
+### Trash Stamps
+
+- A trashed file whose `vstb` differs from its `headRevisionId` was trashed by a client that had not seen the latest content (C6).
+- Trashing a folder stamps only the folder. Its files report `trashed` with `explicitlyTrashed=false` and no `vst`; folders have no
+  revision, so there is no `vstb` for them (C11).
+
+### Convergence (No Ping-Pong)
+
+All clients must reach the same state from the same inputs without coordinating:
+
+- **Order-independent merge** (§1): the same versions give the same bytes on every client.
+- **No redundant upload**: a client never uploads content whose MD5 equals the current head's; it re-baselines instead.
+- **One tie-break rule** wherever a winner must be picked among Drive items (duplicate files, duplicate folders, competing names):
+  the smallest ID, by plain string comparison. Never a timestamp: `modifiedTime` comes from device clocks, and a folder's changes when
+  it is renamed or moved, so two clients can read different values and pick different winners.
+  - IDs are opaque (Google documents no structure or ordering), and `files.generateIds` hands them out before the file exists, so the
+    smallest ID is not the oldest item. The rule is arbitrary on purpose; it only has to be the same everywhere.
+  - Picking a survivor never discards content: a duplicate file is trashed only after the resolved content is in the primary, and a
+    duplicate folder only after its children were moved out. Repairing duplicates is therefore deterministic and repeatable.
+  - The code does not match yet. `pickPrimaryDriveFile` (newest `modifiedTime` first) and `gdrive.pickCanonicalFolder` (oldest
+    `modifiedTime` first) must change; Full Scan's folder choice already uses ID only.
+- **Idempotent repairs**: consolidating duplicates or restoring a lost write may be done by two clients at once; the second finds the
+  work done (same MD5, already trashed, already moved) and stops.
+- **Feed lag**: the token is persisted only after a batch is applied (§2), a file may appear more than once, and Full Scan remains the
+  backstop for anything the feed missed.
+
+## 8. Conflict Catalogue
+
+Each entry names the situation and how it is detected. **Resolution is deliberately not decided here**: automatic (by setting) versus
+manual will be chosen per entry later. "Today" is what §4 currently does, for reference.
+
+| ID | Conflict | Detection | Today |
+| :--- | :--- | :--- | :--- |
+| C1 | **Concurrent edit, text**: local file changed and the Drive head is no longer the baseline. | Local hash ≠ baseline and `headRevisionId` ≠ baseline revision. | `SyncResolution` rules; merge may leave `markers`. |
+| C2 | **Concurrent edit, non-text** (PNG, MP4, PDF): as C1 but no merge is possible. | As C1, non-text extension. | `SyncResolution` rules without merge; else `versions`. |
+| C3 | **Lost write**: this client's upload was replaced by an upload that was not based on it. | §7: baseline authored here and head `vsb` ≠ baseline revision. | Not detected. |
+| C4 | **Duplicate file**: two clients created the same path; Drive holds two files with one name. | `FindByPath` returns more than one live file. | N-version resolution; extras trashed. |
+| C5 | **Duplicate folder**: two clients created the same folder path. | `len(foldersByPath[p]) > 1`. | Canonical folder; Full Scan consolidates. |
+| C6 | **Edit versus trash**: one side changed the content, the other trashed the file. Includes a stale trash. | Local changed and Drive trashed; or Drive head changed and local delete confirmed; or `vstb` ≠ `headRevisionId`. | `missing`. |
+| C7 | **Missing without trash**: a synced file is gone on one side with no trash signal (`404`, purged, vault folder unmounted). | Absent, and neither `driveFileFate` nor `localDeleteConfirmed` confirms. | `missing`; never auto-deleted. |
+| C8 | **Rename versus rename**: two clients gave the same file different names or parents. | A pending local rename for a file ID whose Drive name or parent changed from the baseline to something else. | Not distinguished; last `files.update` wins. |
+| C9 | **Rename onto an occupied path**: a rename or move lands on a path where another client created or moved a different file. | After the rename, the path has more than one live file. | Falls into C4. |
+| C10 | **Write into a trashed or removed folder**: a create, upload or move targets a folder another client trashed or moved out of the root. | Target `FolderRecord` trashed or forgotten; or the created file comes back `trashed`. | Only the sync root is checked. |
+| C11 | **Folder trash versus change inside**: one client trashed a folder while another edited or created a file in it. | File `trashed` with `explicitlyTrashed=false` while local changed or is new. | Mirrored as deletions, or `missing` if local changed. |
+| C12 | **Merge base unavailable**: C1 or C3 where the base revision was pruned (over 30 days offline, or 100 revisions) or cannot be downloaded (V1). | `DownloadRevision` reports not found. | Two-way merge fallback. |
+| C13 | **Name collision across platforms**: Drive files whose paths differ only by case, or contain characters a device cannot store. | Case-folded or sanitized path equals another tracked path. | Not handled. |
+| C14 | **External change**: content, name, location or trash state changed by something other than the plugin. | Head without `vsw`; explicit trash without `vst`; move out of the sync root. | Treated as an ordinary remote change. |
+| C15 | **Mass missing**: more than 20 synced files missing at once. | Mass-deletion guard (§4). | Flags each `missing`, pauses. |
+| C16 | **Unresolved merge markers**: a merged file still contains conflict regions. | Markers present after merge. | `markers`. |
+
+- C3, C8, C10, C13 and C14 are new detections; the others exist and gain stamp-based precision.
+- C14 only needs a clear message naming what changed outside the plugin. With `drive.file`, files *created* by other applications are
+  invisible to the engine and cannot be reported at all.

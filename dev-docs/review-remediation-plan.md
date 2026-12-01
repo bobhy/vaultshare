@@ -6,6 +6,8 @@ Items tagged `IR-*` come from the independent second-opinion review in `dev-docs
 
 **Status (2026-11-20): paused for a design review.**
 
+**Update (2026-12-01):** the design review produced the multi-client design. Batch 2's open items are carried forward by `multi-client-rewrite-plan.md` (see its mapping table); Batches 3–5 remain tracked here.
+
 - Sub-batch 1a: done and committed.
 - Sub-batch 2a (B2.6, B2.9, B2.11, B2.12): implemented through three review-and-fix rounds; staged, not committed. The fourth review's 11 findings are open as B2.14.
 - Every other batch and sub-batch is on hold until we've reviewed how the engine's deletion, sync-folder and account state fits together.
@@ -79,9 +81,9 @@ Items tagged `IR-*` come from the independent second-opinion review in `dev-docs
   - Handle `200 OK` / `201 Created` returned by `queryResumableOffset` when the upload already completed on the server.
   - On `308 Resume Incomplete` without a `Range` header, keep `offset` at 0 bytes persisted (with a progress guard against infinite loops) instead of skipping to `end`; bound-check `nextOffset <= total`; allow recovery when `nextOffset == 0`.
 - [ ] **B2.3 (`C12`) Preserve & reconcile duplicate Drive folders in Full Scan (`fullscan.go`, `client.go`):**
-  - Use consistent canonical folder ordering (oldest `ModifiedTime`, then smallest `ID`).
+  - Use consistent canonical folder ordering: smallest `ID` only, no timestamp (decided 2026-12-01; see `sync-engine-design.md` §7, Convergence).
   - Persist all non-trashed duplicate `FolderRecord`s in `Cache` so `GetFoldersByPath` and `ResolveFolderPath` find files and subfolders inside every duplicate folder.
-  - **Added (IR-M2):** use one canonical-folder rule shared by `fullscan.go` and `gdrive.pickCanonicalFolder` (today Full Scan keeps the smallest ID while `EnsureFolderPath` writes into the oldest). Consolidate duplicates during Full Scan, as `sync-engine-design.md` describes: move children into the canonical folder, then trash the empty duplicates.
+  - **Added (IR-M2):** use one canonical-folder rule shared by `fullscan.go` and `gdrive.pickCanonicalFolder` (today Full Scan keeps the smallest ID while `EnsureFolderPath` writes into the oldest). The shared rule is smallest ID only; `pickPrimaryDriveFile` (`resolver.go`) takes the same rule for duplicate files. Consolidate duplicates during Full Scan, as `sync-engine-design.md` describes: move children into the canonical folder, then trash the empty duplicates.
 - [ ] **B2.4 (`H1`) Discover preexisting Drive subfolders before Full Scan & recover on `ErrAlreadyExists` (`resolver.go`):**
   - When `cache.GetFoldersByPath(dir)` is empty in `findDriveFilesAtPath`, resolve non-trashed folder segments on Drive without creating folders (caching discovered `FolderRecord`s) so opening/creating a note in a subfolder before Full Scan merges with any preexisting Drive file.
   - If `CreateFile` returns `gdrive.ErrAlreadyExists`, re-enqueue the path for reconciliation instead of failing the task.

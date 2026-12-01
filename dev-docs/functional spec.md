@@ -132,6 +132,11 @@ will treat them as additional conflicting versions of a file to be reconciled.
 
 Duplicate Drive files may not be detected by event-driven sync as an efficiency concern, but are always detected by Full Scan.
 
+When duplicates are reconciled, the surviving Drive file (or folder) is always the one with the smallest Drive ID, never the newest or
+oldest. The ID says nothing about age; it is just a choice every device makes the same way, so two devices repairing the same duplicates
+agree on the outcome. Nothing is lost by the choice: the reconciled content is written to the survivor before the other files are
+trashed, and a duplicate folder is trashed only after its contents were moved into the survivor.
+
 ### handling file renames
 In-Obsidian renames are handled directly via `vault.on('rename')`. For external renames (where Obsidian emits separate delete and create
 events in unspecified order), the plugin correlates pending deletes and creates symmetrically by size/checksum, and matches vanished vs.
@@ -243,8 +248,12 @@ Alternative setting, appropriate for a secondary, "slave" client:
 ### Settings: Advanced (Timers)
 Configurable timers grouped under an Advanced section in Settings:
 - Local edit hold-down (trailing debounce) timer and max-wait cap for local modification events.
-- Google Drive `changes.list` polling timer (active / idle cadence).
+- Google Drive `changes.list` polling timer (active / idle cadence). The active cadence also applies while another device is making
+  changes. Besides the timer, the plugin checks Drive whenever a file is opened or focused, Obsidian becomes visible, or the network
+  comes back.
 - Periodic Full Scan audit timer.
+- Open file wait limit (proposed): the longest a newly opened file stays locked while a known Drive change for it is fetched
+  (default 5 seconds; 0 means never wait).
 
 ### Command: Full Scan
 
@@ -310,6 +319,48 @@ Sync will then read the content of the file if needed for the sync operation, wr
 user interaction once again.
 Sync will arrange the order of operations to minimize the time that the file is locked out. (e.g, will read any necessary content from Google Drive before locking the file)
 
+#### Opening a file that is known to be out of date (proposed, not implemented yet)
+Catching up with Drive at startup and Full Scan both run in the background. Neither delays Obsidian or plugin load, and neither blocks
+the user from working.
+
+The one exception: if the user opens a file and the plugin already knows Drive has a newer version it has not fetched yet, the file
+shows the "Synchronizing..." overlay immediately, before the user can type, and that file jumps to the front of the sync queue.
+The overlay is removed as soon as the file is up to date.
+
+The wait is limited by the **Open file wait limit** setting. If the new version has not arrived in that time (slow network, offline),
+the overlay is removed and the user can edit the version they have; when the Drive version does arrive, it is reconciled with their
+edits in the usual way. If the plugin does not yet know about a pending change, the file opens normally.
+
+## Multiple devices (proposed, not implemented yet)
+
+The user runs VaultShare on several devices, all logged in to the same Google account and using the same sync root folder. All of them
+may be active at once. Sharing a folder between different Google accounts is not supported.
+
+### A device comes back online
+Device B changed notes while device A was offline. When A reconnects (or Obsidian starts), A first applies everything that changed in
+Drive, and only then sends its own changes. A never overwrites a change it has not seen: a note changed on both devices goes through the
+[sync resolution operations](#sync-resolution-operations).
+
+### Picking up a note another device was editing
+The user edits a note on device B, then opens it on device A. A checks Drive when the note is opened and shows B's version before the
+user types. If the user does start typing before B's version has arrived, both sets of edits are kept and reconciled; neither is dropped.
+
+### Both devices change the same note at the same moment
+Google Drive cannot reject a save that is based on an out-of-date version, so one device's save can replace the other's. The plugin
+marks every save with the device that made it and the version it started from. The device whose save was replaced notices, and puts its
+changes back by merging. For files that cannot be merged (images, video, PDF), the two versions become a conflict.
+
+### Conflicts between devices
+The situations the plugin recognizes are listed in `sync-engine-design.md` §8: the same note edited in two places, the same new note or
+folder created in two places, a note edited on one device and deleted on another, a note renamed differently on two devices, a note
+written into a folder another device deleted, and names that differ only by letter case. Which of these are resolved automatically (by
+setting) and which wait for the user is still to be decided.
+
+### Changes made outside the plugin
+If a synced file is edited, renamed, moved or trashed through the Drive web site or another application, the plugin accepts the change
+and logs a message naming the file and what was changed outside VaultShare. Files *created* outside the plugin stay invisible to it
+(the `drive.file` limitation).
+
 ## Open questions
 1. Slow creation of non-text files: if a non-text file is being written slowly (e.g. during initial Full Scan or an external export),
    syncing before writes finish could cause destructive updates.
@@ -318,3 +369,6 @@ Sync will arrange the order of operations to minimize the time that the file is 
    "Leave Obsidian" / "Flush & Sync Now" button to cancel hold-down timers and drain high-priority sync before switching apps
    (note: Obsidian's mobile plugin API cannot programmatically minimize or switch apps on iOS/Android, so this would likely show a clear
    "Synced — safe to switch" confirmation instead of auto-minimizing).
+3. Multiple devices: for each conflict in `sync-engine-design.md` §8, automatic resolution (by which setting) or manual intervention?
+4. Multiple devices: the Drive behaviors listed as V1–V6 in `sync-engine-design.md` §0 are undocumented or ambiguous and need a live
+   test. V1 (can an old revision be downloaded without Keep Forever) decides whether three-way merge works as designed.

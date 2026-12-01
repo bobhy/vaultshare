@@ -1,0 +1,185 @@
+# VaultShare V2 — Multi-Client Sync Rewrite Plan
+
+Turns the multi-client design into code. The design is everything tagged **(multi-client)** in `sync-engine-design.md` (§0, §7, §8 and
+tagged items), `drive-api-design.md`, `db-design.md`, `bridge-ui-design.md`, and the **Multiple devices** and **Opening a file that is
+known to be out of date** sections of `functional spec.md`. Baseline code: commit `5aec36b`.
+
+**Status (2026-12-01): not started. D1 is decided. Two prerequisites are with the user before coding starts (see Decisions and
+Prerequisites): the conflict policy (D2) and a test Google account (D3).**
+
+## Why a Rewrite and Not a Patch
+
+- `go/syncengine` coordinates through many independently locked pieces of state (`engine.go`, `events.go` and `queue.go` hold most of
+  the package's `sync.Mutex` use). Four review rounds of sub-batch 2a kept finding races between them.
+- The new design adds more shared state of the same kind: `pendingRemote`, `openPaths`, the drain gate, a third priority lane, poll
+  triggers and the peer-active cadence. Adding each behind another mutex would repeat the problem.
+- So Phase 4 moves ownership of all scheduling state into one coordinator goroutine that hands jobs to channel-fed workers and receives
+  results as messages. A mutex remains only around the truly shared `syncstate.Cache`. Decided 2026-12-01 (D1).
+
+## Relationship to `review-remediation-plan.md`
+
+That plan stays the record for Batches 1, 3, 4 and 5. For Batch 2, before starting each phase here, re-read the open items that touch
+the same files and either fold them in (as acceptance tests of the rewritten code) or mark them obsolete there:
+
+| Remediation item | Handled here in |
+| :--- | :--- |
+| B2.2, B2.8 (resumable upload, token manager, Drive client edge cases) | Phase 2, same files as the stamp changes |
+| B2.3 (duplicate folders, canonical rule) | Phase 2 (rule) and Phase 5 (consolidation) |
+| B2.1, B2.7, B2.10, B2.13 (coordinator timer, action lane, change cursor, worker wakeup) | Phase 4, replaced by the coordinator |
+| B2.14 (account-check serialization and the other open fourth-review findings) | Phase 4, as coordinator-owned holds |
+| B2.4, B2.5 (subfolder discovery, rename + edit) | Phase 5 |
+
+## Workflow & Verification Rules
+
+- One phase at a time, in order. Each phase lists its **exit tests**; the phase is done when they pass, not when a review runs clean.
+- Test first: for every behavior item, add the failing test, then the code.
+- After each phase run:
+  ```sh
+  GOCACHE=/tmp/go-build go test -race -count=1 ./go/... && npm test && GOCACHE=/tmp/go-build npm run build && npm run lint
+  ```
+- Then run `/code-review` on the phase's uncommitted changes. Report the findings and agree on which to fix before changing anything.
+  A finding outside the phase's scope goes to the **Backlog** section at the end of this file, not into the phase.
+- Mark items `[x]` as they are verified. Update the design doc and godoc/TSDoc in the same phase as the code, and remove the
+  **(multi-client)** tag from each design item once it is implemented.
+- Stop at the end of each phase for manual testing and the user's commit.
+
+## Phase 0: Verify the Drive Assumptions (Live)
+
+The design rests on six behaviors Google documents ambiguously or not at all (`sync-engine-design.md` §0, V1–V6). Check them before
+writing code that depends on them.
+
+- [ ] **P0.1** A Go program under `go/cmd/drivecheck/` (build tag `livedrive`, never part of the plugin build) that runs V1–V6 against a
+  scratch folder using the real `go/gdrive` client and a refresh token taken from the environment. Runs against the test account the
+  user is setting up (D3); writing the program does not wait for it, running it does.
+- [ ] **P0.2** Run it; record each result with the date next to the assumption in `sync-engine-design.md` §0.
+- [ ] **P0.3** Apply the consequences:
+  - V1 (old revision not downloadable without Keep Forever) → add the `keepRevisionForever` and kept-revision cleanup items to
+    Phase 2, text files only.
+  - V2 or V3 false (stamp not atomic with content; metadata edits create a revision) → stop and revise §7 before Phase 2.
+  - V4–V6 → adjust the fake Drive in Phase 1 to behave as observed.
+
+**Exit**: all six results recorded; design docs amended where a result contradicts them.
+
+## Phase 1: Two-Engine Test Harness
+
+Reviews did not converge partly because the tests exercise one engine against a cooperative fake. Build the harness that can fail.
+
+- [ ] **P1.1** Extract `fakeDrive` and `fakeVault` from `go/syncengine/engine_test.go` into shared test files. Extend the fake Drive to
+  match real Drive: duplicate names allowed, no conditional write, `appProperties`, `explicitlyTrashed` (inherited trash), a new
+  `headRevisionId` per content update, revision pruning on demand, and a feed whose delivery delay each test controls.
+- [ ] **P1.2** A harness that runs N engines, each with its own vault and store, against one fake Drive, with helpers to take a device
+  offline, to interleave two writes inside the check-then-write window, and to wait until all engines are idle.
+- [ ] **P1.3** One convergence assertion used by every multi-engine test: all vaults hold identical content, no content version was
+  lost, and a further idle period produces no uploads.
+- [ ] **P1.4** A parameterized table with one case per conflict C1–C16 (`sync-engine-design.md` §8), each named by its ID. Cases for
+  behavior not yet built are skipped with the phase that will enable them.
+
+**Exit**: existing engine tests pass on the extracted fakes; the harness runs a two-engine edit-and-pull case green.
+
+## Phase 2: Data Model and Drive Client (`go/syncstate`, `go/gdrive`, `go/settings`)
+
+- [ ] **P2.1** `syncstate.Stamp{Client, Base}`; `SyncedBaseline.Write`; `DriveVersionState.Write`, `.Trash`, `.ExplicitlyTrashed`;
+  `SyncedBaseline.AuthoredBy(clientID)`. `DB_VERSION` stays 1. `clientId` kept by `ResetSyncScope`.
+- [ ] **P2.2** `gdrive`: add `explicitlyTrashed,appProperties` to `fileFields`; parse stamps into `DriveFile.Write` / `.Trash`.
+- [ ] **P2.3** `CreateFile`, `UpdateFile`, `TrashFile` take a `Stamp` and send it in the same request (multipart metadata part;
+  resumable initiating request); `UntrashFile` and content uploads clear the trash stamp; over-long values rejected before sending.
+- [ ] **P2.4** `DownloadRevision`: `403 downloadRestrictedForRevision` → not-found.
+- [ ] **P2.5** `pickCanonicalFolder`: smallest ID only.
+- [ ] **P2.6** `PluginSettings.OpenLockTimeoutMs` (default 5000, `0` = off, max 60000) with normalization; regenerate TS via `gents`.
+- [ ] **P2.7** Update `DrivePort` and every caller to pass stamps (engine passes its `clientId` and current baseline revision). No
+  stamp is interpreted yet.
+
+**Exit**: the `go/gdrive` and `go/syncstate` test lists in `drive-api-design.md` §7 and `db-design.md` §6, including the multi-client
+lines; all existing tests green.
+
+## Phase 3: Order-Independent Merge (`go/merge`)
+
+- [ ] **P3.1** Order N-way inputs by content MD5 instead of caller order, for marker order and for the dominant line ending.
+- [ ] **P3.2** Property test: every permutation of the same versions yields identical bytes (extend `prop_test.go`).
+- [ ] **P3.3** Engine callers stop relying on "local first".
+
+**Exit**: permutation property holds; existing merge tests updated where marker order changed.
+
+## Phase 4: Engine Core as Coordinator and Workers (`go/syncengine`)
+
+Behavior-preserving first (P4.1–P4.3), then the new scheduling (P4.4–P4.8).
+
+- [ ] **P4.1** One coordinator goroutine owns: the lanes and `queued` / `inFlight` maps, debounce timers, pending deletes and creates,
+  echo maps, the `folders` view used for feed scoping, poll and Full Scan scheduling, and every hold (paused, `NeedsLogin`, login
+  pending, account check, sync root missing, mass-missing guard). Inputs arrive as messages: vault events, RPCs, timer ticks, worker
+  results.
+- [ ] **P4.2** Workers receive a job on a channel only when the coordinator has decided it is safe to run, and report the outcome as a
+  message. Workers hold no engine locks. `syncstate.Cache` keeps its own synchronization.
+- [ ] **P4.3** Split `engine.go` and `events.go` (about 1,300 lines each) along the coordinator's message types. Port the existing
+  tests; the deletion-safety, trust-trash, drive-scope and login-account suites must pass unchanged in intent.
+- [ ] **P4.4** `PriorityInteractive` lane above `PriorityHigh`, active file first; `SetOpenPaths` and the `openPaths` set.
+- [ ] **P4.5** Poll triggers with coalescing and minimum spacing; active, idle and hidden cadence; peer-active detection from stamps
+  seen in the feed.
+- [ ] **P4.6** Page-by-page feed ingest; `pendingRemote` filled by the poller and by Full Scan, cleared on task completion; token
+  committed only for a completed drain.
+- [ ] **P4.7** Drain gate at start, login, resume and reconnect, with the exception for interactive tasks on a known Drive ID.
+- [ ] **P4.8** `start` returns before the first `changes.list` call.
+
+**Exit**: `go test -race` clean with no engine mutex outside `Cache`; the Phase 4 lines of the test list in `sync-engine-design.md` §6;
+remediation items B2.1, B2.7, B2.10, B2.13 and B2.14 each closed by a test or marked obsolete.
+
+## Phase 5: Stamps in the Resolver, Conflict Detection (`go/syncengine`)
+
+Resolution policy comes from the user's first pass on `sync-engine-design.md` §8 (D2), expected before coding starts. A conflict the
+pass leaves undecided falls back to manual resolution.
+
+- [ ] **P5.1** Every upload and trash carries the stamp; the baseline's `Write` is copied from the Drive head whenever it advances.
+- [ ] **P5.2** Echo detection by revision ID; crash-after-upload re-baseline without transfer.
+- [ ] **P5.3** Lost-write detection and repair by three-way merge on `Write.Base` (C3).
+- [ ] **P5.4** Stale-trash detection from the trash stamp (C6); inherited folder trash versus a change inside (C11).
+- [ ] **P5.5** Primary Drive file is the smallest ID (`pickPrimaryDriveFile`); never upload content whose MD5 equals the head's;
+  duplicate-file and duplicate-folder repairs are idempotent when two engines run them at once (C4, C5).
+- [ ] **P5.6** New detections: rename versus rename (C8), rename onto an occupied path (C9), write into a trashed or removed folder
+  (C10), cross-platform name collision (C13), external change with a message naming the file and what changed (C14).
+- [ ] **P5.7** Missing merge base falls back to two-way (C12).
+- [ ] **P5.8** Implement the automatic resolutions chosen in D2 and any new `ConflictState.Kind` values, with settings and UI.
+
+**Exit**: every case in the Phase 1 conflict table enabled and converging, with P5.8 cases either automatic or asserting a manual
+conflict.
+
+## Phase 6: Open File With a Known Pending Change (`go/syncengine`, `go/cmd/plugin`)
+
+- [ ] **P6.1** Early lock when `OnLocalOpen` finds the path in `pendingRemote`: download starts first, the locked section waits for the
+  download or `OpenLockTimeoutMs`.
+- [ ] **P6.2** Release at the timeout, or at once when offline, paused or `NeedsLogin`, leaving the file untouched; the later write
+  takes the normal late lock and merges edits typed in between.
+- [ ] **P6.3** No early lock for a file that is already open, or when the change is not yet known.
+
+**Exit**: the open-lock lines of the test list in `sync-engine-design.md` §6.
+
+## Phase 7: TypeScript Shell (`src/`, `go/cmd/plugin/service.go`)
+
+- [ ] **P7.1** RPCs `requestPoll` and `setOpenPaths` in `service.go`, `src/wasm/bridge.ts` and `validators.ts`, with bridge tests.
+- [ ] **P7.2** `src/main.ts`: register visible, `online` and `active-leaf-change` triggers and `layout-change` → `setOpenPaths`, all
+  through `this.register*`.
+- [ ] **P7.3** Settings: **Open file wait limit** under Advanced, in both the declarative definitions and the `display()` fallback.
+- [ ] **P7.4** If D2 adds conflict kinds: `ConflictItem`, `ReconcileView` and the status counts.
+
+**Exit**: `npm test`, `npm run build`, `npm run lint` green.
+
+## Phase 8: Two-Device Check and Close-Out
+
+- [ ] **P8.1** With the `obsidian-dev-loop` skill, run two test vaults against one Drive folder and walk the functional spec's
+  **Multiple devices** scenarios, including one device offline and the open-file wait.
+- [ ] **P8.2** Remove remaining **(multi-client)** tags and the status note in `sync-engine-design.md`; godoc and TSDoc complete for
+  every new exported symbol.
+- [ ] **P8.3** Close or re-home what is left of remediation Batch 2; update that plan's status.
+
+## Decisions and Prerequisites
+
+- **D1 (decided 2026-12-01)**: restructure `go/syncengine` around a coordinator goroutine and channel-fed workers (Phase 4).
+- [ ] **D2 (user, before coding starts)**: first pass on `sync-engine-design.md` §8, marking each conflict C1–C16 automatic (and by
+  which setting) or manual. Record the result in that table's resolution column; P5.8 and P7.4 implement it.
+- [ ] **D3 (user, before Phase 0 runs)**: a dedicated test Google account, logged in through the plugin's OAuth client, whose refresh
+  token the live check reads from the environment. The check creates and trashes files only inside its own scratch folder there.
+
+## Backlog
+
+Review findings and ideas outside the current phase's scope.
+
+- **Repair Google Drive duplicates** command (exists in the legacy plugin; deferred 2026-12-01).

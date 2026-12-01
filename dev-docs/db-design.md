@@ -59,6 +59,15 @@ type SyncedBaseline struct {
 	LocalMtimeMs         int64  `json:"localMtimeMs"`
 	DriveModifiedTime    string `json:"driveModifiedTime"` // RFC3339
 	SyncedAtMs           int64  `json:"syncedAtMs"`
+	// (multi-client) Write stamp of the baseline revision, whoever uploaded it; nil when that revision carried none.
+	Write *Stamp `json:"write,omitempty"`
+}
+
+// (multi-client) Stamp records which client made a change to a Drive file and which revision it started from.
+// The one type serves write stamps and trash stamps, in records and in `gdrive` (which already imports `syncstate`).
+type Stamp struct {
+	Client string `json:"client"`         // meta["clientId"] of the client that wrote (vsw) or trashed (vst)
+	Base   string `json:"base,omitempty"` // headRevisionId it started from (vsb / vstb); "" on create
 }
 
 type LocalFileState struct {
@@ -80,6 +89,10 @@ type DriveVersionState struct {
 	SHA256         string `json:"sha256"`
 	HeadRevisionID string `json:"headRevisionId"`
 	Trashed        bool   `json:"trashed,omitempty"`
+	// (multi-client) Stamps and trash origin as last seen on Drive (nil = no stamp: changed outside the plugin).
+	ExplicitlyTrashed bool   `json:"explicitlyTrashed,omitempty"`
+	Write             *Stamp `json:"write,omitempty"` // vsw, vsb
+	Trash             *Stamp `json:"trash,omitempty"` // vst, vstb
 }
 
 type ConflictState struct {
@@ -93,6 +106,13 @@ type ConflictState struct {
   - `DriveFileIDs` must be recomputed before every write as the sorted unique union of `LastSynced.DriveFileID` (if non-empty) and every
     `DriveVersions[i].FileID`.
   - `DriveVersions` slice natively captures 0, 1, or N duplicate-named Drive files at `path` for N-way merge and Reconcile UI listing.
+  - **(multi-client)** `LastSynced.Write` is always the write stamp of `LastSyncedRevisionID`, copied from the Drive head in the same
+    `PutFile` that advances the baseline, whether this client uploaded that revision or pulled it. There is no separate flag to keep in
+    step: "authored here" is derived, `Write != nil && Write.Client == meta["clientId"].ID` (`SyncedBaseline.AuthoredBy(clientID)`).
+    This is what lets a client find out later that its own upload was replaced (`sync-engine-design.md` §7, Lost-write detection).
+  - **(multi-client)** `MigrateFilePath` carries `Write` unchanged, like `LastSyncedRevisionID`.
+  - **(multi-client)** `ConflictState.Kind` stays `"markers" | "versions" | "missing"` for now. Whether the new conflicts in
+    `sync-engine-design.md` §8 need kinds of their own is decided together with their resolution policy.
 
 ### Store 2: `folders`
 - **Primary key**: `driveFolderId`.
@@ -122,7 +142,7 @@ type FolderRecord struct {
 | `"syncRoot"` | `SyncRootMeta` | `VaultShareFolderID`, `RootFolderID`, `RootFolderName` (detects sync root setting changes) |
 | `"changeToken"` | `ChangeTokenMeta` | `StartPageToken`, `UpdatedAtMs` |
 | `"engineState"` | `EngineStateMeta` | `Paused bool` — persisted across restarts; if `true` on load, show persistent Notice (`duration = 0`) |
-| `"clientId"` | `ClientIDMeta` | `ID string` — per-vault UUID for diagnostics/logging |
+| `"clientId"` | `ClientIDMeta` | `ID string` — per-vault UUID for diagnostics/logging. **(multi-client)** Also this client's identity in Drive stamps (`vsw`, `vst`), so it is created once and kept by `ResetSyncScope`: replacing it makes this client stop recognizing its own earlier uploads (they read as another client's, which is safe but skips the lost-write check for them). `ClearAll` may replace it, because it also drops every baseline. |
 | `"fullScan"` | `FullScanMeta` | `Initialized bool`, `LastStartedAtMs`, `LastCompletedAtMs` |
 | `"driveAccount"` | `DriveAccountMeta` | `PermissionID string` — Google account the sync state belongs to; a login with another account resets the sync scope. `CheckPending bool` — set before a new login's token is saved, cleared once its account is confirmed; while set, sync stays blocked, even across restarts. Kept by both `ResetSyncScope` and `ClearAll` (in the same write), since the token outlives them; see `syncstate.ResetSyncScopeMetaKeys` / `ClearAllMetaKeys` |
 
@@ -137,7 +157,15 @@ type FolderRecord struct {
    starving future polls). If killed mid-batch, next startup replays that delta idempotently.
 2. **Local edits on startup**: Immediately after `LoadAll(ctx)`, diff Obsidian's in-memory `vault.getFiles()` (`stat.mtime` + `stat.size`, zero file
    content reads) against `filesByPath` and enqueue changed/created/deleted local files at High priority (also catches edits made while closed).
-3. **Startup Full Scan**: Runs with randomized starting position / traversal order to audit Drive duplicates and recover any unseen remote shifts.
+3. **(multi-client) Crash between an upload and its baseline write**: Drive holds a head stamped with this client's ID that the DB does
+   not know. On the next resolve the head's MD5 equals the local file's, so the task re-baselines without transfer and copies the
+   head's write stamp into `LastSynced.Write`. Because that stamp names this client, the baseline counts as authored here again.
+4. **(multi-client) Schema**: the new fields are optional, so `DB_VERSION` stays 1 and no rebuild is needed. A record written before
+   them reads as `Write == nil`, the same as a baseline whose revision was unstamped: not authored here, so no lost-write check until
+   the baseline next advances. A rebuild would cost more than it saves: it drops every merge base and every record of an offline
+   deletion.
+   - If `clientId` is ever replaced, older baselines stop matching it and so stop counting as authored here, with no cleanup step.
+5. **Startup Full Scan**: Runs with randomized starting position / traversal order to audit Drive duplicates and recover any unseen remote shifts.
 
 ## 5. `syncstate.Store` Interface & Transactions
 
@@ -177,4 +205,7 @@ Run a shared behavioral test suite against `MemoryStore` + `Cache` covering:
 - Duplicate-named Drive folders stored at the same `Path` in `foldersByPath` without overwriting each other.
 - Subtree path updates via `PutFolders` + `MigrateFilePath` on folder rename/move.
 - `conflictPaths` secondary index consistency across setting/clearing `FileRecord.Conflict`.
+- **(multi-client)** `LastSynced.Write` round-trips, survives `MigrateFilePath`, and is `nil` for a record stored without it;
+  `AuthoredBy` is true only for a stamp naming the given client (false for `nil` and for another client); `clientId` is unchanged by
+  `ResetSyncScope`; `Write` / `Trash` on `DriveVersionState` round-trip.
 - Meta persistence round-trip for all 6 keys (`syncRoot`, `changeToken`, `engineState`, `clientId`, `fullScan`, `driveAccount`).

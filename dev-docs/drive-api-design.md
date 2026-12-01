@@ -5,6 +5,9 @@ Human-readable docs live in package godoc (`go/gdrive/`) and module TSDoc (`src/
 Prior art to port: `../test-gdoc/go/gdrive/{auth,transport,client}.go`, `../test-gdoc/src/auth/oauth.ts`,
 and `../test-gdoc/go/cmd/plugin/roundtripper.go`.
 
+Items tagged **(multi-client)** are target design, not implemented yet. They support several devices of one Google account syncing at
+the same time; the protocol and the reason for each Drive feature are in `sync-engine-design.md` §0 and §7.
+
 ## 1. Decisions (Settled)
 
 | Decision | Choice | Consequence |
@@ -71,6 +74,8 @@ Port `TokenManager` from test-gdoc unchanged in behavior:
 
 All requests use explicit `fields` projections. Standard file projection:
 `id,name,mimeType,parents,trashed,modifiedTime,size,md5Checksum,sha256Checksum,headRevisionId`.
+**(multi-client)** The projection adds `explicitlyTrashed,appProperties`. Because `changes.list`, `files.list` and `files.get` all use
+it, stamps arrive with the metadata the engine already fetches, at no extra request.
 
 | `DrivePort` method | Drive call(s) | Notes |
 | :--- | :--- | :--- |
@@ -81,11 +86,11 @@ All requests use explicit `fields` projections. Standard file projection:
 | `GetFileMeta` | `files.get` | |
 | `DownloadFile` | `files.get?alt=media` | |
 | `DownloadRevision` | `revisions.get?alt=media` | `404` → `(nil, false, nil)` (pruned) → engine uses 2-way merge. |
-| `CreateFile` | `files.generateIds` + upload with `id` in metadata | Idempotent retry (see below); sets `modifiedTime` from local mtime. |
-| `UpdateFile` | `files.update` upload (`uploadType=multipart`/`resumable`) | Sets `modifiedTime` from local mtime. |
+| `CreateFile` | `files.generateIds` + upload with `id` in metadata | Idempotent retry (see below); sets `modifiedTime` from local mtime. **(multi-client)** Metadata carries the write stamp. |
+| `UpdateFile` | `files.update` upload (`uploadType=multipart`/`resumable`) | Sets `modifiedTime` from local mtime. **(multi-client)** Metadata carries the write stamp and clears any trash stamp. |
 | `MoveRenameFile` | `files.update?addParents=&removeParents=` + `name` | `parents` is not writable in the body. |
-| `TrashFile` | `files.update` body `{"trashed": true}` | Recoverable; other clients see `trashed` via `changes.list`. |
-| `UntrashFile` | `files.update` body `{"trashed": false}` | Google's documented restore. Behavior for a file trashed only via a trashed parent is undocumented, so callers check the returned `trashed` and location. |
+| `TrashFile` | `files.update` body `{"trashed": true}` | Recoverable; other clients see `trashed` via `changes.list`. **(multi-client)** Same body carries the trash stamp. |
+| `UntrashFile` | `files.update` body `{"trashed": false}` | **(multi-client)** Same body clears the trash stamp. Google's documented restore. Behavior for a file trashed only via a trashed parent is undocumented, so callers check the returned `trashed` and location. |
 | `AccountID` | `about.get?fields=user(permissionId)` | `fields` is required; allowed with `drive.file`. Detects a login with a different account. |
 | `GetStartPageToken` | `changes.getStartPageToken` | |
 | `ListChanges` | `changes.list` (see below) | |
@@ -93,14 +98,40 @@ All requests use explicit `fields` projections. Standard file projection:
 - **`changes.list` request**: `pageToken`, `includeRemoved=true`, `spaces=drive`, `pageSize=1000`,
   `fields=nextPageToken,newStartPageToken,changes(fileId,removed,file(<standard projection>))`. Page through `nextPageToken`;
   `newStartPageToken` is returned to the engine, which persists it only after the batch's tasks finish (see sync-engine-design.md).
+- **(multi-client) Stamps**: `appProperties` written in the same request as the change they describe, never in a follow-up call.
+  A property is removed by sending it as `null`.
+
+  | Operation | Argument | `appProperties` sent |
+  | :--- | :--- | :--- |
+  | Write (`CreateFile`, `UpdateFile`) | `syncstate.Stamp{Client, Base}` | `vsw=<Client>`, `vsb=<Base>`, `vst=null`, `vstb=null` |
+  | Trash (`TrashFile`) | `syncstate.Stamp{Client, Base}` | `vst=<Client>`, `vstb=<Base>` |
+  | Untrash (`UntrashFile`) | none | `vst=null`, `vstb=null` |
+
+  - One type serves both kinds; the method decides which pair of keys it is written to. It is defined in `go/syncstate` (see
+    `db-design.md`) because the same value is persisted in the sync records.
+
+  - For `multipart` and `resumable` uploads the stamp goes in the metadata part (the session-initiating request for `resumable`), so
+    content and stamp belong to one update.
+  - Each key + value must fit in 124 bytes (UTF-8). `Client` is a UUID (36 bytes); the client rejects a longer value
+    before sending, instead of letting Drive fail the upload.
+  - `DriveFile` exposes the parsed stamps as `Write *syncstate.Stamp` and `Trash *syncstate.Stamp` (`nil` when the keys are absent)
+    and `ExplicitlyTrashed`. Unknown `appProperties`
+    keys are ignored. `gdrive` only carries stamps; `syncengine` interprets them.
+- **(multi-client) No conditional write**: `files.update` accepts no `If-Match` or other precondition, so the client offers no
+  compare-and-set. `UpdateFile` and `TrashFile` always apply; detecting an overwrite is the engine's job.
+- **(multi-client) `keepRevisionForever`**: not sent today. Whether it is needed for mergeable text files depends on live test V1
+  (`sync-engine-design.md` §0). If it is, `UpdateFile` gains the flag and the client needs `revisions.list` / `revisions.delete` to stay
+  under 200 kept revisions per file.
 - **Uploads**: `multipart` when size ≤ 5 MiB; otherwise `resumable` session with chunks that are multiples of 256 KiB (default 4 MiB),
   omitting `Authorization` on chunk `PUT`s (pre-authorized session URI), resuming from server `Range` on failure, and restarting on `404`/`410`.
 - **Duplicate prevention**:
   - Call `files.generateIds` (`space=drive`, `type=files`) **once before** the retry loop; a retried create reuses that ID and treats
     `409 Conflict` → `files.get` verification (exists, non-trashed, matching size/md5) as idempotent success.
   - Per-`(parentID, name)` in-process single-flight lock (not folder-wide across 30 s retries) with a `files.list` existence check before create.
-    When `foldersByPath` has duplicate Drive folders, `EnsureFolderPath`/creates target one canonical folder (oldest `modifiedTime`/smallest ID)
-    while `FindByPath` queries all matching parent IDs. Cross-client duplicates are resolved by Full Scan + N-version resolution.
+    When `foldersByPath` has duplicate Drive folders, `EnsureFolderPath`/creates target one canonical folder: the one with the
+    smallest ID (plain string comparison). No timestamp takes part, so every client picks the same folder (`sync-engine-design.md` §7,
+    Convergence). The code does not match yet: `pickCanonicalFolder` sorts by `modifiedTime` first.
+    Meanwhile `FindByPath` queries all matching parent IDs. Cross-client duplicates are resolved by Full Scan + N-version resolution.
 
 ## 6. Field Semantics Relied Upon (Verified in Drive v3 `File` Reference)
 
@@ -109,6 +140,15 @@ All requests use explicit `fields` projections. Standard file projection:
 - `sha256Checksum`: output only, populated for files with content stored in Drive.
 - Revisions: non-head revisions are auto-pruned (~30 days or after 100 revisions); `lastSyncedRevisionId` may disappear, so callers must
   handle `DownloadRevision` returning not-found.
+- **Conflict with Google's guide, unresolved**: the manage-revisions guide says only revisions marked Keep Forever can be downloaded
+  (`403 downloadRestrictedForRevision`), which contradicts the line above. Until live test V1 settles it, `DownloadRevision` must treat
+  that `403` like not-found.
+- `headRevisionId` applies to every uploaded (binary-content) file, whatever its type: Markdown, PNG, MP4.
+- `appProperties`: private to the requesting app; at most 30 per file per app; 124 bytes per key + value; `null` clears an entry.
+- `explicitlyTrashed`: true when the file itself was trashed, false when it only inherits `trashed` from a parent folder.
+- `changes.list`: entries are chronological and page tokens do not expire. Google documents no bound on how long a write takes to appear,
+  and does not say a file appears only once per page.
+- Not relied upon: `version` (not confirmed to change on metadata-only edits) and ordering by `modifiedTime`.
 
 ## 7. Testing (`go test ./go/gdrive/...`)
 
@@ -119,4 +159,8 @@ All requests use explicit `fields` projections. Standard file projection:
 - `CreateFile` idempotency: simulated timeout then retry with the same generated ID yields one file.
 - Resumable upload resumes from server `Range` after a failed chunk.
 - `DownloadRevision` `404` → not-found (no error).
+- **(multi-client)** Stamps: write, trash and untrash requests carry exactly the `appProperties` in the table above, in the same
+  request as content or `trashed` (multipart metadata part; resumable initiating request); stamps parse back from `files.get`,
+  `files.list` and `changes.list`; an over-long stamp value is rejected before any request; `explicitlyTrashed` is mapped.
+- **(multi-client)** `DownloadRevision` `403 downloadRestrictedForRevision` → not-found (no error).
 - `NeedsLogin` transitions tested in `go/syncengine` with a fake `DrivePort` returning `*gdrive.AuthError`.
