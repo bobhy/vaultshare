@@ -453,9 +453,10 @@ replaced detects it, because it still holds that content locally:
   - `vsb` ≠ its baseline revision, and the baseline is not authored here → this client only missed intermediate revisions. Ordinary remote change;
     the authors of those revisions check their own.
   - `vsb` ≠ its baseline revision, and the baseline is authored here → this client's write is not the direct base of `H`. It was either
-    overwritten, or included through a revision this client never saw. Both are handled by one three-way merge: base = the baseline's
-    `Write.Base`, sides = the local file and `H`. If the write was included, the merge reproduces `H` and nothing is uploaded; if it
-    was lost, the merge restores it (C3).
+    overwritten, or included through a revision this client never saw. One three-way merge tells them apart: base = the baseline's
+    `Write.Base`, sides = the local file and `H`. If the merge reproduces `H`, the write was included: nothing is uploaded and no
+    conflict is raised. If it differs from `H`, the write was lost: the engine raises a manual conflict (C3) and uploads nothing.
+    A non-text file cannot be merged: local MD5 equal to `H`'s means included, anything else is C3.
   - No `vsw` on `H` → external write (C14); if the baseline is authored here, also treat as the previous case.
 - A client offline when its write is replaced runs the same check when it returns; its local file keeps the content until then.
 
@@ -487,28 +488,34 @@ All clients must reach the same state from the same inputs without coordinating:
 
 ## 8. Conflict Catalogue
 
-Each entry names the situation and how it is detected. **Resolution is deliberately not decided here**: automatic (by setting) versus
-manual will be chosen per entry later. "Today" is what §4 currently does, for reference.
+Each entry names the situation, how it is detected and how it is handled (decided 2026-12-01).
 
-| ID | Conflict | Detection | Today |
-| :--- | :--- | :--- | :--- |
-| C1 | **Concurrent edit, text**: local file changed and the Drive head is no longer the baseline. | Local hash ≠ baseline and `headRevisionId` ≠ baseline revision. | `SyncResolution` rules; merge may leave `markers`. |
-| C2 | **Concurrent edit, non-text** (PNG, MP4, PDF): as C1 but no merge is possible. | As C1, non-text extension. | `SyncResolution` rules without merge; else `versions`. |
-| C3 | **Lost write**: this client's upload was replaced by an upload that was not based on it. | §7: baseline authored here and head `vsb` ≠ baseline revision. | Not detected. |
-| C4 | **Duplicate file**: two clients created the same path; Drive holds two files with one name. | `FindByPath` returns more than one live file. | N-version resolution; extras trashed. |
-| C5 | **Duplicate folder**: two clients created the same folder path. | `len(foldersByPath[p]) > 1`. | Canonical folder; Full Scan consolidates. |
-| C6 | **Edit versus trash**: one side changed the content, the other trashed the file. Includes a stale trash. | Local changed and Drive trashed; or Drive head changed and local delete confirmed; or `vstb` ≠ `headRevisionId`. | `missing`. |
-| C7 | **Missing without trash**: a synced file is gone on one side with no trash signal (`404`, purged, vault folder unmounted). | Absent, and neither `driveFileFate` nor `localDeleteConfirmed` confirms. | `missing`; never auto-deleted. |
-| C8 | **Rename versus rename**: two clients gave the same file different names or parents. | A pending local rename for a file ID whose Drive name or parent changed from the baseline to something else. | Not distinguished; last `files.update` wins. |
-| C9 | **Rename onto an occupied path**: a rename or move lands on a path where another client created or moved a different file. | After the rename, the path has more than one live file. | Falls into C4. |
-| C10 | **Write into a trashed or removed folder**: a create, upload or move targets a folder another client trashed or moved out of the root. | Target `FolderRecord` trashed or forgotten; or the created file comes back `trashed`. | Only the sync root is checked. |
-| C11 | **Folder trash versus change inside**: one client trashed a folder while another edited or created a file in it. | File `trashed` with `explicitlyTrashed=false` while local changed or is new. | Mirrored as deletions, or `missing` if local changed. |
-| C12 | **Merge base unavailable**: C1 or C3 where the base revision was pruned (over 30 days offline, or 100 revisions) or cannot be downloaded (V1). | `DownloadRevision` reports not found. | Two-way merge fallback. |
-| C13 | **Name collision across platforms**: Drive files whose paths differ only by case, or contain characters a device cannot store. | Case-folded or sanitized path equals another tracked path. | Not handled. |
-| C14 | **External change**: content, name, location or trash state changed by something other than the plugin. | Head without `vsw`; explicit trash without `vst`; move out of the sync root. | Treated as an ordinary remote change. |
-| C15 | **Mass missing**: more than 20 synced files missing at once. | Mass-deletion guard (§4). | Flags each `missing`, pauses. |
-| C16 | **Unresolved merge markers**: a merged file still contains conflict regions. | Markers present after merge. | `markers`. |
+- **Today** is what §4 currently does, for reference.
+- **Handling** is the resolution to implement. "Same" means as **Today**.
+- **Manual** means the user chooses: keep the local file, keep the remote file, run an N-way merge (text only), or defer. If one side
+  is deleted or missing, choosing that side deletes the other file.
+- **Latent bug** means the condition is not detected today. The interim handling is listed; each has a `TODO(C<n>)` in the code for a
+  proper resolution later.
 
-- C3, C8, C10, C13 and C14 are new detections; the others exist and gain stamp-based precision.
-- C14 only needs a clear message naming what changed outside the plugin. With `drive.file`, files *created* by other applications are
-  invisible to the engine and cannot be reported at all.
+| ID | Conflict | Detection | Today | Handling |
+| :--- | :--- | :--- | :--- | :--- |
+| C1 | **Concurrent edit, text**: local file changed and the Drive head is no longer the baseline. | Local hash ≠ baseline and `headRevisionId` ≠ baseline revision. | `SyncResolution` rules; merge may leave `markers`. | Same. |
+| C2 | **Concurrent edit, non-text** (PNG, MP4, PDF): as C1 but no merge is possible. | As C1, non-text extension. | `SyncResolution` rules without merge; else `versions`. | Same. |
+| C3 | **Lost write**: this client's upload was replaced by an upload that was not based on it. | §7: baseline authored here and head `vsb` ≠ baseline revision. | Not detected. | The §7 merge is the test. Result equals the head: nothing was lost, no conflict. Otherwise manual. |
+| C4 | **Duplicate file**: two clients created the same path; Drive holds two files with one name. | `FindByPath` returns more than one live file. | N-version resolution; extras trashed. | Same. |
+| C5 | **Duplicate folder**: two clients created the same folder path. | `len(foldersByPath[p]) > 1`. | Canonical folder; Full Scan consolidates. | Same. |
+| C6 | **Edit versus trash**: one side changed the content, the other trashed the file. Includes a stale trash. | Local changed and Drive trashed; or Drive head changed and local delete confirmed; or `vstb` ≠ `headRevisionId`. | `missing`. | Manual. |
+| C7 | **Missing without trash**: a synced file is gone on one side with no trash signal (`404`, purged, vault folder unmounted). | Absent, and neither `driveFileFate` nor `localDeleteConfirmed` confirms. | `missing`; never auto-deleted. | Manual. |
+| C8 | **Rename versus rename**: two clients gave the same file different names or parents. | A pending local rename for a file ID whose Drive name or parent changed from the baseline to something else. | Not distinguished; last `files.update` wins. | Latent bug. Interim: same (last `files.update` wins). |
+| C9 | **Rename onto an occupied path**: a rename or move lands on a path where another client created or moved a different file. | After the rename, the path has more than one live file. | Falls into C4. | As C4. |
+| C10 | **Write into a trashed or removed folder**: a create, upload or move targets a folder another client trashed or moved out of the root. | Target `FolderRecord` trashed or forgotten; or the created file comes back `trashed`. | Only the sync root is checked. | Latent bug. Interim: same outcome, plus a log message naming the file and the folder. |
+| C11 | **Folder trash versus change inside**: one client trashed a folder while another edited or created a file in it. | File `trashed` with `explicitlyTrashed=false` while local changed or is new. | Mirrored as deletions, or `missing` if local changed. | Same. |
+| C12 | **Merge base unavailable**: C1 or C3 where the base revision was pruned (over 30 days offline, or 100 revisions) or cannot be downloaded (V1). | `DownloadRevision` reports not found. | Two-way merge fallback. | Same. |
+| C13 | **Name collision across platforms**: Drive files whose paths differ only by case, or contain characters a device cannot store. | Case-folded or sanitized path equals another tracked path. | Not handled. | Latent bug. Interim: treat as C4. |
+| C14 | **External change**: content, name, location or trash state changed by something other than the plugin. | Head without `vsw`; explicit trash without `vst`; move out of the sync root. | Treated as an ordinary remote change. | Latent bug. Interim: same outcome, plus a log message naming the file and what changed. |
+| C15 | **Mass missing**: more than 20 synced files missing at once. | Mass-deletion guard (§4). | Flags each `missing`, pauses. | Same. |
+| C16 | **Unresolved merge markers**: a merged file still contains conflict regions. | Markers present after merge. | `markers`. | Manual; stays a conflict until the markers are removed. |
+
+- C3 is a new detection. C8, C10, C13 and C14 are latent bugs: detection is added now, a full resolution is not. The others exist and
+  gain stamp-based precision.
+- C14: with `drive.file`, files *created* by other applications are invisible to the engine and cannot be reported at all.

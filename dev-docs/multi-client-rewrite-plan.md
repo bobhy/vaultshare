@@ -4,8 +4,7 @@ Turns the multi-client design into code. The design is everything tagged **(mult
 tagged items), `drive-api-design.md`, `db-design.md`, `bridge-ui-design.md`, and the **Multiple devices** and **Opening a file that is
 known to be out of date** sections of `functional spec.md`. Baseline code: commit `5aec36b`.
 
-**Status (2026-12-01): not started. D1 is decided. Two prerequisites are with the user before coding starts (see Decisions and
-Prerequisites): the conflict policy (D2) and a test Google account (D3).**
+**Status (2026-12-01): not started. All decisions and prerequisites are settled (D1–D3); Phase 0 is next.**
 
 ## Why a Rewrite and Not a Patch
 
@@ -125,19 +124,23 @@ remediation items B2.1, B2.7, B2.10, B2.13 and B2.14 each closed by a test or ma
 
 ## Phase 5: Stamps in the Resolver, Conflict Detection (`go/syncengine`)
 
-Resolution policy comes from the user's first pass on `sync-engine-design.md` §8 (D2), expected before coding starts. A conflict the
-pass leaves undecided falls back to manual resolution.
+Resolution policy is the **Handling** column of `sync-engine-design.md` §8 (D2). "Manual" there means the user chooses the local
+file, the remote file, an N-way merge (text only) or to defer; choosing a deleted or missing side deletes the other.
 
 - [ ] **P5.1** Every upload and trash carries the stamp; the baseline's `Write` is copied from the Drive head whenever it advances.
 - [ ] **P5.2** Echo detection by revision ID; crash-after-upload re-baseline without transfer.
-- [ ] **P5.3** Lost-write detection and repair by three-way merge on `Write.Base` (C3).
+- [ ] **P5.3** Lost-write detection (C3): run the three-way merge on `Write.Base` as the test. Result equals the head (or, for a
+  non-text file, local MD5 equals the head's): no conflict, no upload. Otherwise raise a manual conflict.
 - [ ] **P5.4** Stale-trash detection from the trash stamp (C6); inherited folder trash versus a change inside (C11).
 - [ ] **P5.5** Primary Drive file is the smallest ID (`pickPrimaryDriveFile`); never upload content whose MD5 equals the head's;
-  duplicate-file and duplicate-folder repairs are idempotent when two engines run them at once (C4, C5).
-- [ ] **P5.6** New detections: rename versus rename (C8), rename onto an occupied path (C9), write into a trashed or removed folder
-  (C10), cross-platform name collision (C13), external change with a message naming the file and what changed (C14).
+  duplicate-file and duplicate-folder repairs stay automatic and are idempotent when two engines run them at once (C4, C5).
+- [ ] **P5.6** Latent bugs, interim handling only, each with a `TODO(C<n>)` comment at the detection site pointing to §8:
+  rename versus rename (C8, last `files.update` wins); write into a trashed or removed folder (C10, log message); cross-platform
+  name collision (C13, treated as C4); external change (C14, log message naming the file and what changed). Rename onto an occupied
+  path (C9) is handled as C4.
 - [ ] **P5.7** Missing merge base falls back to two-way (C12).
-- [ ] **P5.8** Implement the automatic resolutions chosen in D2 and any new `ConflictState.Kind` values, with settings and UI.
+- [ ] **P5.8** Manual conflicts (C3, C6, C7, C16) offer local, remote, N-way merge (text) and defer; add any new
+  `ConflictState.Kind` values this needs. C16 stays a conflict until the markers are gone. The rest keep today's behaviour.
 
 **Exit**: every case in the Phase 1 conflict table enabled and converging, with P5.8 cases either automatic or asserting a manual
 conflict.
@@ -158,7 +161,7 @@ conflict.
 - [ ] **P7.2** `src/main.ts`: register visible, `online` and `active-leaf-change` triggers and `layout-change` → `setOpenPaths`, all
   through `this.register*`.
 - [ ] **P7.3** Settings: **Open file wait limit** under Advanced, in both the declarative definitions and the `display()` fallback.
-- [ ] **P7.4** If D2 adds conflict kinds: `ConflictItem`, `ReconcileView` and the status counts.
+- [ ] **P7.4** For the conflict kinds and choices P5.8 adds: `ConflictItem`, `ReconcileView` and the status counts.
 
 **Exit**: `npm test`, `npm run build`, `npm run lint` green.
 
@@ -173,13 +176,15 @@ conflict.
 ## Decisions and Prerequisites
 
 - **D1 (decided 2026-12-01)**: restructure `go/syncengine` around a coordinator goroutine and channel-fed workers (Phase 4).
-- [ ] **D2 (user, before coding starts)**: first pass on `sync-engine-design.md` §8, marking each conflict C1–C16 automatic (and by
-  which setting) or manual. Record the result in that table's resolution column; P5.8 and P7.4 implement it.
-- [ ] **D3 (user, before Phase 0 runs)**: a dedicated test Google account, logged in through the plugin's OAuth client, whose refresh
-  token the live check reads from the environment. The check creates and trashes files only inside its own scratch folder there.
+- [x] **D2 (decided 2026-12-01)**: the **Handling** column of `sync-engine-design.md` §8. C3 uses the merge as its test and is manual
+  only when a write was really lost; C4 stays automatic; C8, C10, C13 and C14 are latent bugs with interim handling and a `TODO` in
+  the code (P5.6).
+- [x] **D3 (ready 2026-12-01)**: a dedicated test Google account. The live check reads its refresh token from the environment and
+  creates and trashes files only inside its own scratch folder there.
 
 ## Backlog
 
 Review findings and ideas outside the current phase's scope.
 
 - **Repair Google Drive duplicates** command (exists in the legacy plugin; deferred 2026-12-01).
+- Proper resolutions for the latent bugs C8, C10, C13 and C14 (`sync-engine-design.md` §8); P5.6 leaves a `TODO` at each.
