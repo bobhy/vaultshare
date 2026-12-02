@@ -643,6 +643,8 @@ func (e *Engine) tryMergeConflict(
 			postWriteStat = freshStat
 		}
 
+		// Order doesn't matter: ReconcileVersions sorts versions by content, so
+		// every client merging the same copies gets the same bytes.
 		versions := make([]string, 0, len(driveContents)+1)
 		if hasLocal {
 			versions = append(versions, curLocal)

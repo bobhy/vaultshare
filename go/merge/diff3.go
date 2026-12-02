@@ -3,8 +3,10 @@
 // Markdown backtick-fenced markers and plain text conflict markers.
 //
 // The Reconcile functions accept LF and CRLF input in any mix: diffing and merging
-// run on LF-normalized lines, and the result is re-emitted in the dominant line
-// ending of the first input (the local file), so merges keep CRLF files CRLF.
+// run on LF-normalized lines. ReconcileVersions, the N-way merge the sync engine
+// uses, sorts its inputs into a canonical order so the result never depends on
+// argument order, and always emits LF. ReconcileText and ReconcileTextWith, which
+// the engine doesn't use, re-emit the dominant line ending of the local input.
 package merge
 
 import "slices"

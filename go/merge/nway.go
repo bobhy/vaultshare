@@ -1,6 +1,8 @@
 package merge
 
 import (
+	"bytes"
+	"crypto/md5"
 	"fmt"
 	"path"
 	"regexp"
@@ -890,17 +892,43 @@ func reconcileExpandedClean(cleanBase string, hasBase bool, versions []string, c
 // ReconcileVersions folds N distinct versions (e.g. local + 1..K Drive duplicates).
 // When hasBase is false, falls back to minimal 2-way diffing across versions.
 //
-// Line endings are handled as in ReconcileTextWith: versions that differ only in line
-// endings count as one, and Content uses the dominant line ending of the first version
-// that has a line break (falling back to base), so passing the local file first keeps
-// its convention.
+// The result does not depend on the order of versions: they are first put in
+// canonical order (see canonicalOrder), so every client merging the same set of
+// versions produces identical bytes, whichever copy it holds locally. Marker
+// alternatives (A1, A2, ...) follow that order.
+//
+// Line endings: versions that differ only in line endings count as one, and Content
+// always uses LF, whatever the inputs used. VaultShare keeps text files LF on every
+// device (dev-docs/sync-engine-design.md §1), so a merge never produces CRLF.
 func ReconcileVersions(base string, hasBase bool, versions []string, style MarkerStyle) ReconcileResult {
-	eol := pickLineEnding(append(slices.Clone(versions), base)...)
-	normalized := make([]string, len(versions))
-	for i, v := range versions {
-		normalized[i] = normalizeLF(v)
+	return reconcileVersionsLF(normalizeLF(base), hasBase, canonicalOrder(versions), style)
+}
+
+// canonicalOrder returns versions LF-normalized and sorted by the MD5 of that
+// text, a key every client computes alike (dev-docs/sync-engine-design.md §7,
+// Convergence). Equal digests mean equal text in practice; the text breaks any
+// tie so the order is total.
+func canonicalOrder(versions []string) []string {
+	type keyed struct {
+		sum [md5.Size]byte
+		v   string
 	}
-	return withLineEnding(reconcileVersionsLF(normalizeLF(base), hasBase, normalized, style), eol)
+	ks := make([]keyed, len(versions))
+	for i, v := range versions {
+		lf := normalizeLF(v)
+		ks[i] = keyed{sum: md5.Sum([]byte(lf)), v: lf}
+	}
+	slices.SortFunc(ks, func(a, b keyed) int {
+		if c := bytes.Compare(a.sum[:], b.sum[:]); c != 0 {
+			return c
+		}
+		return strings.Compare(a.v, b.v)
+	})
+	out := make([]string, len(ks))
+	for i, k := range ks {
+		out[i] = k.v
+	}
+	return out
 }
 
 // reconcileVersionsLF implements ReconcileVersions on LF-normalized inputs.

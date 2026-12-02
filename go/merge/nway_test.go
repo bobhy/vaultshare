@@ -153,15 +153,14 @@ func TestDiff3MergeInsertionAtEditAndDeleteBoundary(t *testing.T) {
 
 func TestReconcileVersionsThreeWayAndTwoWayInsertions(t *testing.T) {
 	t.Run("3 versions without base preserves all 3 alternatives", func(t *testing.T) {
-		res := ReconcileVersions("", false, []string{
-			"header\nA\nfooter",
-			"header\nB\nfooter",
-			"header\nC\nfooter",
-		}, MarkerStyleBacktick)
+		versions := []string{"header\nA\nfooter", "header\nB\nfooter", "header\nC\nfooter"}
+		res := ReconcileVersions("", false, versions, MarkerStyleBacktick)
 		if res.Kind != "folded" {
 			t.Fatalf("expected folded, got %+v", res)
 		}
-		for _, want := range []string{"`===== A1`\nA", "`===== A2`\nB", "`===== A3`\nC"} {
+		// Alternatives are labelled in canonical (content MD5) order, not input
+		// order: md5 of A < C < B.
+		for _, want := range []string{"`===== A1`\nA", "`===== A2`\nC", "`===== A3`\nB"} {
 			if !strings.Contains(res.Content, want) {
 				t.Fatalf("missing %q in:\n%s", want, res.Content)
 			}
@@ -169,15 +168,12 @@ func TestReconcileVersionsThreeWayAndTwoWayInsertions(t *testing.T) {
 	})
 
 	t.Run("3 versions with pure-insertion base preserves all 3 alternatives", func(t *testing.T) {
-		res := ReconcileVersions("header\nfooter", true, []string{
-			"header\nA\nfooter",
-			"header\nB\nfooter",
-			"header\nC\nfooter",
-		}, MarkerStyleBacktick)
+		versions := []string{"header\nA\nfooter", "header\nB\nfooter", "header\nC\nfooter"}
+		res := ReconcileVersions("header\nfooter", true, versions, MarkerStyleBacktick)
 		if res.Kind != "folded" {
 			t.Fatalf("expected folded, got %+v", res)
 		}
-		for _, want := range []string{"`===== A1`\nA", "`===== A2`\nB", "`===== A3`\nC"} {
+		for _, want := range []string{"`===== A1`\nA", "`===== A2`\nC", "`===== A3`\nB"} {
 			if !strings.Contains(res.Content, want) {
 				t.Fatalf("missing %q in:\n%s", want, res.Content)
 			}
@@ -420,20 +416,37 @@ func TestReconcileLineEndings(t *testing.T) {
 			wantContent: "a2\r\nb\r\nc\r\nd2",
 		},
 		{
-			name: "ReconcileVersions follows the first version's CRLF",
+			name: "ReconcileVersions emits LF when a CRLF version is passed first",
 			run: func() ReconcileResult {
 				return ReconcileVersions("a\nb\nc\nd\ne", true, []string{"a2\r\nb\r\nc\r\nd\r\ne", "a\nb\nc2\nd\ne", "a\nb\nc\nd\ne2"}, MarkerStylePlain)
 			},
 			wantKind:    "clean",
-			wantContent: "a2\r\nb\r\nc2\r\nd\r\ne2",
+			wantContent: "a2\nb\nc2\nd\ne2",
 		},
 		{
-			name: "ReconcileVersions without base follows the first version's CRLF",
+			name: "ReconcileVersions emits LF when every version and the base are CRLF",
 			run: func() ReconcileResult {
-				return ReconcileVersions("", false, []string{"a\r\nL", "a\nR"}, MarkerStylePlain)
+				return ReconcileVersions("a\r\nb\r\nc", true, []string{"a2\r\nb\r\nc", "a\r\nb\r\nc2"}, MarkerStylePlain)
 			},
-			wantKind:    "folded",
-			wantContent: toCRLF(ReconcileVersions("", false, []string{"a\nL", "a\nR"}, MarkerStylePlain).Content),
+			wantKind:    "clean",
+			wantContent: "a2\nb\nc2",
+		},
+		{
+			name: "ReconcileVersions: copies differing only in line endings count as one, emitted LF",
+			run: func() ReconcileResult {
+				return ReconcileVersions("x", true, []string{"a\r\nb", "a\nb"}, MarkerStylePlain)
+			},
+			wantKind:    "clean",
+			wantContent: "a\nb",
+		},
+		{
+			name: "ReconcileVersions without base, mixed line endings, emits LF markers",
+			run: func() ReconcileResult {
+				return ReconcileVersions("", false, []string{"a\nR", "a\r\nL"}, MarkerStylePlain)
+			},
+			wantKind: "folded",
+			// md5("a\nL") < md5("a\nR"), so L is A1 whichever order they come in.
+			wantContent: "a\n<<<<< conflict\n===== base\n===== A1\nL\n===== A2\nR\n>>>>> conflict",
 		},
 	}
 	for _, tc := range tests {

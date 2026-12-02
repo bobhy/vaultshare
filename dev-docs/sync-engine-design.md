@@ -112,12 +112,15 @@ type EventSink interface {
   (`<<<<< conflict`, `===== base`, `>>>>> conflict`) for other text files.
 - Keep whole-line diff3 conflict regions and add iterative N-way folding across `N >= 2` versions (local + 1..K Drive duplicates) against the
   fetched `LastSyncedRevisionID` base (or 2-way N-way fallback when pruned/unseeded).
-- Line endings: inputs are LF-normalized for diffing, and versions differing only in line endings count as one. `ReconcileTextWith` and
-  `ReconcileVersions` re-emit `Content` in the dominant line ending of the first input with a line break (the resolver passes local first),
-  so a merge keeps a CRLF file CRLF. Mixed-ending files come out uniform.
-- **(multi-client) Order-independent output**: two clients merging the same set of versions must produce identical bytes, or each sees
-  the other's result as a new change (§7, Convergence). Today the result depends on which version is passed first (local first: marker
-  order and dominant line ending). Versions must instead be ordered by a key every client computes alike (content MD5).
+- Line endings: **text files are LF on every device and on Drive** (decided 2026-12-02; CRLF must never reach a non-Windows device).
+  Inputs are LF-normalized for diffing, versions differing only in line endings count as one, and `ReconcileVersions` always emits
+  LF. (`ReconcileTextWith`, which the engine doesn't use, keeps the local side's line ending.)
+  - **(multi-client)** Not yet enforced outside merges: plain uploads and pulls copy bytes unchanged, so a CRLF file written on Windows
+    reaches other devices as CRLF. Normalizing text files to LF on upload and pull is rewrite plan P5.9.
+- **Order-independent output**: two clients merging the same set of versions must produce identical bytes, or each sees the other's
+  result as a new change (§7, Convergence). `ReconcileVersions` therefore sorts its versions first by the MD5 of their LF-normalized
+  text (raw bytes break ties), so marker alternatives (A1, A2, ...), folding order and line ending never depend on caller order. A
+  property test checks every permutation of random version sets.
 
 ## 2. Event Ingestion, Debouncing, Echo Suppression & Rename Handling
 

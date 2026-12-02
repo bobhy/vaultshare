@@ -2,6 +2,7 @@ package merge
 
 import (
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -56,7 +57,7 @@ func lineSet(s string) map[string]bool {
 // TestPropMerge checks merge invariants over random base/local/remote triples:
 // identity merges are exact, lines added by any version survive 3-way and N-way
 // merges, every line survives a 2-way merge, re-merging a result with itself is a
-// no-op, and CRLF inputs merge to the LF result with CRLF line breaks.
+// no-op, and CRLF inputs merge to exactly the LF result (merges always emit LF).
 func TestPropMerge(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 2))
 	style := MarkerStylePlain
@@ -105,8 +106,8 @@ func TestPropMerge(t *testing.T) {
 		}
 
 		crlf := ReconcileVersions(toCRLF(base), true, []string{toCRLF(local), toCRLF(remote)}, style)
-		if crlf.Kind != res.Kind || crlf.Content != toCRLF(res.Content) {
-			note("crlf-not-equivalent-to-lf", base, local, remote)
+		if crlf.Kind != res.Kind || crlf.Content != res.Content {
+			note("crlf-input-not-merged-to-lf", base, local, remote)
 		}
 
 		res2 := ReconcileVersions("", false, []string{local, remote}, style)
@@ -129,5 +130,67 @@ func TestPropMerge(t *testing.T) {
 	for k, n := range fails {
 		ex := example[k]
 		t.Errorf("%s: %d failures; example:\nBASE:\n%q\nLOCAL:\n%q\nREMOTE:\n%q", k, n, ex[0], ex[1], ex[2])
+	}
+}
+
+// permutations returns every ordering of vs.
+func permutations(vs []string) [][]string {
+	if len(vs) <= 1 {
+		return [][]string{slices.Clone(vs)}
+	}
+	var out [][]string
+	for i := range vs {
+		rest := append(slices.Clone(vs[:i]), vs[i+1:]...)
+		for _, p := range permutations(rest) {
+			out = append(out, append([]string{vs[i]}, p...))
+		}
+	}
+	return out
+}
+
+// TestPropOrderIndependent checks that ReconcileVersions gives identical bytes
+// for every ordering of the same versions (rewrite plan P3.2): with and without a
+// base, with 2–4 versions, with some versions in CRLF, and with a version that
+// already holds conflict markers from an earlier merge. Two clients that hold
+// different copies locally must reach the same result.
+func TestPropOrderIndependent(t *testing.T) {
+	r := rand.New(rand.NewPCG(3, 4))
+	style := MarkerStylePlain
+	const iterations = 3_000
+	failures := 0
+	for range iterations {
+		base := randText(r, 2+r.IntN(8))
+		n := 2 + r.IntN(3)
+		versions := make([]string, n)
+		for i := range versions {
+			versions[i] = mutate(r, base, string(rune('A'+i)))
+			if r.IntN(4) == 0 {
+				versions[i] = toCRLF(versions[i])
+			}
+		}
+		if r.IntN(4) == 0 {
+			// Replace one version with an earlier merge that may hold markers.
+			prior := ReconcileVersions(base, true, []string{mutate(r, base, "P"), mutate(r, base, "Q")}, style)
+			if prior.Kind != "keepBoth" {
+				versions[0] = prior.Content
+			}
+		}
+		hasBase := r.IntN(3) != 0
+
+		want := ReconcileVersions(base, hasBase, versions, style)
+		for _, perm := range permutations(versions) {
+			got := ReconcileVersions(base, hasBase, perm, style)
+			if got != want {
+				failures++
+				if failures <= 3 {
+					t.Errorf("order changed the result (hasBase=%v)\nBASE: %q\nORDER A: %q\n -> %+v\nORDER B: %q\n -> %+v",
+						hasBase, base, versions, want, perm, got)
+				}
+				break
+			}
+		}
+	}
+	if failures > 0 {
+		t.Errorf("%d of %d cases depended on version order", failures, iterations)
 	}
 }

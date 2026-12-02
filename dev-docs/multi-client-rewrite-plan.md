@@ -4,7 +4,7 @@ Turns the multi-client design into code. The design is everything tagged **(mult
 tagged items), `drive-api-design.md`, `db-design.md`, `bridge-ui-design.md`, and the **Multiple devices** and **Opening a file that is
 known to be out of date** sections of `functional spec.md`. Baseline code: commit `5aec36b`.
 
-**Status (2026-12-02): Phases 0 and 1 done. Phase 2 built; awaiting review and commit.**
+**Status (2026-12-02): Phases 0–2 done. Phase 3 built and reviewed; awaiting your commit.**
 
 ## Why a Rewrite and Not a Patch
 
@@ -118,9 +118,12 @@ lines; all existing tests green.
 
 ## Phase 3: Order-Independent Merge (`go/merge`)
 
-- [ ] **P3.1** Order N-way inputs by content MD5 instead of caller order, for marker order and for the dominant line ending.
-- [ ] **P3.2** Property test: every permutation of the same versions yields identical bytes (extend `prop_test.go`).
-- [ ] **P3.3** Engine callers stop relying on "local first".
+- [x] **P3.1** Order N-way inputs by content MD5 instead of caller order, for marker order and for the dominant line ending.
+- [x] **P3.2** Property test: every permutation of the same versions yields identical bytes (extend `prop_test.go`).
+- [x] **P3.3** Engine callers stop relying on "local first".
+  - Done. The sort key is the MD5 of the LF-normalized text, and the merge result is always LF (decided 2026-12-02 after the
+    Phase 3 review: text files are LF everywhere; P5.9 extends this to uploads and pulls). The engine's only caller needed no code
+    change, only a comment. `ReconcileText` / `ReconcileTextWith` keep local-first line endings; nothing in the engine calls them.
 
 **Exit**: permutation property holds; existing merge tests updated where marker order changed.
 
@@ -169,6 +172,12 @@ file, the remote file, an N-way merge (text only) or to defer; choosing a delete
 - [ ] **P5.7** Missing merge base falls back to two-way (C12).
 - [ ] **P5.8** Manual conflicts (C3, C6, C7, C16) offer local, remote, N-way merge (text) and defer; add any new
   `ConflictState.Kind` values this needs. C16 stays a conflict until the markers are gone. The rest keep today's behaviour.
+
+- [ ] **P5.9** Line endings: text files are LF on every device and on Drive (decided 2026-12-02, option A: CRLF must never reach a
+  non-Windows device). Normalize text files (`merge.IsTextMergePath`) to LF on upload and on pull, on every platform including
+  Windows; a local CRLF file is rewritten LF on its first sync. Change detection must then compare LF-normalized content where it
+  compares local and Drive bytes. **Open first**: check what Obsidian on Windows actually writes (does it ever create CRLF itself, or
+  only external editors?), then confirm the approach before coding.
 
 **Exit**: every case in the Phase 1 conflict table enabled and converging, with P5.8 cases either automatic or asserting a manual
 conflict.
