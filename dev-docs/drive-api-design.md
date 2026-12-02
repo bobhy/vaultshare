@@ -119,9 +119,8 @@ it, stamps arrive with the metadata the engine already fetches, at no extra requ
     keys are ignored. `gdrive` only carries stamps; `syncengine` interprets them.
 - **(multi-client) No conditional write**: `files.update` accepts no `If-Match` or other precondition, so the client offers no
   compare-and-set. `UpdateFile` and `TrashFile` always apply; detecting an overwrite is the engine's job.
-- **(multi-client) `keepRevisionForever`**: not sent today. Whether it is needed for mergeable text files depends on live test V1
-  (`sync-engine-design.md` §0). If it is, `UpdateFile` gains the flag and the client needs `revisions.list` / `revisions.delete` to stay
-  under 200 kept revisions per file.
+- **`keepRevisionForever`**: not sent, and not needed. Live test V1 (`sync-engine-design.md` §0, 2026-12-02) downloaded a revision
+  that was neither head nor Keep Forever.
 - **Uploads**: `multipart` when size ≤ 5 MiB; otherwise `resumable` session with chunks that are multiples of 256 KiB (default 4 MiB),
   omitting `Authorization` on chunk `PUT`s (pre-authorized session URI), resuming from server `Range` on failure, and restarting on `404`/`410`.
 - **Duplicate prevention**:
@@ -140,9 +139,9 @@ it, stamps arrive with the metadata the engine already fetches, at no extra requ
 - `sha256Checksum`: output only, populated for files with content stored in Drive.
 - Revisions: non-head revisions are auto-pruned (~30 days or after 100 revisions); `lastSyncedRevisionId` may disappear, so callers must
   handle `DownloadRevision` returning not-found.
-- **Conflict with Google's guide, unresolved**: the manage-revisions guide says only revisions marked Keep Forever can be downloaded
-  (`403 downloadRestrictedForRevision`), which contradicts the line above. Until live test V1 settles it, `DownloadRevision` must treat
-  that `403` like not-found.
+- **Conflict with Google's guide, settled by test**: the manage-revisions guide says only revisions marked Keep Forever can be
+  downloaded (`403 downloadRestrictedForRevision`). Live test V1 (2026-12-02) showed otherwise. `DownloadRevision` still treats that
+  `403` like not-found, as a cheap guard in case Google starts enforcing it.
 - `headRevisionId` applies to every uploaded (binary-content) file, whatever its type: Markdown, PNG, MP4.
 - `appProperties`: private to the requesting app; at most 30 per file per app; 124 bytes per key + value; `null` clears an entry.
 - `explicitlyTrashed`: true when the file itself was trashed, false when it only inherits `trashed` from a parent folder.

@@ -369,6 +369,7 @@ and logs a message naming the file and what was changed outside VaultShare. File
    "Leave Obsidian" / "Flush & Sync Now" button to cancel hold-down timers and drain high-priority sync before switching apps
    (note: Obsidian's mobile plugin API cannot programmatically minimize or switch apps on iOS/Android, so this would likely show a clear
    "Synced — safe to switch" confirmation instead of auto-minimizing).
-3. Multiple devices: for each conflict in `sync-engine-design.md` §8, automatic resolution (by which setting) or manual intervention?
-4. Multiple devices: the Drive behaviors listed as V1–V6 in `sync-engine-design.md` §0 are undocumented or ambiguous and need a live
-   test. V1 (can an old revision be downloaded without Keep Forever) decides whether three-way merge works as designed.
+3. ~~Multiple devices: automatic or manual resolution for each conflict~~: decided 2026-12-01, see the **Handling** column of
+   `sync-engine-design.md` §8.
+4. ~~Multiple devices: undocumented Drive behaviors V1–V6~~: all six confirmed by live test on 2026-12-02 (`sync-engine-design.md` §0).
+   Three-way merge works as designed without Keep Forever revisions.

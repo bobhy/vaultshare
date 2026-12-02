@@ -4,7 +4,7 @@ Turns the multi-client design into code. The design is everything tagged **(mult
 tagged items), `drive-api-design.md`, `db-design.md`, `bridge-ui-design.md`, and the **Multiple devices** and **Opening a file that is
 known to be out of date** sections of `functional spec.md`. Baseline code: commit `5aec36b`.
 
-**Status (2026-12-01): not started. All decisions and prerequisites are settled (D1–D3); Phase 0 is next.**
+**Status (2026-12-02): Phase 0 done (all six Drive assumptions held). Phase 1 is next.**
 
 ## Why a Rewrite and Not a Patch
 
@@ -47,15 +47,17 @@ the same files and either fold them in (as acceptance tests of the rewritten cod
 The design rests on six behaviors Google documents ambiguously or not at all (`sync-engine-design.md` §0, V1–V6). Check them before
 writing code that depends on them.
 
-- [ ] **P0.1** A Go program under `go/cmd/drivecheck/` (build tag `livedrive`, never part of the plugin build) that runs V1–V6 against a
+- [x] **P0.1** A Go program under `go/cmd/drivecheck/` (build tag `livedrive`, never part of the plugin build) that runs V1–V6 against a
   scratch folder using the real `go/gdrive` client and a refresh token taken from the environment. Runs against the test account the
   user is setting up (D3); writing the program does not wait for it, running it does.
-- [ ] **P0.2** Run it; record each result with the date next to the assumption in `sync-engine-design.md` §0.
-- [ ] **P0.3** Apply the consequences:
+- [x] **P0.2** Run it; record each result with the date next to the assumption in `sync-engine-design.md` §0.
+- [x] **P0.3** Apply the consequences:
   - V1 (old revision not downloadable without Keep Forever) → add the `keepRevisionForever` and kept-revision cleanup items to
     Phase 2, text files only.
   - V2 or V3 false (stamp not atomic with content; metadata edits create a revision) → stop and revise §7 before Phase 2.
   - V4–V6 → adjust the fake Drive in Phase 1 to behave as observed.
+  - **Result (2026-12-02)**: all six held. V1 held, so no `keepRevisionForever` work is added. V4 and V6 feed P1.1: a write reaches the
+    feed after 1–3 s, and a file inherits a folder's trash in its own entry several seconds after the folder's.
 
 **Exit**: all six results recorded; design docs amended where a result contradicts them.
 
@@ -65,7 +67,8 @@ Reviews did not converge partly because the tests exercise one engine against a 
 
 - [ ] **P1.1** Extract `fakeDrive` and `fakeVault` from `go/syncengine/engine_test.go` into shared test files. Extend the fake Drive to
   match real Drive: duplicate names allowed, no conditional write, `appProperties`, `explicitlyTrashed` (inherited trash), a new
-  `headRevisionId` per content update, revision pruning on demand, and a feed whose delivery delay each test controls.
+  `headRevisionId` per content update, revision pruning on demand, and a feed whose delivery delay each test controls. Inherited
+  trash is delivered as a separate entry per file (`explicitlyTrashed=false`), later than the folder's, as observed in V6.
 - [ ] **P1.2** A harness that runs N engines, each with its own vault and store, against one fake Drive, with helpers to take a device
   offline, to interleave two writes inside the check-then-write window, and to wait until all engines are idle.
 - [ ] **P1.3** One convergence assertion used by every multi-engine test: all vaults hold identical content, no content version was
@@ -82,7 +85,7 @@ Reviews did not converge partly because the tests exercise one engine against a 
 - [ ] **P2.2** `gdrive`: add `explicitlyTrashed,appProperties` to `fileFields`; parse stamps into `DriveFile.Write` / `.Trash`.
 - [ ] **P2.3** `CreateFile`, `UpdateFile`, `TrashFile` take a `Stamp` and send it in the same request (multipart metadata part;
   resumable initiating request); `UntrashFile` and content uploads clear the trash stamp; over-long values rejected before sending.
-- [ ] **P2.4** `DownloadRevision`: `403 downloadRestrictedForRevision` → not-found.
+- [ ] **P2.4** `DownloadRevision`: `403 downloadRestrictedForRevision` → not-found (a guard only; V1 showed Drive doesn't enforce it).
 - [ ] **P2.5** `pickCanonicalFolder`: smallest ID only.
 - [ ] **P2.6** `PluginSettings.OpenLockTimeoutMs` (default 5000, `0` = off, max 60000) with normalization; regenerate TS via `gents`.
 - [ ] **P2.7** Update `DrivePort` and every caller to pass stamps (engine passes its `clientId` and current baseline revision). No
@@ -188,3 +191,5 @@ Review findings and ideas outside the current phase's scope.
 
 - **Repair Google Drive duplicates** command (exists in the legacy plugin; deferred 2026-12-01).
 - Proper resolutions for the latent bugs C8, C10, C13 and C14 (`sync-engine-design.md` §8); P5.6 leaves a `TODO` at each.
+- Revisit much later: nine open review findings on the Phase 0 live check (three bugs, six minor), in
+  `go/cmd/drivecheck/REVIEW-2026-12-02.md`. None changes the 2026-12-02 results; fix them before relying on another run.

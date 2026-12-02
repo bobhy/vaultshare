@@ -33,20 +33,27 @@ polling), detects them (stamps) and repairs them (merge). Everything below serve
 Not available, and designed around: conditional writes (above); push notifications (they need a public HTTPS webhook, which a plugin
 cannot host); any documented bound on how long a change takes to appear in the feed.
 
-### Assumptions to Verify by Live Test
+### Assumptions Verified by Live Test
 
-Each is undocumented or documented ambiguously. The design depends on them, so each needs one scripted check against real Drive.
+Each is undocumented or documented ambiguously, so each was checked against real Drive by `go/cmd/drivecheck` (build tag `livedrive`;
+run it again with `go run -tags livedrive ./go/cmd/drivecheck -token-file <file>`). All six held on **2026-12-02**, one run on a
+dedicated test account.
 
 - **V1 Revision download**: the manage-revisions guide says only revisions marked Keep Forever can be downloaded
-  (`downloadRestrictedForRevision`). If true, uploads of mergeable text files must pass `keepRevisionForever=true`, and the engine must
-  delete old kept revisions to stay under 200 and to free quota.
-- **V2 Atomic stamp**: content + `appProperties`, and `trashed` + `appProperties`, in one request are applied together and reported as
-  one feed entry.
-- **V3 Metadata edits keep `headRevisionId`**: writing `appProperties`, renaming, moving and trashing do not create a revision.
-- **V4 Feed completeness**: a change is not skipped when two clients write at nearly the same time; note the typical delay between a
-  write and its feed entry.
-- **V5 Interrupted resumable update**: no partial revision becomes the head.
-- **V6 Trashed entries**: a trash appears in the feed as a normal entry with `file.trashed=true`, not as `removed`.
+  (`downloadRestrictedForRevision`). **Not so**: a middle revision that was neither head nor Keep Forever downloaded with the content
+  that was uploaded. `keepRevisionForever` is not needed. Not tested: download after the 30-day or 100-revision pruning (C12 covers it).
+- **V2 Atomic stamp**: content + `appProperties`, and `trashed` + `appProperties`, in one request are applied together. **Held**: 54
+  reads made during 8 stamped writes never saw new content without its own stamp; the feed showed content and stamp together, and
+  trash and trash stamp together; untrash with `null` stamp values cleared the trash stamp and kept the write stamp.
+- **V3 Metadata edits keep `headRevisionId`**: writing and clearing `appProperties`, renaming, moving, trashing and untrashing do not
+  create a revision. **Held**; each edit bumps the file's `version` instead.
+- **V4 Feed completeness**: a change is not skipped when two clients write at nearly the same time. **Held** for 12 files written by
+  two concurrent writers while a poller followed the feed. Delay from write to feed entry: 1.2 s min, 2.3 s mean, 3.1 s max.
+- **V5 Interrupted resumable update**: no partial revision becomes the head. **Held** for a session abandoned after one chunk and one
+  dropped mid-chunk, checked again 5 s later.
+- **V6 Trashed entries**: a trash appears in the feed as a normal entry with `file.trashed=true`, not as `removed`. **Held**, with
+  `explicitlyTrashed=true` for a direct trash. A file inside a trashed folder gets its own entry with `explicitlyTrashed=false`, about
+  6 s after the folder's. A permanent delete appears as `removed=true`.
 
 ## 1. Pure-Go Packages & Port Interfaces (Zero `syscall/js`)
 
@@ -483,7 +490,8 @@ All clients must reach the same state from the same inputs without coordinating:
     `modifiedTime` first) must change; Full Scan's folder choice already uses ID only.
 - **Idempotent repairs**: consolidating duplicates or restoring a lost write may be done by two clients at once; the second finds the
   work done (same MD5, already trashed, already moved) and stops.
-- **Feed lag**: the token is persisted only after a batch is applied (§2), a file may appear more than once, and Full Scan remains the
+- **Feed lag**: a write reaches the feed after about 1–3 s, and a file inherits a folder's trash several seconds after the folder's own
+  entry (V4, V6). The token is persisted only after a batch is applied (§2), a file may appear more than once, and Full Scan remains the
   backstop for anything the feed missed.
 
 ## 8. Conflict Catalogue
