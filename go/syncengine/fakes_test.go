@@ -1,0 +1,860 @@
+package syncengine
+
+// Shared test doubles for the engine: an in-memory vault, an in-memory Drive,
+// and fake auth and event sinks. Every engine test and the multi-engine harness
+// (harness_test.go) build on these.
+
+import (
+	"context"
+	"crypto/md5"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"path"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"vaultshare/go/gdrive"
+	"vaultshare/go/settings"
+	"vaultshare/go/syncstate"
+)
+
+type fakeFileEntry struct {
+	data    []byte
+	mtimeMs int64
+}
+
+type fakeVault struct {
+	mu           sync.Mutex
+	cfgDir       string
+	files        map[string]fakeFileEntry
+	trashed      map[string]fakeFileEntry
+	nowMs        int64
+	onWriteBytes func(relPath string, mtimeMs int64)
+	// clockMs, when set, stamps writes instead of nowMs, so a harness can keep
+	// vault mtimes and engine time on one clock.
+	clockMs func() int64
+}
+
+func newFakeVault() *fakeVault {
+	return &fakeVault{
+		cfgDir:  ".obsidian",
+		files:   make(map[string]fakeFileEntry),
+		trashed: make(map[string]fakeFileEntry),
+		nowMs:   1_700_000_000_000,
+	}
+}
+
+func (v *fakeVault) ConfigDir() string { return v.cfgDir }
+
+func (v *fakeVault) SetFile(relPath, content string, mtimeMs int64) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.files[normalizeRelPath(relPath)] = fakeFileEntry{
+		data:    []byte(content),
+		mtimeMs: mtimeMs,
+	}
+}
+
+func (v *fakeVault) GetText(relPath string) (string, bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	e, ok := v.files[normalizeRelPath(relPath)]
+	return string(e.data), ok
+}
+
+func (v *fakeVault) Stat(_ context.Context, relPath string) (LocalStat, bool, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	p := normalizeRelPath(relPath)
+	e, ok := v.files[p]
+	if !ok {
+		return LocalStat{}, false, nil
+	}
+	return LocalStat{Path: p, Size: int64(len(e.data)), MTimeMs: e.mtimeMs}, true, nil
+}
+
+func (v *fakeVault) ListAllStats(_ context.Context) ([]LocalStat, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	out := make([]LocalStat, 0, len(v.files))
+	for p, e := range v.files {
+		out = append(out, LocalStat{Path: p, Size: int64(len(e.data)), MTimeMs: e.mtimeMs})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out, nil
+}
+
+func (v *fakeVault) ReadBytes(_ context.Context, relPath string) ([]byte, LocalStat, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	p := normalizeRelPath(relPath)
+	e, ok := v.files[p]
+	if !ok {
+		return nil, LocalStat{}, fmt.Errorf("vault file not found: %s", p)
+	}
+	return slices.Clone(e.data), LocalStat{Path: p, Size: int64(len(e.data)), MTimeMs: e.mtimeMs}, nil
+}
+
+func (v *fakeVault) WriteText(ctx context.Context, relPath, text string) (LocalStat, error) {
+	return v.WriteBytes(ctx, relPath, []byte(text))
+}
+
+func (v *fakeVault) WriteBytes(_ context.Context, relPath string, data []byte) (LocalStat, error) {
+	v.mu.Lock()
+	p := normalizeRelPath(relPath)
+	v.nowMs += 100
+	mtime := v.nowMs
+	if v.clockMs != nil {
+		mtime = v.clockMs()
+	}
+	v.files[p] = fakeFileEntry{data: slices.Clone(data), mtimeMs: mtime}
+	hook := v.onWriteBytes
+	v.mu.Unlock()
+	if hook != nil {
+		hook(p, mtime)
+	}
+	return LocalStat{Path: p, Size: int64(len(data)), MTimeMs: mtime}, nil
+}
+
+func (v *fakeVault) Rename(_ context.Context, oldPath, newPath string) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	op := normalizeRelPath(oldPath)
+	np := normalizeRelPath(newPath)
+	e, ok := v.files[op]
+	if !ok {
+		return fmt.Errorf("vault file not found: %s", op)
+	}
+	delete(v.files, op)
+	v.files[np] = e
+	return nil
+}
+
+// Trash mimics Obsidian's .trash folder, which is flat: a trashed file keeps only
+// its basename, and a name collision gets a " N" suffix before the extension.
+func (v *fakeVault) Trash(_ context.Context, relPath string) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	p := normalizeRelPath(relPath)
+	if e, ok := v.files[p]; ok {
+		v.trashed[flatTrashName(v.trashed, path.Base(p))] = e
+		delete(v.files, p)
+	}
+	return nil
+}
+
+// flatTrashName returns base, or base with the first free " N" suffix when
+// trashed already holds that name.
+func flatTrashName(trashed map[string]fakeFileEntry, base string) string {
+	if _, taken := trashed[base]; !taken {
+		return base
+	}
+	ext := path.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	for n := 1; ; n++ {
+		name := fmt.Sprintf("%s %d%s", stem, n, ext)
+		if _, taken := trashed[name]; !taken {
+			return name
+		}
+	}
+}
+
+// ExistsInTrash matches a flat trash the way the real vault port must: by basename,
+// allowing a " N" collision suffix, and by size.
+func (v *fakeVault) ExistsInTrash(_ context.Context, relPath string, size int64) (bool, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	base := path.Base(normalizeRelPath(relPath))
+	ext := path.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	for name, e := range v.trashed {
+		if name != base {
+			mid, ok := strings.CutPrefix(name, stem+" ")
+			if !ok {
+				continue
+			}
+			mid, ok = strings.CutSuffix(mid, ext)
+			if _, err := strconv.Atoi(mid); !ok || err != nil {
+				continue
+			}
+		}
+		if size < 0 || int64(len(e.data)) == size {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (v *fakeVault) WithOpenFileLock(ctx context.Context, _ string, fn func(context.Context) error) error {
+	return fn(ctx)
+}
+
+type fakeDriveNode struct {
+	file      gdrive.DriveFile
+	data      []byte
+	revisions map[string][]byte
+	// explicitlyTrashed mirrors Drive's explicitlyTrashed: true when this item was
+	// trashed itself, false when it only inherits trashed from a folder. Kept here
+	// until gdrive.DriveFile carries the field (rewrite plan P2.2).
+	explicitlyTrashed bool
+}
+
+// fakeFeedEntry is one recorded change in the automatic feed. A file that no
+// longer exists when the feed is read is reported as removed.
+type fakeFeedEntry struct {
+	fileID string
+}
+
+// feedTokenPrefix marks page tokens issued by the automatic feed.
+const feedTokenPrefix = "feed-"
+
+type fakeDrive struct {
+	mu             sync.Mutex
+	nextID         int
+	nextRev        int
+	rootID         string
+	vaultShareID   string
+	nodes          map[string]*fakeDriveNode
+	startPageToken string
+	changes        []gdrive.ChangeItem
+	newStartToken  string
+	failDownloadID string
+	// failListChildrenID makes ListChildren fail for that folder.
+	failListChildrenID string
+	failTrashID        string
+	accountID          string
+	accountErr         error
+	onAccountID        func()
+	onFindInParents    func()
+	beforeCreateHook   func()
+	beforeUpdateHook   func(fileID string)
+	onListChildren     func(folderID string)
+	onDownloadFile     func(fileID string)
+	onGetFileMeta      func(fileID string)
+
+	// recordFeed turns on the automatic change feed: every mutation appends an
+	// entry, and GetStartPageToken / ListChanges follow page tokens the way Drive
+	// does, so each engine reads the feed from its own position. Off by default:
+	// single-engine tests inject entries through changes instead.
+	recordFeed bool
+	feed       []fakeFeedEntry
+	// feedHeld delays delivery: ListChanges returns entries only up to
+	// feedVisible until ReleaseFeed publishes more (real Drive: about 1–3 s).
+	feedHeld    bool
+	feedVisible int
+	// mutations counts every content, metadata or trash change, so a harness
+	// can tell when a round of syncing changed nothing.
+	mutations int
+}
+
+func newFakeDrive() *fakeDrive {
+	d := &fakeDrive{
+		nextID:         1,
+		nextRev:        1,
+		vaultShareID:   "vs-root",
+		rootID:         "vault-root",
+		nodes:          make(map[string]*fakeDriveNode),
+		startPageToken: "tok-1",
+		newStartToken:  "tok-2",
+		accountID:      "acct-1",
+	}
+	d.nodes[d.vaultShareID] = &fakeDriveNode{
+		file: gdrive.DriveFile{ID: d.vaultShareID, Name: "VaultShare", MimeType: gdrive.FolderMimeType},
+	}
+	d.nodes[d.rootID] = &fakeDriveNode{
+		file: gdrive.DriveFile{ID: d.rootID, Name: "MyVault", MimeType: gdrive.FolderMimeType, Parents: []string{d.vaultShareID}},
+	}
+	return d
+}
+
+func (d *fakeDrive) genID(prefix string) string {
+	d.nextID++
+	return fmt.Sprintf("%s-%d", prefix, d.nextID)
+}
+
+func (d *fakeDrive) genRev() string {
+	d.nextRev++
+	return fmt.Sprintf("rev-%d", d.nextRev)
+}
+
+func (d *fakeDrive) SeedFolder(parentID, name string) gdrive.DriveFile {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	id := d.genID("fld")
+	df := gdrive.DriveFile{
+		ID:           id,
+		Name:         name,
+		MimeType:     gdrive.FolderMimeType,
+		Parents:      []string{parentID},
+		ModifiedTime: time.UnixMilli(1_700_000_000_000).UTC().Format(time.RFC3339),
+	}
+	d.nodes[id] = &fakeDriveNode{file: df}
+	d.recordLocked(id)
+	return df
+}
+
+func (d *fakeDrive) SeedFile(parentID, name, content string, mtimeMs int64, headRev string) gdrive.DriveFile {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.seedFileLocked(parentID, name, []byte(content), mtimeMs, headRev)
+}
+
+func (d *fakeDrive) seedFileLocked(parentID, name string, data []byte, mtimeMs int64, headRev string) gdrive.DriveFile {
+	id := d.genID("file")
+	if headRev == "" {
+		headRev = d.genRev()
+	}
+	m := md5.Sum(data)
+	df := gdrive.DriveFile{
+		ID:             id,
+		Name:           name,
+		MimeType:       gdrive.ContentMimeType(name),
+		Parents:        []string{parentID},
+		ModifiedTime:   time.UnixMilli(mtimeMs).UTC().Format(time.RFC3339),
+		Size:           strconv.Itoa(len(data)),
+		MD5Checksum:    hex.EncodeToString(m[:]),
+		HeadRevisionID: headRev,
+	}
+	d.nodes[id] = &fakeDriveNode{
+		file:      df,
+		data:      slices.Clone(data),
+		revisions: map[string][]byte{headRev: slices.Clone(data)},
+	}
+	d.recordLocked(id)
+	return df
+}
+
+func (d *fakeDrive) UpdateRemoteFile(fileID, content string, mtimeMs int64) gdrive.DriveFile {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n := d.nodes[fileID]
+	rev := d.genRev()
+	b := []byte(content)
+	m := md5.Sum(b)
+	n.data = b
+	n.file.ModifiedTime = time.UnixMilli(mtimeMs).UTC().Format(time.RFC3339)
+	n.file.Size = strconv.Itoa(len(b))
+	n.file.MD5Checksum = hex.EncodeToString(m[:])
+	n.file.HeadRevisionID = rev
+	n.revisions[rev] = slices.Clone(b)
+	d.recordLocked(fileID)
+	return n.file
+}
+
+func (d *fakeDrive) EnsureSyncRoot(_ context.Context, _ string) (gdrive.SyncRootIDs, error) {
+	return gdrive.SyncRootIDs{
+		VaultShareFolderID: d.vaultShareID,
+		RootFolderID:       d.rootID,
+	}, nil
+}
+
+func (d *fakeDrive) ListChildren(_ context.Context, folderID string) ([]gdrive.DriveFile, []gdrive.DriveFile, error) {
+	if d.onListChildren != nil {
+		d.onListChildren(folderID)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.failListChildrenID != "" && d.failListChildrenID == folderID {
+		return nil, nil, errors.New("injected ListChildren error")
+	}
+	var folders, files []gdrive.DriveFile
+	for _, n := range d.nodes {
+		if n.file.Trashed || !slices.Contains(n.file.Parents, folderID) {
+			continue
+		}
+		if n.file.MimeType == gdrive.FolderMimeType {
+			folders = append(folders, n.file)
+		} else {
+			files = append(files, n.file)
+		}
+	}
+	sort.Slice(folders, func(i, j int) bool { return folders[i].ID < folders[j].ID })
+	sort.Slice(files, func(i, j int) bool { return files[i].ID < files[j].ID })
+	return folders, files, nil
+}
+
+func (d *fakeDrive) FindInParents(_ context.Context, parentIDs []string, name string) ([]gdrive.DriveFile, error) {
+	if d.onFindInParents != nil {
+		d.onFindInParents()
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var out []gdrive.DriveFile
+	for _, n := range d.nodes {
+		if n.file.Trashed || n.file.Name != name {
+			continue
+		}
+		for _, pid := range parentIDs {
+			if slices.Contains(n.file.Parents, pid) {
+				out = append(out, n.file)
+				break
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func (d *fakeDrive) GetFileMeta(_ context.Context, fileID string) (gdrive.DriveFile, bool, error) {
+	if d.onGetFileMeta != nil {
+		d.onGetFileMeta(fileID)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n, ok := d.nodes[fileID]
+	if !ok {
+		return gdrive.DriveFile{}, false, nil
+	}
+	return n.file, true, nil
+}
+
+func (d *fakeDrive) DownloadFile(_ context.Context, fileID string) ([]byte, error) {
+	if d.onDownloadFile != nil {
+		d.onDownloadFile(fileID)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.failDownloadID != "" && d.failDownloadID == fileID {
+		return nil, errors.New("injected download error")
+	}
+	n, ok := d.nodes[fileID]
+	if !ok {
+		return nil, fmt.Errorf("drive file not found: %s", fileID)
+	}
+	return slices.Clone(n.data), nil
+}
+
+func (d *fakeDrive) DownloadRevision(_ context.Context, fileID, revisionID string) ([]byte, bool, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n, ok := d.nodes[fileID]
+	if !ok {
+		return nil, false, nil
+	}
+	b, ok := n.revisions[revisionID]
+	if !ok {
+		return nil, false, nil
+	}
+	return slices.Clone(b), true, nil
+}
+
+func (d *fakeDrive) CreateFile(_ context.Context, parentID, name, mimeType string, mtimeMs int64, data []byte) (gdrive.DriveFile, error) {
+	if d.beforeCreateHook != nil {
+		d.beforeCreateHook()
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	df := d.seedFileLocked(parentID, name, data, mtimeMs, "")
+	if mimeType != "" {
+		df.MimeType = mimeType
+		d.nodes[df.ID].file.MimeType = mimeType
+	}
+	return df, nil
+}
+
+func (d *fakeDrive) UpdateFile(_ context.Context, fileID, mimeType string, mtimeMs int64, data []byte) (gdrive.DriveFile, error) {
+	if d.beforeUpdateHook != nil {
+		d.beforeUpdateHook(fileID)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n, ok := d.nodes[fileID]
+	if !ok {
+		return gdrive.DriveFile{}, fmt.Errorf("drive file not found: %s", fileID)
+	}
+	rev := d.genRev()
+	m := md5.Sum(data)
+	n.data = slices.Clone(data)
+	n.file.ModifiedTime = time.UnixMilli(mtimeMs).UTC().Format(time.RFC3339)
+	n.file.Size = strconv.Itoa(len(data))
+	n.file.MD5Checksum = hex.EncodeToString(m[:])
+	n.file.HeadRevisionID = rev
+	if mimeType != "" {
+		n.file.MimeType = mimeType
+	}
+	n.revisions[rev] = slices.Clone(data)
+	d.recordLocked(fileID)
+	return n.file, nil
+}
+
+func (d *fakeDrive) MoveRenameFile(_ context.Context, fileID, newParentID, _, newName string) (gdrive.DriveFile, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n, ok := d.nodes[fileID]
+	if !ok {
+		return gdrive.DriveFile{}, fmt.Errorf("drive file not found: %s", fileID)
+	}
+	if newParentID != "" {
+		n.file.Parents = []string{newParentID}
+	}
+	if newName != "" {
+		n.file.Name = newName
+	}
+	d.recordLocked(fileID)
+	return n.file, nil
+}
+
+func (d *fakeDrive) TrashFile(_ context.Context, fileID string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.failTrashID != "" && d.failTrashID == fileID {
+		return errors.New("injected trash error")
+	}
+	if _, ok := d.nodes[fileID]; !ok {
+		return &gdrive.APIError{StatusCode: 404, Message: "File not found: " + fileID}
+	}
+	d.setTrashedLocked(fileID, true)
+	return nil
+}
+
+// setTrashedLocked trashes or restores id explicitly and, as Drive does for a
+// folder, everything inside it by inheritance. The feed gets the item's own entry
+// first and one entry per inherited item after it, the order live test V6 saw.
+// Restoring a folder leaves alone items inside it that were trashed explicitly.
+// Caller holds d.mu.
+func (d *fakeDrive) setTrashedLocked(id string, trashed bool) {
+	n, ok := d.nodes[id]
+	if !ok {
+		return
+	}
+	n.file.Trashed = trashed
+	n.explicitlyTrashed = trashed
+	d.recordLocked(id)
+	d.inheritTrashLocked(id, trashed)
+}
+
+// inheritTrashLocked applies a folder's trash state to its descendants that were
+// not trashed explicitly. Caller holds d.mu.
+func (d *fakeDrive) inheritTrashLocked(folderID string, trashed bool) {
+	if d.nodes[folderID].file.MimeType != gdrive.FolderMimeType {
+		return
+	}
+	children := make([]string, 0)
+	for childID, c := range d.nodes {
+		if slices.Contains(c.file.Parents, folderID) && !c.explicitlyTrashed {
+			children = append(children, childID)
+		}
+	}
+	sort.Strings(children)
+	for _, childID := range children {
+		d.nodes[childID].file.Trashed = trashed
+		d.recordLocked(childID)
+		d.inheritTrashLocked(childID, trashed)
+	}
+}
+
+func (d *fakeDrive) UntrashFile(_ context.Context, fileID string) (gdrive.DriveFile, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n, ok := d.nodes[fileID]
+	if !ok {
+		return gdrive.DriveFile{}, fmt.Errorf("drive file not found: %s", fileID)
+	}
+	d.setTrashedLocked(fileID, false)
+	return n.file, nil
+}
+
+func (d *fakeDrive) AccountID(_ context.Context) (string, error) {
+	if d.onAccountID != nil {
+		d.onAccountID()
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.accountErr != nil {
+		return "", d.accountErr
+	}
+	return d.accountID, nil
+}
+
+func (d *fakeDrive) EnsureFolderPath(_ context.Context, rootID, relDir string) (string, []syncstate.FolderRecord, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	relDir = normalizeRelPath(relDir)
+	if relDir == "" {
+		return rootID, nil, nil
+	}
+	curID := rootID
+	var created []syncstate.FolderRecord
+	var built string
+	for _, seg := range strings.Split(relDir, "/") {
+		if built == "" {
+			built = seg
+		} else {
+			built += "/" + seg
+		}
+		// Duplicate folders are allowed; pick the smallest ID, as the design's
+		// canonical-folder rule does, so the choice never depends on map order.
+		var found *gdrive.DriveFile
+		for _, n := range d.nodes {
+			if !n.file.Trashed && n.file.MimeType == gdrive.FolderMimeType && n.file.Name == seg && slices.Contains(n.file.Parents, curID) {
+				if found == nil || n.file.ID < found.ID {
+					f := n.file
+					found = &f
+				}
+			}
+		}
+		if found == nil {
+			id := d.genID("fld")
+			df := gdrive.DriveFile{ID: id, Name: seg, MimeType: gdrive.FolderMimeType, Parents: []string{curID}}
+			d.nodes[id] = &fakeDriveNode{file: df}
+			d.recordLocked(id)
+			created = append(created, syncstate.FolderRecord{
+				DriveFolderID: id,
+				ParentID:      curID,
+				Name:          seg,
+				Path:          built,
+			})
+			curID = id
+		} else {
+			curID = found.ID
+		}
+	}
+	return curID, created, nil
+}
+
+func (d *fakeDrive) GetStartPageToken(_ context.Context) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.recordFeed {
+		return feedTokenPrefix + strconv.Itoa(d.visibleFeedEndLocked()), nil
+	}
+	return d.startPageToken, nil
+}
+
+// ListChanges returns injected entries (changes) first. With recordFeed it then
+// returns the automatic feed from pageToken up to the visible end, like Drive:
+// each file at most once, at its latest position, with its current state; a file
+// that no longer exists is reported as removed.
+func (d *fakeDrive) ListChanges(_ context.Context, pageToken string) (gdrive.ChangePage, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.recordFeed {
+		out := slices.Clone(d.changes)
+		d.changes = nil
+		return gdrive.ChangePage{
+			Changes:           out,
+			NewStartPageToken: d.newStartToken,
+		}, nil
+	}
+	// Check the token before taking injected entries, so an error loses none.
+	from, err := strconv.Atoi(strings.TrimPrefix(pageToken, feedTokenPrefix))
+	if err != nil || !strings.HasPrefix(pageToken, feedTokenPrefix) || from < 0 || from > len(d.feed) {
+		return gdrive.ChangePage{}, &gdrive.APIError{StatusCode: 400, Message: "invalid page token: " + pageToken}
+	}
+	out := slices.Clone(d.changes)
+	d.changes = nil
+	// A token is never moved backwards: past the visible end there is nothing yet.
+	end := max(d.visibleFeedEndLocked(), from)
+	last := make(map[string]int, end-from)
+	for i := from; i < end; i++ {
+		last[d.feed[i].fileID] = i
+	}
+	for i := from; i < end; i++ {
+		e := d.feed[i]
+		if last[e.fileID] != i {
+			continue
+		}
+		n, ok := d.nodes[e.fileID]
+		if !ok {
+			out = append(out, gdrive.ChangeItem{FileID: e.fileID, Removed: true})
+			continue
+		}
+		f := n.file
+		f.Parents = slices.Clone(f.Parents)
+		out = append(out, gdrive.ChangeItem{FileID: e.fileID, File: &f})
+	}
+	return gdrive.ChangePage{
+		Changes:           out,
+		NewStartPageToken: feedTokenPrefix + strconv.Itoa(end),
+	}, nil
+}
+
+// recordLocked notes a change to id: it counts as a mutation and, with
+// recordFeed, is appended to the feed. Caller holds d.mu.
+func (d *fakeDrive) recordLocked(id string) {
+	d.mutations++
+	if d.recordFeed {
+		d.feed = append(d.feed, fakeFeedEntry{fileID: id})
+	}
+}
+
+func (d *fakeDrive) visibleFeedEndLocked() int {
+	if d.feedHeld {
+		return min(d.feedVisible, len(d.feed))
+	}
+	return len(d.feed)
+}
+
+// HoldFeed stops delivering new feed entries until ReleaseFeed, modelling the
+// delay between a write and its feed entry.
+func (d *fakeDrive) HoldFeed() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.feedHeld {
+		d.feedHeld = true
+		d.feedVisible = len(d.feed)
+	}
+}
+
+// ReleaseFeed publishes the next n held feed entries (n < 0: all of them, and
+// stop holding). It reports how many entries are still held.
+func (d *fakeDrive) ReleaseFeed(n int) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if n < 0 || !d.feedHeld {
+		d.feedHeld = false
+		return 0
+	}
+	d.feedVisible = min(d.feedVisible+n, len(d.feed))
+	return len(d.feed) - d.feedVisible
+}
+
+// PruneRevisions drops every stored revision of fileID except the head, as
+// Drive does after 30 days or 100 newer revisions.
+func (d *fakeDrive) PruneRevisions(fileID string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n, ok := d.nodes[fileID]
+	if !ok {
+		return
+	}
+	for rev := range n.revisions {
+		if rev != n.file.HeadRevisionID {
+			delete(n.revisions, rev)
+		}
+	}
+}
+
+// Mutations returns how many changes Drive has applied so far.
+func (d *fakeDrive) Mutations() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.mutations
+}
+
+// LiveTree returns path -> content for every live (untrashed) file under the
+// sync root, and the paths that hold more than one live file or folder.
+func (d *fakeDrive) LiveTree() (files map[string]string, duplicates []string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	files = make(map[string]string)
+	seen := make(map[string]int)
+	var walk func(folderID, prefix string)
+	walk = func(folderID, prefix string) {
+		ids := make([]string, 0)
+		for id, n := range d.nodes {
+			if !n.file.Trashed && slices.Contains(n.file.Parents, folderID) {
+				ids = append(ids, id)
+			}
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			n := d.nodes[id]
+			p := path.Join(prefix, n.file.Name)
+			seen[p]++
+			if seen[p] == 2 {
+				duplicates = append(duplicates, p)
+			}
+			if n.file.MimeType == gdrive.FolderMimeType {
+				walk(id, p)
+			} else if seen[p] == 1 {
+				files[p] = string(n.data)
+			}
+		}
+	}
+	walk(d.rootID, "")
+	sort.Strings(duplicates)
+	return files, duplicates
+}
+
+type fakeAuth struct {
+	mu    sync.Mutex
+	token string
+	// logoutErr, when set, makes Logout fail (keeping the token).
+	logoutErr error
+	// logoutCtxErr records ctx.Err() as seen by the last Logout.
+	logoutCtxErr error
+}
+
+func (a *fakeAuth) LoadFromSecrets(_ context.Context) (bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.token != "", nil
+}
+
+func (a *fakeAuth) HasRefreshToken() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.token != ""
+}
+
+func (a *fakeAuth) SetRefreshToken(_ context.Context, token string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.token = token
+	return nil
+}
+
+func (a *fakeAuth) Logout(ctx context.Context) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.logoutCtxErr = ctx.Err()
+	if a.logoutErr != nil {
+		return a.logoutErr
+	}
+	a.token = ""
+	return nil
+}
+
+type fakeSink struct {
+	mu      sync.Mutex
+	notices []string
+	events  []settings.GlobalStatusEvent
+}
+
+func (s *fakeSink) EmitGlobalStatus(ev settings.GlobalStatusEvent) {
+	s.mu.Lock()
+	s.events = append(s.events, ev)
+	s.mu.Unlock()
+}
+
+func (s *fakeSink) EmitLog(_ settings.LogEntry) {}
+
+func (s *fakeSink) EmitNotice(message string) {
+	s.mu.Lock()
+	s.notices = append(s.notices, message)
+	s.mu.Unlock()
+}
+
+func newTestEngine(t *testing.T) (*Engine, *fakeVault, *fakeDrive, *fakeAuth, *fakeSink) {
+	t.Helper()
+	return newTestEngineWithStore(t, syncstate.NewMemoryStore())
+}
+
+// newTestEngineWithStore is newTestEngine backed by store (for fault injection).
+func newTestEngineWithStore(t *testing.T, store syncstate.Store) (*Engine, *fakeVault, *fakeDrive, *fakeAuth, *fakeSink) {
+	t.Helper()
+	v := newFakeVault()
+	d := newFakeDrive()
+	a := &fakeAuth{token: "refresh-tok"}
+	s := &fakeSink{}
+	now := time.UnixMilli(1_700_000_000_000)
+	eng := NewEngine(EngineDeps{
+		Vault: v,
+		Drive: d,
+		Auth:  a,
+		Store: store,
+		Sink:  s,
+		Now: func() time.Time {
+			return now
+		},
+		WorkerCount: 2,
+	})
+	return eng, v, d, a, s
+}

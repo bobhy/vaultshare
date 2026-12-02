@@ -4,7 +4,7 @@ Turns the multi-client design into code. The design is everything tagged **(mult
 tagged items), `drive-api-design.md`, `db-design.md`, `bridge-ui-design.md`, and the **Multiple devices** and **Opening a file that is
 known to be out of date** sections of `functional spec.md`. Baseline code: commit `5aec36b`.
 
-**Status (2026-12-02): Phase 0 done (all six Drive assumptions held). Phase 1 is next.**
+**Status (2026-12-02): Phase 0 done (all six Drive assumptions held). Phase 1 built; awaiting review and commit.**
 
 ## Why a Rewrite and Not a Patch
 
@@ -36,7 +36,7 @@ the same files and either fold them in (as acceptance tests of the rewritten cod
   ```sh
   GOCACHE=/tmp/go-build go test -race -count=1 ./go/... && npm test && GOCACHE=/tmp/go-build npm run build && npm run lint
   ```
-- Then run `/code-review` on the phase's uncommitted changes. Report the findings and agree on which to fix before changing anything.
+- Then ask the user which effort level to use (`low`, `medium`, `high`, ...) and run `/code-review <level>` on the phase's uncommitted changes. Report the findings and agree on which to fix before changing anything.
   A finding outside the phase's scope goes to the **Backlog** section at the end of this file, not into the phase.
 - Mark items `[x]` as they are verified. Update the design doc and godoc/TSDoc in the same phase as the code, and remove the
   **(multi-client)** tag from each design item once it is implemented.
@@ -65,16 +65,33 @@ writing code that depends on them.
 
 Reviews did not converge partly because the tests exercise one engine against a cooperative fake. Build the harness that can fail.
 
-- [ ] **P1.1** Extract `fakeDrive` and `fakeVault` from `go/syncengine/engine_test.go` into shared test files. Extend the fake Drive to
+- [x] **P1.1** Extract `fakeDrive` and `fakeVault` from `go/syncengine/engine_test.go` into shared test files. Extend the fake Drive to
   match real Drive: duplicate names allowed, no conditional write, `appProperties`, `explicitlyTrashed` (inherited trash), a new
   `headRevisionId` per content update, revision pruning on demand, and a feed whose delivery delay each test controls. Inherited
   trash is delivered as a separate entry per file (`explicitlyTrashed=false`), later than the folder's, as observed in V6.
-- [ ] **P1.2** A harness that runs N engines, each with its own vault and store, against one fake Drive, with helpers to take a device
+  - Done in `go/syncengine/fakes_test.go`. The feed is opt-in (`recordFeed`) because single-engine tests inject entries by hand.
+    `explicitlyTrashed` is tracked inside the fake, and `appProperties` is not modelled yet: `gdrive.DriveFile` has neither field
+    until P2.2, so the fake gains both with P2.2/P2.3.
+- [x] **P1.2** A harness that runs N engines, each with its own vault and store, against one fake Drive, with helpers to take a device
   offline, to interleave two writes inside the check-then-write window, and to wait until all engines are idle.
-- [ ] **P1.3** One convergence assertion used by every multi-engine test: all vaults hold identical content, no content version was
+  - Done in `go/syncengine/harness_test.go`. Engines run without background loops and the harness steps them, so tests are
+    deterministic. The one-shot `BeforeNextUpdate` / `BeforeNextCreate` hooks open the check-then-write window. Phase 4 replaces
+    the engine internals the harness calls (`pollDriveChangesOnce`, the queue drain); keep the harness API stable then.
+- [x] **P1.3** One convergence assertion used by every multi-engine test: all vaults hold identical content, no content version was
   lost, and a further idle period produces no uploads.
-- [ ] **P1.4** A parameterized table with one case per conflict C1–C16 (`sync-engine-design.md` §8), each named by its ID. Cases for
+  - Done: `harness.AssertConverged(keep...)` also requires Drive to match every vault, at most one live item per path, no flagged
+    conflicts, and no Drive change from a further Full Scan and round on every device. A case that must end in manual conflicts
+    uses `AssertConvergedWithConflicts`, which checks the same things with the expected conflicts flagged on every device.
+  - Review fixes (2026-12-02): engines and vault writes share one harness clock that advances between rounds; feed tokens never
+    move backwards; regression tests guard both.
+- [x] **P1.4** A parameterized table with one case per conflict C1–C16 (`sync-engine-design.md` §8), each named by its ID. Cases for
   behavior not yet built are skipped with the phase that will enable them.
+  - Done in `go/syncengine/conflicts_test.go`. Running now: C1, C2, C4, C16. Skipped, each naming the enabling plan item: the rest.
+  - **Findings on the baseline code** (for Phase 5):
+    - **C5**: duplicate folders are never consolidated, and files inside the second folder never reach any vault. The §8 "Today"
+      column ("Full Scan consolidates") does not hold. The case is written and skipped until P5.5.
+    - **C4**: in a create race, the newer file replaces the other without a merge, although merge is first in the default
+      resolution order. The case asserts only one file and agreement, not which content survives.
 
 **Exit**: existing engine tests pass on the extracted fakes; the harness runs a two-engine edit-and-pull case green.
 
