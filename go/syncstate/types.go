@@ -57,6 +57,36 @@ type SyncedBaseline struct {
 	LocalMtimeMs         int64  `json:"localMtimeMs"`
 	DriveModifiedTime    string `json:"driveModifiedTime"`
 	SyncedAtMs           int64  `json:"syncedAtMs"`
+	// Write is the write stamp of the baseline revision, whoever uploaded it,
+	// copied from the Drive head in the same PutFile that advances the baseline;
+	// nil when that revision carried none. MigrateFilePath keeps it unchanged.
+	Write *Stamp `json:"write,omitempty"`
+}
+
+// AuthoredBy reports whether this client (by its clientId) wrote the baseline
+// revision. It is false for a baseline without a write stamp.
+func (b *SyncedBaseline) AuthoredBy(clientID string) bool {
+	return b != nil && b.Write != nil && clientID != "" && b.Write.Client == clientID
+}
+
+// Stamp records which client made a change to a Drive file and which revision it
+// started from. One type serves write stamps (Drive appProperties vsw, vsb) and
+// trash stamps (vst, vstb); the Drive client method decides which keys it is
+// written to.
+type Stamp struct {
+	// Client is the clientId of the client that wrote or trashed the file.
+	Client string `json:"client"`
+	// Base is the headRevisionId the change started from; "" on create.
+	Base string `json:"base,omitempty"`
+}
+
+// Clone returns a copy of s, or nil for nil.
+func (s *Stamp) Clone() *Stamp {
+	if s == nil {
+		return nil
+	}
+	c := *s
+	return &c
 }
 
 // LocalFileState caches the last observed local vault stat and checksums.
@@ -81,6 +111,13 @@ type DriveVersionState struct {
 	SHA256         string `json:"sha256"`
 	HeadRevisionID string `json:"headRevisionId"`
 	Trashed        bool   `json:"trashed,omitempty"`
+	// ExplicitlyTrashed is true when the file itself was trashed, false when it
+	// only inherits Trashed from a folder.
+	ExplicitlyTrashed bool `json:"explicitlyTrashed,omitempty"`
+	// Write and Trash are the stamps last seen on Drive; nil means no stamp
+	// (changed outside the plugin, or never trashed).
+	Write *Stamp `json:"write,omitempty"`
+	Trash *Stamp `json:"trash,omitempty"`
 }
 
 // ConflictState flags a file requiring manual user resolution in ReconcileView.
@@ -129,7 +166,9 @@ type DriveAccountMeta struct {
 	CheckPending bool `json:"checkPending,omitempty"`
 }
 
-// ClientIDMeta persists the per-vault client identifier used in diagnostics.
+// ClientIDMeta persists the per-vault client identifier. It is this client's
+// identity in Drive stamps as well as in diagnostics, so ResetSyncScope keeps it:
+// replacing it would make the client stop recognizing its own earlier uploads.
 type ClientIDMeta struct {
 	ID string `json:"id"`
 }
@@ -193,6 +232,7 @@ func cloneFileRecord(rec FileRecord) FileRecord {
 	out := rec
 	if rec.LastSynced != nil {
 		b := *rec.LastSynced
+		b.Write = b.Write.Clone()
 		out.LastSynced = &b
 	}
 	if rec.Local != nil {
@@ -205,6 +245,10 @@ func cloneFileRecord(rec FileRecord) FileRecord {
 	}
 	if rec.DriveVersions != nil {
 		out.DriveVersions = slices.Clone(rec.DriveVersions)
+		for i := range out.DriveVersions {
+			out.DriveVersions[i].Write = out.DriveVersions[i].Write.Clone()
+			out.DriveVersions[i].Trash = out.DriveVersions[i].Trash.Clone()
+		}
 	}
 	if rec.DriveFileIDs != nil {
 		out.DriveFileIDs = slices.Clone(rec.DriveFileIDs)

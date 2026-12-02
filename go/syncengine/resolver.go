@@ -231,7 +231,7 @@ func (e *Engine) resolvePathLocked(ctx context.Context, relPath string) error {
 		localConfirmedTrash := e.localDeleteConfirmed(ctx, relPath, rec.LastSynced.Size)
 		if localConfirmedTrash && !driveChanged && !hasMissingConflict(rec) {
 			e.recordDriveEcho(driveFiles[0].ID, "")
-			if err := e.drive.TrashFile(ctx, driveFiles[0].ID); err != nil {
+			if err := e.drive.TrashFile(ctx, driveFiles[0].ID, e.stamp(driveFiles[0].HeadRevisionID)); err != nil {
 				e.handleIOError(err, "TrashFile "+relPath)
 				return err
 			}
@@ -415,7 +415,7 @@ func (e *Engine) pushNewLocalFile(
 	}
 
 	mimeType := gdrive.ContentMimeType(name)
-	created, err := e.drive.CreateFile(ctx, parentID, name, mimeType, st.MTimeMs, data)
+	created, err := e.drive.CreateFile(ctx, parentID, name, mimeType, st.MTimeMs, data, e.stamp(""))
 	if err != nil {
 		e.handleIOError(err, "CreateFile "+relPath)
 		return err
@@ -452,7 +452,7 @@ func (e *Engine) pushExistingLocalFile(
 
 	mimeType := gdrive.ContentMimeType(relPath)
 	e.recordDriveEcho(driveFileID, md5Hex)
-	updated, err := e.drive.UpdateFile(ctx, driveFileID, mimeType, st.MTimeMs, data)
+	updated, err := e.drive.UpdateFile(ctx, driveFileID, mimeType, st.MTimeMs, data, e.baselineStamp(relPath))
 	if err != nil {
 		e.handleIOError(err, "UpdateFile "+relPath)
 		return false, err
@@ -693,7 +693,8 @@ func (e *Engine) tryMergeConflict(
 	}
 
 	e.recordDriveEcho(primary.ID, mergedMD5)
-	updatedDrive, err := e.drive.UpdateFile(ctx, primary.ID, gdrive.ContentMimeType(relPath), postWriteStat.MTimeMs, mergedBytes)
+	// A merged upload starts from the Drive head it merged in.
+	updatedDrive, err := e.drive.UpdateFile(ctx, primary.ID, gdrive.ContentMimeType(relPath), postWriteStat.MTimeMs, mergedBytes, e.stamp(primary.HeadRevisionID))
 	if err != nil {
 		e.handleIOError(err, "UpdateFile post-merge "+relPath)
 		return false, err

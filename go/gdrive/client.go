@@ -11,7 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,7 +27,7 @@ const (
 	FolderMimeType     = "application/vnd.google-apps.folder"
 	googleAppsPrefix   = "application/vnd.google-apps."
 	vaultShareRootName = "VaultShare"
-	fileFields         = "id,name,mimeType,parents,trashed,modifiedTime,size,md5Checksum,sha256Checksum,headRevisionId"
+	fileFields         = "id,name,mimeType,parents,trashed,explicitlyTrashed,modifiedTime,size,md5Checksum,sha256Checksum,headRevisionId,appProperties"
 )
 
 // ErrAlreadyExists is returned by CreateFile when a file with the same name
@@ -88,6 +88,30 @@ type DriveFile struct {
 	MD5Checksum    string   `json:"md5Checksum"`
 	SHA256Checksum string   `json:"sha256Checksum"`
 	HeadRevisionID string   `json:"headRevisionId"`
+	// ExplicitlyTrashed is true when the file itself was trashed, false when it
+	// only inherits Trashed from a parent folder.
+	ExplicitlyTrashed bool `json:"explicitlyTrashed"`
+	// Write and Trash are the stamps parsed from the file's appProperties (see
+	// stamp.go); nil when the keys are absent. gdrive only carries them;
+	// syncengine interprets them.
+	Write *syncstate.Stamp `json:"-"`
+	Trash *syncstate.Stamp `json:"-"`
+}
+
+// UnmarshalJSON decodes a Drive file resource and parses its stamps out of
+// appProperties, ignoring keys it doesn't know.
+func (f *DriveFile) UnmarshalJSON(data []byte) error {
+	type plain DriveFile // same fields, without this method
+	var raw struct {
+		plain
+		AppProperties map[string]string `json:"appProperties"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*f = DriveFile(raw.plain)
+	f.Write, f.Trash = parseStamps(raw.AppProperties)
+	return nil
 }
 
 // ByteSize parses Drive's string-encoded byte size into int64.
@@ -289,14 +313,11 @@ func (c *Client) ensureSingleFolder(ctx context.Context, parentID, name string) 
 	return c.createFolder(ctx, parentID, name)
 }
 
+// pickCanonicalFolder chooses among same-named folders by the smallest ID (plain
+// string compare). Every client makes the same choice without looking at
+// timestamps; the smallest ID is not necessarily the oldest folder.
 func pickCanonicalFolder(folders []DriveFile) DriveFile {
-	sort.Slice(folders, func(i, j int) bool {
-		if folders[i].ModifiedTime != folders[j].ModifiedTime {
-			return folders[i].ModifiedTime < folders[j].ModifiedTime
-		}
-		return folders[i].ID < folders[j].ID
-	})
-	return folders[0]
+	return slices.MinFunc(folders, func(a, b DriveFile) int { return strings.Compare(a.ID, b.ID) })
 }
 
 // ListChildren returns all non-trashed subfolders and regular files directly inside folderID.
@@ -435,7 +456,10 @@ func (c *Client) DownloadFile(ctx context.Context, fileID string) ([]byte, error
 }
 
 // DownloadRevision downloads an earlier Drive file revision for 3-way merge base reconstruction.
-// Returns (nil, false, nil) when Drive has pruned the revision (HTTP 404).
+// Returns (nil, false, nil) when Drive has pruned the revision (HTTP 404), and
+// likewise for 403 downloadRestrictedForRevision: Google's guide says only Keep
+// Forever revisions can be downloaded, which live test V1 found unenforced, so
+// this is only a guard in case Drive starts enforcing it.
 func (c *Client) DownloadRevision(ctx context.Context, fileID, revisionID string) ([]byte, bool, error) {
 	if strings.TrimSpace(revisionID) == "" {
 		return nil, false, nil
@@ -445,7 +469,7 @@ func (c *Client) DownloadRevision(ctx context.Context, fileID, revisionID string
 	if err != nil {
 		return nil, false, err
 	}
-	if status == http.StatusNotFound {
+	if status == http.StatusNotFound || (status == http.StatusForbidden && hasErrorReason(body, "downloadRestrictedForRevision")) {
 		return nil, false, nil
 	}
 	if err := checkStatus(status, body); err != nil {
@@ -484,9 +508,17 @@ func (c *Client) MoveRenameFile(ctx context.Context, fileID, newParentID, oldPar
 	return updated, nil
 }
 
-// TrashFile moves fileID to Google Drive Trash (`trashed: true`).
-func (c *Client) TrashFile(ctx context.Context, fileID string) error {
-	payload := []byte(`{"trashed":true}`)
+// TrashFile moves fileID to Google Drive Trash (`trashed: true`) and, in the
+// same request, writes the trash stamp (appProperties vst, vstb).
+func (c *Client) TrashFile(ctx context.Context, fileID string, stamp syncstate.Stamp) error {
+	props, err := trashStampProps(stamp)
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(map[string]any{"trashed": true, "appProperties": props})
+	if err != nil {
+		return err
+	}
 	reqURL := fmt.Sprintf("%s/files/%s?fields=%s", c.apiBase, url.PathEscape(fileID), url.QueryEscape("id,trashed"))
 	status, respBody, err := c.doAuthenticated(ctx, http.MethodPatch, reqURL, map[string]string{"Content-Type": "application/json"}, payload)
 	if err != nil {
@@ -500,8 +532,13 @@ func (c *Client) TrashFile(ctx context.Context, fileID string) error {
 // refreshed metadata. Google doesn't document what happens to a file that is
 // trashed only because a parent folder is, so callers must check the returned
 // Trashed flag and the file's location rather than assume it is live.
+//
+// The same request clears the trash stamp, so a restored file carries none.
 func (c *Client) UntrashFile(ctx context.Context, fileID string) (DriveFile, error) {
-	payload := []byte(`{"trashed":false}`)
+	payload, err := json.Marshal(map[string]any{"trashed": false, "appProperties": clearTrashStampProps()})
+	if err != nil {
+		return DriveFile{}, err
+	}
 	reqURL := fmt.Sprintf("%s/files/%s?fields=%s", c.apiBase, url.PathEscape(fileID), url.QueryEscape(fileFields))
 	status, body, err := c.doAuthenticated(ctx, http.MethodPatch, reqURL, map[string]string{"Content-Type": "application/json"}, payload)
 	if err != nil {
@@ -796,19 +833,24 @@ func isRetryableResponse(status int, body []byte) bool {
 		http.StatusGatewayTimeout:
 		return true
 	case http.StatusForbidden:
-		var env driveErrorEnvelope
-		if err := json.Unmarshal(body, &env); err != nil {
-			return false
-		}
-		for _, item := range env.Error.Errors {
-			if item.Reason == "rateLimitExceeded" || item.Reason == "userRateLimitExceeded" {
-				return true
-			}
-		}
-		return false
+		return hasErrorReason(body, "rateLimitExceeded") || hasErrorReason(body, "userRateLimitExceeded")
 	default:
 		return false
 	}
+}
+
+// hasErrorReason reports whether a Drive error body lists reason among its errors.
+func hasErrorReason(body []byte, reason string) bool {
+	var env driveErrorEnvelope
+	if err := json.Unmarshal(body, &env); err != nil {
+		return false
+	}
+	for _, item := range env.Error.Errors {
+		if item.Reason == reason {
+			return true
+		}
+	}
+	return false
 }
 
 func checkStatus(status int, body []byte) error {

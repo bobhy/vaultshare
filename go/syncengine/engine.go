@@ -200,6 +200,9 @@ func (e *Engine) Start(ctx context.Context, cfg settings.PluginSettings, vaultNa
 	if err := e.cache.LoadAll(ctx); err != nil {
 		return err
 	}
+	if err := e.ensureClientID(ctx); err != nil {
+		return err
+	}
 
 	hasToken, err := e.auth.LoadFromSecrets(ctx)
 	if err != nil {
@@ -904,6 +907,10 @@ func (e *Engine) ClearAllState(ctx context.Context) error {
 		if err := e.cache.ClearAll(ctx); err != nil {
 			return err
 		}
+		// ClearAll drops every baseline, so a new identity is safe here.
+		if err := e.ensureClientID(ctx); err != nil {
+			return err
+		}
 		e.stateMu.Lock()
 		e.paused = false
 		e.stateMu.Unlock()
@@ -1224,7 +1231,7 @@ func (e *Engine) trashDriveIDs(ctx context.Context, ids []string) error {
 		}
 		seen[id] = true
 		e.recordDriveEcho(id, "")
-		if err := e.drive.TrashFile(ctx, id); err != nil && !gdrive.IsNotFound(err) {
+		if err := e.drive.TrashFile(ctx, id, e.trashStampFor(id)); err != nil && !gdrive.IsNotFound(err) {
 			errs = append(errs, fmt.Errorf("trash Drive file %s: %w", id, err))
 		}
 	}

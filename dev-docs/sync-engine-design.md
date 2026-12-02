@@ -82,9 +82,9 @@ type DrivePort interface {
 	GetFileMeta(ctx context.Context, fileID string) (DriveFile, bool, error)
 	DownloadFile(ctx context.Context, fileID string) ([]byte, DriveFile, error)
 	DownloadRevision(ctx context.Context, fileID, revisionID string) ([]byte, bool, error)
-	// (multi-client) Writes carry a stamp, sent in the same request as the content or the trashed flag (§7).
+	// Writes carry a stamp, sent in the same request as the content or the trashed flag (§7).
 	CreateFile(ctx context.Context, parentID, name, mimeType string, mtimeMs int64, data []byte, stamp syncstate.Stamp) (DriveFile, error)
-	UpdateFile(ctx context.Context, fileID string, mtimeMs int64, data []byte, stamp syncstate.Stamp) (DriveFile, error)
+	UpdateFile(ctx context.Context, fileID, mimeType string, mtimeMs int64, data []byte, stamp syncstate.Stamp) (DriveFile, error)
 	MoveRenameFile(ctx context.Context, fileID, newParentID, newName string) (DriveFile, error)
 	TrashFile(ctx context.Context, fileID string, stamp syncstate.Stamp) error
 	UntrashFile(ctx context.Context, fileID string) (DriveFile, error) // clears the trash stamp; may stay trashed if a parent folder is
@@ -104,7 +104,7 @@ type EventSink interface {
 - **Upload timestamps**: `CreateFile` and `UpdateFile` pass the local file's `mtimeMs` as Drive `modifiedTime` so `Keep newest` / `Keep oldest`
   compare real edit timestamps instead of upload times. Timestamps come from device clocks, so they serve only those two user-chosen
   rules; the engine never uses them to decide which version descends from which.
-- **(multi-client)** `DriveFile` (and so `FindByPath`, `GetFileMeta`, `ListChildren`, `ListChanges`) carries the parsed stamps and
+- `DriveFile` (and so `FindByPath`, `GetFileMeta`, `ListChildren`, `ListChanges`) carries the parsed stamps and
   `ExplicitlyTrashed`; `appProperties` and `explicitlyTrashed` join the standard file projection.
 
 ### `go/merge/` Extensions (Ported from `../test-gdoc/go/merge`)
@@ -486,8 +486,8 @@ All clients must reach the same state from the same inputs without coordinating:
     smallest ID is not the oldest item. The rule is arbitrary on purpose; it only has to be the same everywhere.
   - Picking a survivor never discards content: a duplicate file is trashed only after the resolved content is in the primary, and a
     duplicate folder only after its children were moved out. Repairing duplicates is therefore deterministic and repeatable.
-  - The code does not match yet. `pickPrimaryDriveFile` (newest `modifiedTime` first) and `gdrive.pickCanonicalFolder` (oldest
-    `modifiedTime` first) must change; Full Scan's folder choice already uses ID only.
+  - `gdrive.pickCanonicalFolder` and Full Scan's folder choice use this rule. `pickPrimaryDriveFile` (newest `modifiedTime` first) does
+    not yet; it changes in rewrite plan P5.5.
 - **Idempotent repairs**: consolidating duplicates or restoring a lost write may be done by two clients at once; the second finds the
   work done (same MD5, already trashed, already moved) and stops.
 - **Feed lag**: a write reaches the feed after about 1–3 s, and a file inherits a folder's trash several seconds after the folder's own

@@ -4,7 +4,7 @@ Turns the multi-client design into code. The design is everything tagged **(mult
 tagged items), `drive-api-design.md`, `db-design.md`, `bridge-ui-design.md`, and the **Multiple devices** and **Opening a file that is
 known to be out of date** sections of `functional spec.md`. Baseline code: commit `5aec36b`.
 
-**Status (2026-12-02): Phase 0 done (all six Drive assumptions held). Phase 1 built; awaiting review and commit.**
+**Status (2026-12-02): Phases 0 and 1 done. Phase 2 built; awaiting review and commit.**
 
 ## Why a Rewrite and Not a Patch
 
@@ -97,16 +97,21 @@ Reviews did not converge partly because the tests exercise one engine against a 
 
 ## Phase 2: Data Model and Drive Client (`go/syncstate`, `go/gdrive`, `go/settings`)
 
-- [ ] **P2.1** `syncstate.Stamp{Client, Base}`; `SyncedBaseline.Write`; `DriveVersionState.Write`, `.Trash`, `.ExplicitlyTrashed`;
+- [x] **P2.1** `syncstate.Stamp{Client, Base}`; `SyncedBaseline.Write`; `DriveVersionState.Write`, `.Trash`, `.ExplicitlyTrashed`;
   `SyncedBaseline.AuthoredBy(clientID)`. `DB_VERSION` stays 1. `clientId` kept by `ResetSyncScope`.
-- [ ] **P2.2** `gdrive`: add `explicitlyTrashed,appProperties` to `fileFields`; parse stamps into `DriveFile.Write` / `.Trash`.
-- [ ] **P2.3** `CreateFile`, `UpdateFile`, `TrashFile` take a `Stamp` and send it in the same request (multipart metadata part;
+- [x] **P2.2** `gdrive`: add `explicitlyTrashed,appProperties` to `fileFields`; parse stamps into `DriveFile.Write` / `.Trash`.
+- [x] **P2.3** `CreateFile`, `UpdateFile`, `TrashFile` take a `Stamp` and send it in the same request (multipart metadata part;
   resumable initiating request); `UntrashFile` and content uploads clear the trash stamp; over-long values rejected before sending.
-- [ ] **P2.4** `DownloadRevision`: `403 downloadRestrictedForRevision` → not-found (a guard only; V1 showed Drive doesn't enforce it).
-- [ ] **P2.5** `pickCanonicalFolder`: smallest ID only.
-- [ ] **P2.6** `PluginSettings.OpenLockTimeoutMs` (default 5000, `0` = off, max 60000) with normalization; regenerate TS via `gents`.
-- [ ] **P2.7** Update `DrivePort` and every caller to pass stamps (engine passes its `clientId` and current baseline revision). No
+- [x] **P2.4** `DownloadRevision`: `403 downloadRestrictedForRevision` → not-found (a guard only; V1 showed Drive doesn't enforce it).
+- [x] **P2.5** `pickCanonicalFolder`: smallest ID only.
+- [x] **P2.6** `PluginSettings.OpenLockTimeoutMs` (default 5000, `0` = off, max 60000) with normalization; regenerate TS via `gents`.
+- [x] **P2.7** Update `DrivePort` and every caller to pass stamps (engine passes its `clientId` and current baseline revision). No
   stamp is interpreted yet.
+  - Done. The engine creates `clientId` (a version 4 UUID) at `Start` when none is stored, and again after `ClearAllState`; nothing
+    created it before. Stamp bases: create `""`, upload the path's baseline revision, merged upload the Drive head merged in, trash
+    the last revision seen for that file (`""` for folders). The fake Drive now stores stamps and `explicitlyTrashed` on its files.
+  - `OpenLockTimeoutMs`: `0` means off, so unlike the other durations it is not replaced by the default when zero; a key missing
+    from saved settings is filled from `DEFAULT_SETTINGS` in TypeScript before Go sees it.
 
 **Exit**: the `go/gdrive` and `go/syncstate` test lists in `drive-api-design.md` §7 and `db-design.md` §6, including the multi-client
 lines; all existing tests green.
@@ -154,6 +159,9 @@ file, the remote file, an N-way merge (text only) or to defer; choosing a delete
 - [ ] **P5.4** Stale-trash detection from the trash stamp (C6); inherited folder trash versus a change inside (C11).
 - [ ] **P5.5** Primary Drive file is the smallest ID (`pickPrimaryDriveFile`); never upload content whose MD5 equals the head's;
   duplicate-file and duplicate-folder repairs stay automatic and are idempotent when two engines run them at once (C4, C5).
+  Folder consolidation also covers duplicate folders that already exist in a vault from before this rewrite: Phase 2 changed
+  `pickCanonicalFolder` from oldest to smallest ID, so an existing vault may hold files in a folder the new rule doesn't pick
+  (Phase 2 review, 2026-12-02).
 - [ ] **P5.6** Latent bugs, interim handling only, each with a `TODO(C<n>)` comment at the detection site pointing to §8:
   rename versus rename (C8, last `files.update` wins); write into a trashed or removed folder (C10, log message); cross-platform
   name collision (C13, treated as C4); external change (C14, log message naming the file and what changed). Rename onto an occupied

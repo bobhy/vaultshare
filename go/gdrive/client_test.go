@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"vaultshare/go/syncstate"
 )
 
 func newTestClient(t *testing.T, handler http.HandlerFunc) (*Client, *httptest.Server) {
@@ -107,7 +109,7 @@ func TestCreateFileIdempotent409(t *testing.T) {
 		}
 	})
 
-	created, err := client.CreateFile(ctx, "parent-1", "a.md", "text/markdown", 1700000000000, []byte("hello"))
+	created, err := client.CreateFile(ctx, "parent-1", "a.md", "text/markdown", 1700000000000, []byte("hello"), syncstate.Stamp{Client: "c1"})
 	if err != nil {
 		t.Fatalf("CreateFile 409 idempotent recovery failed: %v", err)
 	}

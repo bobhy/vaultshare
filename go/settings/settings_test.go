@@ -29,10 +29,11 @@ func TestNormalizeSettings(t *testing.T) {
 		check func(t *testing.T, got PluginSettings)
 	}{
 		{
-			name: "zero values receive defaults",
+			name: "zero values receive defaults, except open lock timeout where 0 means off",
 			in:   PluginSettings{},
 			check: func(t *testing.T, got PluginSettings) {
 				def := DefaultSettings()
+				def.OpenLockTimeoutMs = 0
 				if !reflect.DeepEqual(got, def) {
 					t.Fatalf("got %+v, want %+v", got, def)
 				}
@@ -92,6 +93,29 @@ func TestNormalizeSettings(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.check(t, NormalizeSettings(tc.in))
+		})
+	}
+}
+
+func TestNormalizeOpenLockTimeout(t *testing.T) {
+	cases := []struct {
+		name string
+		in   int
+		want int
+	}{
+		{"default kept", 5000, 5000},
+		{"zero means off and stays zero", 0, 0},
+		{"negative gets the default", -1, DefaultSettings().OpenLockTimeoutMs},
+		{"maximum kept", MaxOpenLockTimeoutMs, MaxOpenLockTimeoutMs},
+		{"above the maximum is clamped", MaxOpenLockTimeoutMs + 1, MaxOpenLockTimeoutMs},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultSettings()
+			cfg.OpenLockTimeoutMs = tc.in
+			if got := NormalizeSettings(cfg).OpenLockTimeoutMs; got != tc.want {
+				t.Fatalf("OpenLockTimeoutMs %d normalizes to %d, want %d", tc.in, got, tc.want)
+			}
 		})
 	}
 }

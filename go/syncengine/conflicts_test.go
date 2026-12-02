@@ -94,7 +94,7 @@ var conflictCases = []conflictCase{
 	{id: "C8", name: "rename versus rename", enabledIn: "P5.6: latent bug, interim handling"},
 	{id: "C9", name: "rename onto an occupied path", enabledIn: "P5.6: handled as C4"},
 	{id: "C10", name: "write into a trashed or removed folder", enabledIn: "P5.6: latent bug, interim handling"},
-	{id: "C11", name: "folder trash versus change inside", enabledIn: "P5.4: needs explicitlyTrashed on DriveFile (P2.2)"},
+	{id: "C11", name: "folder trash versus change inside", enabledIn: "P5.4: needs the engine to read explicitlyTrashed"},
 	{id: "C12", name: "merge base unavailable", enabledIn: "P5.7: two-way fallback on a pruned base"},
 	{id: "C13", name: "name collision across platforms", enabledIn: "P5.6: latent bug, treated as C4"},
 	{id: "C14", name: "external change", enabledIn: "P5.6: latent bug, needs write stamps"},

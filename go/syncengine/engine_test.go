@@ -413,7 +413,7 @@ func TestKeepDriveDuplicateFallthroughAndModifyVsDeleteMissingConflict(t *testin
 			t.Fatalf("baseline sync: %v", err)
 		}
 		v.SetFile("missing.md", "v2 local modified", 1_700_000_000_500)
-		_ = d.TrashFile(ctx, df.ID)
+		_ = d.TrashFile(ctx, df.ID, otherClientStamp)
 
 		if err := eng.resolvePath(ctx, "missing.md"); err != nil {
 			t.Fatalf("resolvePath modify-vs-delete: %v", err)

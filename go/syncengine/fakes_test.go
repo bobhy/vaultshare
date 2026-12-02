@@ -199,11 +199,11 @@ type fakeDriveNode struct {
 	file      gdrive.DriveFile
 	data      []byte
 	revisions map[string][]byte
-	// explicitlyTrashed mirrors Drive's explicitlyTrashed: true when this item was
-	// trashed itself, false when it only inherits trashed from a folder. Kept here
-	// until gdrive.DriveFile carries the field (rewrite plan P2.2).
-	explicitlyTrashed bool
 }
+
+// otherClientStamp stands for a write or trash made by another device; tests use
+// it when they change Drive directly instead of through an engine.
+var otherClientStamp = syncstate.Stamp{Client: "other-client"}
 
 // fakeFeedEntry is one recorded change in the automatic feed. A file that no
 // longer exists when the feed is read is reported as removed.
@@ -444,21 +444,26 @@ func (d *fakeDrive) DownloadRevision(_ context.Context, fileID, revisionID strin
 	return slices.Clone(b), true, nil
 }
 
-func (d *fakeDrive) CreateFile(_ context.Context, parentID, name, mimeType string, mtimeMs int64, data []byte) (gdrive.DriveFile, error) {
+// CreateFile stores stamp as the new file's write stamp, like Drive storing the
+// appProperties sent with the upload.
+func (d *fakeDrive) CreateFile(_ context.Context, parentID, name, mimeType string, mtimeMs int64, data []byte, stamp syncstate.Stamp) (gdrive.DriveFile, error) {
 	if d.beforeCreateHook != nil {
 		d.beforeCreateHook()
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	df := d.seedFileLocked(parentID, name, data, mtimeMs, "")
+	n := d.nodes[df.ID]
 	if mimeType != "" {
-		df.MimeType = mimeType
-		d.nodes[df.ID].file.MimeType = mimeType
+		n.file.MimeType = mimeType
 	}
-	return df, nil
+	n.file.Write = &stamp
+	return n.file, nil
 }
 
-func (d *fakeDrive) UpdateFile(_ context.Context, fileID, mimeType string, mtimeMs int64, data []byte) (gdrive.DriveFile, error) {
+// UpdateFile replaces the content, sets the write stamp and clears any trash
+// stamp in one step, as the real client's single request does.
+func (d *fakeDrive) UpdateFile(_ context.Context, fileID, mimeType string, mtimeMs int64, data []byte, stamp syncstate.Stamp) (gdrive.DriveFile, error) {
 	if d.beforeUpdateHook != nil {
 		d.beforeUpdateHook(fileID)
 	}
@@ -479,6 +484,8 @@ func (d *fakeDrive) UpdateFile(_ context.Context, fileID, mimeType string, mtime
 		n.file.MimeType = mimeType
 	}
 	n.revisions[rev] = slices.Clone(data)
+	n.file.Write = &stamp
+	n.file.Trash = nil
 	d.recordLocked(fileID)
 	return n.file, nil
 }
@@ -500,7 +507,8 @@ func (d *fakeDrive) MoveRenameFile(_ context.Context, fileID, newParentID, _, ne
 	return n.file, nil
 }
 
-func (d *fakeDrive) TrashFile(_ context.Context, fileID string) error {
+// TrashFile trashes fileID and sets its trash stamp in one step.
+func (d *fakeDrive) TrashFile(_ context.Context, fileID string, stamp syncstate.Stamp) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.failTrashID != "" && d.failTrashID == fileID {
@@ -509,6 +517,7 @@ func (d *fakeDrive) TrashFile(_ context.Context, fileID string) error {
 	if _, ok := d.nodes[fileID]; !ok {
 		return &gdrive.APIError{StatusCode: 404, Message: "File not found: " + fileID}
 	}
+	d.nodes[fileID].file.Trash = &stamp
 	d.setTrashedLocked(fileID, true)
 	return nil
 }
@@ -524,7 +533,10 @@ func (d *fakeDrive) setTrashedLocked(id string, trashed bool) {
 		return
 	}
 	n.file.Trashed = trashed
-	n.explicitlyTrashed = trashed
+	n.file.ExplicitlyTrashed = trashed
+	if !trashed {
+		n.file.Trash = nil // untrash clears the trash stamp
+	}
 	d.recordLocked(id)
 	d.inheritTrashLocked(id, trashed)
 }
@@ -537,7 +549,7 @@ func (d *fakeDrive) inheritTrashLocked(folderID string, trashed bool) {
 	}
 	children := make([]string, 0)
 	for childID, c := range d.nodes {
-		if slices.Contains(c.file.Parents, folderID) && !c.explicitlyTrashed {
+		if slices.Contains(c.file.Parents, folderID) && !c.file.ExplicitlyTrashed {
 			children = append(children, childID)
 		}
 	}

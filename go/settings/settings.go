@@ -36,6 +36,8 @@ const (
 	MinLogHorizon           = 50
 	MaxLogHorizon           = 5000
 	MaxMiddleResolutions    = 2
+	// MaxOpenLockTimeoutMs caps OpenLockTimeoutMs (one minute).
+	MaxOpenLockTimeoutMs = 60000
 )
 
 // PluginSettings holds all user-configurable VaultShare settings shared between
@@ -52,6 +54,12 @@ type PluginSettings struct {
 	MaxPendingRequests  int      `json:"maxPendingRequests"`
 	LogMinSeverity      string   `json:"logMinSeverity"`
 	LogHorizon          int      `json:"logHorizon"`
+	// OpenLockTimeoutMs bounds how long opening a file waits for a Drive change
+	// already known to be pending for it (UI: "Open file wait limit"). 0 means
+	// never make the user wait, so unlike the other durations 0 is a real value,
+	// not "unset": a key missing from saved settings gets its default on the
+	// TypeScript side, before Go sees it.
+	OpenLockTimeoutMs int `json:"openLockTimeoutMs"`
 }
 
 // DefaultSettings returns the canonical default settings for VaultShare V2.
@@ -68,6 +76,7 @@ func DefaultSettings() PluginSettings {
 		MaxPendingRequests:  3,
 		LogMinSeverity:      LogInfo,
 		LogHorizon:          500,
+		OpenLockTimeoutMs:   5000,
 	}
 }
 
@@ -110,6 +119,12 @@ func NormalizeSettings(cfg PluginSettings) PluginSettings {
 	case LogDebug, LogInfo, LogWarning, LogError:
 	default:
 		cfg.LogMinSeverity = def.LogMinSeverity
+	}
+
+	if cfg.OpenLockTimeoutMs < 0 {
+		cfg.OpenLockTimeoutMs = def.OpenLockTimeoutMs
+	} else if cfg.OpenLockTimeoutMs > MaxOpenLockTimeoutMs {
+		cfg.OpenLockTimeoutMs = MaxOpenLockTimeoutMs
 	}
 
 	if cfg.LogHorizon <= 0 {

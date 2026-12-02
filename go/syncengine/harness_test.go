@@ -65,7 +65,7 @@ type deviceDrive struct {
 	beforeCreate func(parentID, name string)
 }
 
-func (d *deviceDrive) UpdateFile(ctx context.Context, fileID, mimeType string, mtimeMs int64, data []byte) (gdrive.DriveFile, error) {
+func (d *deviceDrive) UpdateFile(ctx context.Context, fileID, mimeType string, mtimeMs int64, data []byte, stamp syncstate.Stamp) (gdrive.DriveFile, error) {
 	d.hookMu.Lock()
 	hook := d.beforeUpdate
 	d.beforeUpdate = nil
@@ -73,10 +73,10 @@ func (d *deviceDrive) UpdateFile(ctx context.Context, fileID, mimeType string, m
 	if hook != nil {
 		hook(fileID)
 	}
-	return d.fakeDrive.UpdateFile(ctx, fileID, mimeType, mtimeMs, data)
+	return d.fakeDrive.UpdateFile(ctx, fileID, mimeType, mtimeMs, data, stamp)
 }
 
-func (d *deviceDrive) CreateFile(ctx context.Context, parentID, name, mimeType string, mtimeMs int64, data []byte) (gdrive.DriveFile, error) {
+func (d *deviceDrive) CreateFile(ctx context.Context, parentID, name, mimeType string, mtimeMs int64, data []byte, stamp syncstate.Stamp) (gdrive.DriveFile, error) {
 	d.hookMu.Lock()
 	hook := d.beforeCreate
 	d.beforeCreate = nil
@@ -84,7 +84,7 @@ func (d *deviceDrive) CreateFile(ctx context.Context, parentID, name, mimeType s
 	if hook != nil {
 		hook(parentID, name)
 	}
-	return d.fakeDrive.CreateFile(ctx, parentID, name, mimeType, mtimeMs, data)
+	return d.fakeDrive.CreateFile(ctx, parentID, name, mimeType, mtimeMs, data, stamp)
 }
 
 // BeforeNextUpdate runs fn once, just before this device's next content update.

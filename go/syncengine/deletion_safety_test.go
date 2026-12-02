@@ -63,7 +63,7 @@ func setupMissingNote(t *testing.T) (*Engine, *fakeVault, *fakeDrive, gdrive.Dri
 	eng, v, d, _ := startedEngine(t, settings.DefaultSettings())
 	df := syncedNote(t, eng, v, d, d.rootID, "note.md", "v1")
 	v.SetFile("note.md", "v2 precious local edit", 1_700_000_000_500)
-	_ = d.TrashFile(ctx, df.ID)
+	_ = d.TrashFile(ctx, df.ID, otherClientStamp)
 	if err := eng.resolvePath(ctx, "note.md"); err != nil {
 		t.Fatalf("flag: %v", err)
 	}
@@ -148,7 +148,7 @@ func TestMissingConflictIsNeverDeletedAutomatically(t *testing.T) {
 			name: "reverting the local edit doesn't let the Drive trash delete it",
 			setup: func(t *testing.T, eng *Engine, v *fakeVault, d *fakeDrive, df gdrive.DriveFile) {
 				v.SetFile("n.md", "v2", 1_700_000_000_500)
-				_ = d.TrashFile(context.Background(), df.ID)
+				_ = d.TrashFile(context.Background(), df.ID, otherClientStamp)
 				if err := eng.resolvePath(context.Background(), "n.md"); err != nil {
 					t.Fatalf("flag: %v", err)
 				}
@@ -347,8 +347,8 @@ func TestKeepDriveOnVersionInTrashedFolderFailsAndKeepsLocal(t *testing.T) {
 	df := syncedNote(t, eng, v, d, fld.ID, "Sub/n.md", "v1")
 
 	v.SetFile("Sub/n.md", "v2", 1_700_000_000_500)
-	_ = d.TrashFile(ctx, df.ID)
-	_ = d.TrashFile(ctx, fld.ID)
+	_ = d.TrashFile(ctx, df.ID, otherClientStamp)
+	_ = d.TrashFile(ctx, fld.ID, otherClientStamp)
 	_ = eng.cache.PutFolders(ctx, []syncstate.FolderRecord{{DriveFolderID: fld.ID, ParentID: d.rootID, Name: "Sub", Path: "Sub", Trashed: true}})
 	if err := eng.resolvePath(ctx, "Sub/n.md"); err != nil {
 		t.Fatalf("flag: %v", err)
@@ -660,7 +660,7 @@ func TestEngineTrashIsNotRecordedAsUserDelete(t *testing.T) {
 	ctx := context.Background()
 	eng, v, d, _ := startedEngine(t, settings.DefaultSettings())
 	df := syncedNote(t, eng, v, d, d.rootID, "e.md", "v1")
-	_ = d.TrashFile(ctx, df.ID)
+	_ = d.TrashFile(ctx, df.ID, otherClientStamp)
 	if err := eng.resolvePath(ctx, "e.md"); err != nil {
 		t.Fatalf("resolvePath: %v", err)
 	}

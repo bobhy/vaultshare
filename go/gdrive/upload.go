@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"vaultshare/go/syncstate"
 )
 
 const (
@@ -48,15 +50,22 @@ func (c *Client) generateFileID(ctx context.Context) (string, error) {
 }
 
 // CreateFile uploads a new file inside parentID using a pre-generated ID and
-// per-(parentID, name) single-flight locking to avoid duplicate creation.
+// per-(parentID, name) single-flight locking to avoid duplicate creation. The
+// write stamp travels in the upload's metadata, so content and stamp land in one
+// update.
 func (c *Client) CreateFile(
 	ctx context.Context,
 	parentID, name, mimeType string,
 	mtimeMs int64,
 	data []byte,
+	stamp syncstate.Stamp,
 ) (DriveFile, error) {
 	if mimeType == "" {
 		mimeType = ContentMimeType(name)
+	}
+	props, err := writeStampProps(stamp)
+	if err != nil {
+		return DriveFile{}, err
 	}
 
 	unlock, err := c.lockCreate(ctx, parentID, name)
@@ -80,10 +89,11 @@ func (c *Client) CreateFile(
 	}
 
 	meta := map[string]any{
-		"id":       generatedID,
-		"name":     name,
-		"parents":  []string{parentID},
-		"mimeType": mimeType,
+		"id":            generatedID,
+		"name":          name,
+		"parents":       []string{parentID},
+		"mimeType":      mimeType,
+		"appProperties": props,
 	}
 	if mtimeMs > 0 {
 		meta["modifiedTime"] = formatDriveTime(mtimeMs)
@@ -119,24 +129,29 @@ func (c *Client) CreateFile(
 	return created, nil
 }
 
-// UpdateFile overwrites an existing Drive file's content and modifiedTime.
+// UpdateFile overwrites an existing Drive file's content and modifiedTime. The
+// same request writes the write stamp and clears any trash stamp.
 func (c *Client) UpdateFile(
 	ctx context.Context,
 	fileID, mimeType string,
 	mtimeMs int64,
 	data []byte,
+	stamp syncstate.Stamp,
 ) (DriveFile, error) {
 	if mimeType == "" {
 		mimeType = "application/octet-stream"
 	}
-	meta := map[string]any{}
+	props, err := writeStampProps(stamp)
+	if err != nil {
+		return DriveFile{}, err
+	}
+	meta := map[string]any{"appProperties": props}
 	if mtimeMs > 0 {
 		meta["modifiedTime"] = formatDriveTime(mtimeMs)
 	}
 
 	var status int
 	var respBody []byte
-	var err error
 	if len(data) <= multipartUploadLimit {
 		reqURL := fmt.Sprintf("%s/files/%s?uploadType=multipart&fields=%s", c.uploadBase, url.PathEscape(fileID), url.QueryEscape(fileFields))
 		status, respBody, err = c.uploadMultipart(ctx, http.MethodPatch, reqURL, meta, mimeType, data)

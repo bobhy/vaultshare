@@ -368,7 +368,7 @@ func (e *Engine) trashDriveFolderIfEmpty(ctx context.Context, relDir string) {
 			return
 		}
 		e.recordDriveEcho(fld.DriveFolderID, "")
-		if err := e.drive.TrashFile(ctx, fld.DriveFolderID); err == nil {
+		if err := e.drive.TrashFile(ctx, fld.DriveFolderID, e.stamp("")); err == nil {
 			_ = e.cache.DeleteFolder(ctx, fld.DriveFolderID)
 		}
 	}

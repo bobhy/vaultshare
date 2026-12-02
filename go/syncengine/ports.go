@@ -38,10 +38,12 @@ type DrivePort interface {
 	GetFileMeta(ctx context.Context, fileID string) (gdrive.DriveFile, bool, error)
 	DownloadFile(ctx context.Context, fileID string) ([]byte, error)
 	DownloadRevision(ctx context.Context, fileID, revisionID string) ([]byte, bool, error)
-	CreateFile(ctx context.Context, parentID, name, mimeType string, mtimeMs int64, data []byte) (gdrive.DriveFile, error)
-	UpdateFile(ctx context.Context, fileID, mimeType string, mtimeMs int64, data []byte) (gdrive.DriveFile, error)
+	// CreateFile, UpdateFile and TrashFile send stamp in the same request as the
+	// content or the trashed flag (dev-docs/drive-api-design.md §5).
+	CreateFile(ctx context.Context, parentID, name, mimeType string, mtimeMs int64, data []byte, stamp syncstate.Stamp) (gdrive.DriveFile, error)
+	UpdateFile(ctx context.Context, fileID, mimeType string, mtimeMs int64, data []byte, stamp syncstate.Stamp) (gdrive.DriveFile, error)
 	MoveRenameFile(ctx context.Context, fileID, newParentID, oldParentID, newName string) (gdrive.DriveFile, error)
-	TrashFile(ctx context.Context, fileID string) error
+	TrashFile(ctx context.Context, fileID string, stamp syncstate.Stamp) error
 	// UntrashFile restores fileID from the Drive trash and returns its refreshed
 	// metadata; the result may still be trashed if a parent folder is.
 	UntrashFile(ctx context.Context, fileID string) (gdrive.DriveFile, error)
