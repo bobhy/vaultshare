@@ -100,7 +100,8 @@ standalone copy. See `.agents/README.md` for how to add skills and rules.
 ## Versioning and releases
 
 - Bump the version with `npm version patch|minor|major`. This runs `version-bump.mjs` to update
-  `manifest.json` and `versions.json`.
+  `manifest.json` and `versions.json` and to turn `CHANGES.md`'s `## [unreleased]` section into the release's
+  section; it fails, before bumping anything, unless there is exactly one such section.
 - The GitHub release tag must equal `manifest.json`'s `version` exactly (no `v` prefix). Attach
   `manifest.json`, `main.js` and `styles.css`.
 

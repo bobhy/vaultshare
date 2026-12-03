@@ -8,7 +8,8 @@
 		"build:wasm": "mkdir -p build && go run ./go/cmd/gents && GOOS=js GOARCH=wasm go build -ldflags=\"-s -w\" -o build/plugin.wasm ./go/cmd/plugin && cp \"$(go env GOROOT)/lib/wasm/wasm_exec.js\" build/wasm_exec.js",
 		"dev": "npm run build:wasm && node esbuild.config.mjs",
 		"build": "npm run build:wasm && tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
-		"version": "node version-bump.mjs && git add manifest.json versions.json",
+		"preversion": "node version-bump.mjs --check",
+		"version": "node version-bump.mjs && git add manifest.json versions.json CHANGES.md",
 		"lint": "eslint .",
 		"test": "vitest run",
 		"test:go": "go test ./go/..."
