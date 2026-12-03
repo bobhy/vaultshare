@@ -51,6 +51,9 @@ Quote values with spaces: `code="app.vault.getName()"`. Use `\n` / `\t` inside v
   syntax error ("Illegal return statement"); the last expression's value is printed. Returning an
   Obsidian object (e.g. `app.setting.openTabById(...)`) fails with "Converting circular structure
   to JSON", so end with a string or `JSON.stringify(...)` of plain data.
+- `eval` sometimes prints nothing (`(no output)`) for a statement list containing a block (`for`, `if`), even when
+  the code ran. For reliable output, make the code one expression:
+  `eval code="await (async () => { ...; return JSON.stringify(x); })()"` (seen 2026-12-03; cause not investigated).
 - Obsidian 1.15 opens **Settings in a separate window**. `dev:screenshot`, `dev:dom`, `dev:css`
   and `eval` DOM queries see only the main vault window, so the settings UI can't be inspected
   through the CLI (verified 2026-11-20 on 1.15.1).

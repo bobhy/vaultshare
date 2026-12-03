@@ -9,7 +9,9 @@
 #
 # Copies main.js, manifest.json and styles.css (if present) into
 # <vault>/.obsidian/plugins/<manifest id>/, never touching data.json, then
-# enables the plugin if needed, reloads it and prints captured JS errors.
+# enables the plugin if needed, reloads it, prints captured JS errors, then
+# waits up to 10 s for the engine to start and prints its status (VaultShare's
+# engineStarted and currentStatus: paused, needsLogin, conflictsTotal).
 # All CLI access goes through `obsidian-testvault`, which refuses non-test vaults.
 set -euo pipefail
 
@@ -58,3 +60,7 @@ echo "plugin $id: $loaded"
 echo "--- dev:errors after reload"
 obsidian-testvault "$vault" dev:errors
 [[ "$loaded" == *loaded* ]] || exit 1
+echo "--- status"
+# A single awaited expression: eval prints the last expression's value, and
+# printed nothing here for statement lists ending after a loop.
+obsidian-testvault "$vault" eval code="await (async () => { const p = app.plugins.plugins['$id']; for (let i = 0; i < 20 && !p.engineStarted; i++) { await new Promise((r) => setTimeout(r, 500)); } return JSON.stringify({ engineStarted: !!p.engineStarted, ...(p.currentStatus ?? {}) }); })()"

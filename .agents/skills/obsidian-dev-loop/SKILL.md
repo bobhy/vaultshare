@@ -43,7 +43,8 @@ If the wrapper is missing, stop and tell the user. Don't work around it.
    ```
    This runs `npm run build`, copies `main.js`, `manifest.json` and `styles.css` into the vault's
    plugin folder (leaving `data.json` alone), enables the plugin if needed, reloads it, and prints
-   `dev:errors`. It exits non-zero if the plugin didn't load. Leave off `--build` if
+   `dev:errors`, then waits up to 10 s for the engine and prints its status
+   (`engineStarted`, `paused`, `needsLogin`, `conflictsTotal`). It exits non-zero if the plugin didn't load. Leave off `--build` if
    `npm run dev` is already rebuilding `main.js` in watch mode.
 2. **Exercise the change.** List commands with `obsidian-testvault test1 commands filter=vaultshare`
    and run one with `obsidian-testvault test1 command id=vaultshare:<command-id>`. Editor-only
