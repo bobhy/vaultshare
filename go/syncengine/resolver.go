@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -132,6 +131,8 @@ func (e *Engine) resolvePathLocked(ctx context.Context, relPath string) error {
 	// Sole authority for state-discrepancy logging (evaluated exclusively under pathLock
 	// with freshly fetched Vault, Drive, and Sync State DB metadata).
 	if len(driveFiles) > 1 {
+		// C4, and C9 (a rename or move onto a path another client occupies), both
+		// end here as duplicates at one path; §8 handles them alike.
 		e.log(settings.LogWarning, "Duplicate Drive files at path", relPath)
 	}
 	if localFound && rec.LastSynced != nil && localStat.MTimeMs < rec.LastSynced.LocalMtimeMs {
@@ -186,7 +187,10 @@ func (e *Engine) resolvePathLocked(ctx context.Context, relPath string) error {
 			return fateErr
 		}
 		held := hasMissingConflict(rec)
-		if fate == driveFateTrashed && !localChanged && !held {
+		// A trash made by a client that hadn't seen the latest content is stale
+		// (C6): hold it for review instead of mirroring it.
+		staleTrash := fate == driveFateTrashed && isStaleTrash(lastMeta)
+		if fate == driveFateTrashed && !localChanged && !held && !staleTrash {
 			if err := e.trashLocal(ctx, relPath); err != nil {
 				return err
 			}
@@ -203,9 +207,12 @@ func (e *Engine) resolvePathLocked(ctx context.Context, relPath string) error {
 			trashed := driveFileToState(lastMeta)
 			trashed.Trashed = true
 			candidates = []syncstate.DriveVersionState{trashed}
-			if localChanged {
+			switch {
+			case localChanged:
 				summary = "Drive copy was trashed after a local edit"
-			} else {
+			case staleTrash:
+				summary = "Drive copy was trashed on a device that hadn't seen its latest version; deletion held for review"
+			default:
 				summary = "Drive copy was trashed; deletion held for review"
 			}
 		case driveFateMissing:
@@ -223,7 +230,7 @@ func (e *Engine) resolvePathLocked(ctx context.Context, relPath string) error {
 				return e.pullNewDriveFile(ctx, relPath, driveFiles[0])
 			}
 			// Duplicate Drive files exist with no local copy: run N-version resolution.
-			return e.resolveConflictVersions(ctx, rootID, relPath, &rec, false, LocalStat{}, nil, "", "", driveFiles)
+			return e.resolveConflictVersions(ctx, rootID, relPath, &rec, false, LocalStat{}, nil, "", "", driveFiles, mergeBase{})
 		}
 		driveChanged := len(driveFiles) > 1 || !driveMatchesBaseline(driveFiles[0], rec.LastSynced)
 		// Peeks at the delete mark rather than consuming it: if the Drive trash
@@ -256,6 +263,21 @@ func (e *Engine) resolvePathLocked(ctx context.Context, relPath string) error {
 		return e.saveSyncedRecord(ctx, relPath, localStat, localData, localSHA, localMD5, driveFiles[0])
 	}
 
+	// Lost-write check (§7, C3): this client wrote the baseline, and the Drive
+	// head is based on another revision. If the write was lost, it is resolved
+	// like a concurrent edit (C1), merging against the revision the write started
+	// from so its edits count as edits.
+	if len(driveFiles) == 1 && e.lostWriteSuspect(rec, driveFiles[0]) {
+		lost, err := e.writeWasLost(ctx, relPath, rec, driveFiles[0])
+		if err != nil {
+			return err
+		}
+		if lost {
+			e.log(settings.LogInfo, "Another device's upload replaced this device's edit; resolving it like a concurrent edit", relPath)
+			return e.resolveConflictVersions(ctx, rootID, relPath, &rec, true, localStat, localData, localSHA, localMD5, driveFiles, mergeBase{rev: rec.LastSynced.Write.Base, set: true})
+		}
+	}
+
 	// Single-sided change fast paths when LastSynced exists and there are no Drive duplicates.
 	if rec.LastSynced != nil && len(driveFiles) == 1 {
 		localChanged := !localMatchesBaseline(localStat, localSHA, localMD5, rec.LastSynced)
@@ -272,7 +294,15 @@ func (e *Engine) resolvePathLocked(ctx context.Context, relPath string) error {
 		}
 	}
 
-	return e.resolveConflictVersions(ctx, rootID, relPath, &rec, true, localStat, localData, localSHA, localMD5, driveFiles)
+	return e.resolveConflictVersions(ctx, rootID, relPath, &rec, true, localStat, localData, localSHA, localMD5, driveFiles, mergeBase{})
+}
+
+// mergeBase overrides the base revision of a three-way merge. The zero value
+// means the baseline revision; a lost write (C3) sets the revision the write
+// started from.
+type mergeBase struct {
+	rev string
+	set bool
 }
 
 // parentIDsForDir returns the Drive folder IDs a file in vault folder dir can live
@@ -421,6 +451,12 @@ func (e *Engine) pushNewLocalFile(
 		e.handleIOError(err, "CreateFile "+relPath)
 		return err
 	}
+	if created.Trashed {
+		// TODO(C10): a write into a folder another client trashed or moved out of
+		// the root (dev-docs/sync-engine-design.md §8). Interim: log it; the next
+		// resolve sees the file trashed and handles it as today.
+		e.log(settings.LogWarning, "Uploaded into a Drive folder that another device trashed", relPath)
+	}
 	e.recordDriveEcho(created.ID, md5Hex)
 	e.metrics.IncResolution(func(c *settings.ResolutionCounters) { c.Pushed++ })
 	e.log(settings.LogInfo, "Uploaded new file to Drive", relPath)
@@ -449,6 +485,11 @@ func (e *Engine) pushExistingLocalFile(
 			e.log(settings.LogInfo, "Drive file changed before upload; retrying sync", relPath)
 			e.enqueue(relPath, PriorityHigh, "push-retry", 0)
 			return false, nil
+		}
+		// Never upload content Drive already has: re-baseline instead, so two
+		// clients reaching the same content don't keep uploading it (§7).
+		if strings.EqualFold(meta.MD5Checksum, md5Hex) {
+			return true, e.saveSyncedRecord(ctx, relPath, st, data, shaHex, md5Hex, meta)
 		}
 	}
 
@@ -543,6 +584,7 @@ func (e *Engine) resolveConflictVersions(
 	localData []byte,
 	localSHA, localMD5 string,
 	driveFiles []gdrive.DriveFile,
+	base mergeBase,
 ) error {
 	cfg := e.getSettings()
 	rules := settings.NormalizeSyncResolution(cfg.SyncResolution)
@@ -553,7 +595,7 @@ func (e *Engine) resolveConflictVersions(
 			if cfg.DisableTextMerge || !merge.IsTextMergePath(relPath) {
 				continue
 			}
-			handled, err := e.tryMergeConflict(ctx, rootID, relPath, rec, hasLocal, driveFiles)
+			handled, err := e.tryMergeConflict(ctx, rootID, relPath, rec, hasLocal, driveFiles, base)
 			if err != nil {
 				return err
 			}
@@ -599,6 +641,7 @@ func (e *Engine) tryMergeConflict(
 	rec *syncstate.FileRecord,
 	hasLocal bool,
 	driveFiles []gdrive.DriveFile,
+	base mergeBase,
 ) (bool, error) {
 	style := merge.StyleForPath(relPath)
 
@@ -613,10 +656,18 @@ func (e *Engine) tryMergeConflict(
 		driveContents[i] = string(b)
 	}
 
+	// With several Drive files at the path (C4, C9), each device's baseline names
+	// a different one of them, so a base would make devices disagree on which side
+	// changed. A two-way merge depends only on the versions: every device gets the
+	// same bytes (§7, Convergence).
 	var baseText string
 	var hasBase bool
-	if rec.LastSynced != nil && rec.LastSynced.LastSyncedRevisionID != "" {
-		baseBytes, ok, err := e.drive.DownloadRevision(ctx, rec.LastSynced.DriveFileID, rec.LastSynced.LastSyncedRevisionID)
+	baseRev := base.rev
+	if !base.set && rec.LastSynced != nil {
+		baseRev = rec.LastSynced.LastSyncedRevisionID
+	}
+	if baseRev != "" && len(driveFiles) == 1 {
+		baseBytes, ok, err := e.drive.DownloadRevision(ctx, rec.LastSynced.DriveFileID, baseRev)
 		if err != nil {
 			e.handleIOError(err, "DownloadRevision for merge "+relPath)
 			return false, err
@@ -696,14 +747,19 @@ func (e *Engine) tryMergeConflict(
 		return true, nil
 	}
 
-	e.recordDriveEcho(primary.ID, mergedMD5)
-	// A merged upload starts from the Drive head it merged in.
-	updatedDrive, err := e.drive.UpdateFile(ctx, primary.ID, gdrive.ContentMimeType(relPath), postWriteStat.MTimeMs, mergedBytes, e.stamp(primary.HeadRevisionID))
-	if err != nil {
-		e.handleIOError(err, "UpdateFile post-merge "+relPath)
-		return false, err
+	updatedDrive := latestMeta
+	if !strings.EqualFold(latestMeta.MD5Checksum, mergedMD5) {
+		e.recordDriveEcho(primary.ID, mergedMD5)
+		// A merged upload starts from the Drive head it merged in.
+		updatedDrive, err = e.drive.UpdateFile(ctx, primary.ID, gdrive.ContentMimeType(relPath), postWriteStat.MTimeMs, mergedBytes, e.stamp(primary.HeadRevisionID))
+		if err != nil {
+			e.handleIOError(err, "UpdateFile post-merge "+relPath)
+			return false, err
+		}
+		e.recordDriveEcho(updatedDrive.ID, mergedMD5)
 	}
-	e.recordDriveEcho(updatedDrive.ID, mergedMD5)
+	// else: the head already holds the merged content (another client merged the
+	// same versions); re-baseline without uploading.
 
 	// Trash any extra Drive duplicates folded into the merged result.
 	e.trashDuplicateDriveFiles(ctx, relPath, driveFiles, primary.ID)
@@ -842,6 +898,78 @@ func (e *Engine) flagMissingConflict(
 	return nil
 }
 
+// isStaleTrash reports whether a trashed Drive file was trashed by a client
+// whose last seen revision (the trash stamp's Base) isn't the file's head: that
+// client trashed content it had not seen (C6).
+func isStaleTrash(meta gdrive.DriveFile) bool {
+	return meta.Trash != nil && meta.Trash.Base != "" && meta.Trash.Base != meta.HeadRevisionID
+}
+
+// lostWriteSuspect reports whether this client wrote the baseline revision and
+// the Drive head is stamped as based on some other revision. That is the case
+// for a lost write (C3), and also for ordinary sequential edits by other devices
+// after this write; writeWasLost tells them apart. A head with no write stamp
+// was changed outside the plugin (C14) and is synced as an ordinary change.
+func (e *Engine) lostWriteSuspect(rec syncstate.FileRecord, head gdrive.DriveFile) bool {
+	b := rec.LastSynced
+	if b == nil || !b.AuthoredBy(e.cache.ClientID().ID) || head.HeadRevisionID == b.LastSyncedRevisionID || head.ID != b.DriveFileID {
+		return false
+	}
+	return head.Write != nil && head.Write.Base != b.LastSyncedRevisionID
+}
+
+// writeWasLost reports whether this client's write (the baseline revision) is
+// missing from head, for a lostWriteSuspect head (§7, Lost-Write Detection):
+//   - Same base: head was written from the same revision this write started
+//     from, so it can't contain the write. Lost, for any file type.
+//   - Otherwise, text only: a three-way merge of the written revision and head,
+//     with the write's own base as base, reproduces head exactly when the write
+//     was included. This fetches revisions buried under later ones, so it is
+//     logged as a warning.
+//   - Anything that can't be decided (binary with another base, a revision Drive
+//     has pruned, a write that created the file) counts as not lost: the normal
+//     paths then apply.
+func (e *Engine) writeWasLost(ctx context.Context, relPath string, rec syncstate.FileRecord, head gdrive.DriveFile) (bool, error) {
+	b := rec.LastSynced
+	if b.Write == nil || b.Write.Base == "" {
+		return false, nil
+	}
+	if head.Write.Base == b.Write.Base {
+		return true, nil
+	}
+	if !merge.IsTextMergePath(relPath) {
+		return false, nil
+	}
+	e.log(settings.LogWarning, "Fetching earlier Drive revisions to check whether this device's edit survived", relPath)
+	base, ok, err := e.drive.DownloadRevision(ctx, head.ID, b.Write.Base)
+	if err != nil || !ok {
+		e.handleRevisionErr(err, relPath)
+		return false, err
+	}
+	written, ok, err := e.drive.DownloadRevision(ctx, head.ID, b.LastSyncedRevisionID)
+	if err != nil || !ok {
+		e.handleRevisionErr(err, relPath)
+		return false, err
+	}
+	headBytes, err := e.drive.DownloadFile(ctx, head.ID)
+	if err != nil {
+		e.handleIOError(err, "DownloadFile for lost-write check "+relPath)
+		return false, err
+	}
+	merged := merge.ReconcileVersions(string(base), true, []string{string(written), string(headBytes)}, merge.StyleForPath(relPath))
+	return merged.Kind == "keepBoth" || merged.Content != merge.NormalizeLF(string(headBytes)), nil
+}
+
+// handleRevisionErr reports a failed revision download of the lost-write check;
+// a pruned revision (err == nil) is only logged, since the check then can't decide.
+func (e *Engine) handleRevisionErr(err error, relPath string) {
+	if err != nil {
+		e.handleIOError(err, "DownloadRevision for lost-write check "+relPath)
+		return
+	}
+	e.log(settings.LogInfo, "An earlier Drive revision is no longer available; can't check whether this device's edit survived", relPath)
+}
+
 func (e *Engine) flagVersionsConflict(
 	ctx context.Context,
 	rec *syncstate.FileRecord,
@@ -930,6 +1058,9 @@ func (e *Engine) saveRecordWithConflict(
 			LocalMtimeMs:         st.MTimeMs,
 			DriveModifiedTime:    df.ModifiedTime,
 			SyncedAtMs:           nowMs,
+			// The baseline's write stamp is the head's, whoever wrote it, so this
+			// client can later tell whether its own write survived (§7).
+			Write: df.Write.Clone(),
 		},
 		Local: &syncstate.LocalFileState{
 			Size:    st.Size,
@@ -948,15 +1079,11 @@ func (e *Engine) saveRecordWithConflict(
 	return nil
 }
 
+// pickPrimaryDriveFile chooses among same-path Drive files by the smallest ID
+// (plain string compare), so every client picks the same one without looking at
+// timestamps (§7, Convergence). The smallest ID isn't necessarily the oldest.
 func pickPrimaryDriveFile(files []gdrive.DriveFile) gdrive.DriveFile {
-	copied := slices.Clone(files)
-	sort.Slice(copied, func(i, j int) bool {
-		if copied[i].ModifiedTime != copied[j].ModifiedTime {
-			return copied[i].ModifiedTime > copied[j].ModifiedTime
-		}
-		return copied[i].ID < copied[j].ID
-	})
-	return copied[0]
+	return slices.MinFunc(files, func(a, b gdrive.DriveFile) int { return strings.Compare(a.ID, b.ID) })
 }
 
 func versionsIdentical(st LocalStat, shaHex, md5Hex string, df gdrive.DriveFile) bool {

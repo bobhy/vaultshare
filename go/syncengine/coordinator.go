@@ -2,6 +2,8 @@ package syncengine
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -105,6 +107,9 @@ type coState struct {
 	// retries holds paths whose task failed, waiting to run again with backoff;
 	// a failure no longer holds back the change cursor (remediation B2.10).
 	retries map[string]*retryEntry
+	// rootTrashHeld holds paths whose task stopped because the Drive sync folder
+	// is in the Drive trash; they are queued again when it is restored.
+	rootTrashHeld map[string]bool
 
 	// Poll cadence inputs (dev-docs/sync-engine-design.md §2, Cadence).
 	hidden       bool      // window hidden: no timer polls
@@ -136,6 +141,7 @@ func newCoordinatorState(e *Engine) *coState {
 		pendingRemote: make(map[string]bool),
 		openPaths:     make(map[string]bool),
 		retries:       make(map[string]*retryEntry),
+		rootTrashHeld: make(map[string]bool),
 		local:         newLocalState(),
 	}
 	c.queue.busy = c.pathUnavailable
@@ -556,6 +562,17 @@ func (c *coState) setSyncRootTrashed(trashed bool) {
 	name := c.cache.SyncRoot().RootFolderName
 	if !trashed {
 		c.log(settings.LogInfo, "Drive sync root folder restored from the Drive trash", name)
+		for _, p := range slices.Sorted(maps.Keys(c.rootTrashHeld)) {
+			pri := PriorityHigh
+			if c.openPaths[p] {
+				pri = PriorityInteractive
+			}
+			c.queue.Enqueue(p, pri, "sync-root-restored", c.now(), 0)
+		}
+		if len(c.rootTrashHeld) > 0 {
+			clear(c.rootTrashHeld)
+			c.dispatch()
+		}
 		return
 	}
 	c.log(settings.LogWarning, "Drive sync root folder is in the Drive trash; mirroring its trash and holding uploads", name)

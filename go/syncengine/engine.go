@@ -398,7 +398,8 @@ func (e *Engine) fileWorker(ctx context.Context) {
 		err := e.executeTask(ctx, task)
 		e.finishJob(ctx, task, err)
 		if err != nil {
-			if !errors.Is(err, context.Canceled) {
+			// A trashed sync folder holds uploads by design; its Notice says so once.
+			if !errors.Is(err, context.Canceled) && !errors.Is(err, errSyncRootTrashed) {
 				e.log(settings.LogError, "Sync task failed: "+task.Path, err.Error())
 			}
 		} else if task.Priority != PriorityBulk && !task.EnqueuedAt.IsZero() {

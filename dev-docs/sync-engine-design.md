@@ -112,11 +112,17 @@ type EventSink interface {
   (`<<<<< conflict`, `===== base`, `>>>>> conflict`) for other text files.
 - Keep whole-line diff3 conflict regions and add iterative N-way folding across `N >= 2` versions (local + 1..K Drive duplicates) against the
   fetched `LastSyncedRevisionID` base (or 2-way N-way fallback when pruned/unseeded).
-- Line endings: **text files are LF on every device and on Drive** (decided 2026-12-02; CRLF must never reach a non-Windows device).
-  Inputs are LF-normalized for diffing, versions differing only in line endings count as one, and `ReconcileVersions` always emits
-  LF. (`ReconcileTextWith`, which the engine doesn't use, keeps the local side's line ending.)
-  - **(multi-client)** Not yet enforced outside merges: plain uploads and pulls copy bytes unchanged, so a CRLF file written on Windows
-    reaches other devices as CRLF. Normalizing text files to LF on upload and pull is rewrite plan P5.9.
+- Line endings: **the engine relies on Obsidian for LF and doesn't normalize** (decided 2026-12-02, replacing the earlier "LF
+  everywhere" option). Obsidian's editor (CodeMirror 6) keeps notes LF on all platforms and converts a CRLF note when it is opened or
+  saved (community reports and plugins, 2026-12-02; no official Obsidian documentation), so CR line breaks come only from other apps
+  and older files.
+  - Merges: inputs are LF-normalized for diffing, versions differing only in line endings count as one, and `ReconcileVersions` always
+    emits LF. (`ReconcileTextWith`, which the engine doesn't use, keeps the local side's line ending.)
+  - Plain pushes and pulls copy bytes unchanged, so a CRLF file stays CRLF on every device until a merge or an Obsidian edit makes it
+    LF (accepted gap).
+  - No ping-pong: the engine never creates a new CRLF version. Every write is a byte copy of an existing version or LF merge output,
+    and LF is a fixed point of the merge, so CRLF on disk costs at most one or two extra cycles. Only an outside tool that keeps
+    turning LF back into CRLF can cause repeated syncs, one per change it makes (`TestCRLFOnDiskSettles`).
 - **Order-independent output**: two clients merging the same set of versions must produce identical bytes, or each sees the other's
   result as a new change (§7, Convergence). `ReconcileVersions` therefore sorts its versions first by the MD5 of their LF-normalized
   text (raw bytes break ties), so marker alternatives (A1, A2, ...), folding order and line ending never depend on caller order. A
@@ -199,9 +205,12 @@ type EventSink interface {
 ### Dual Echo Suppression
 - `recentLocalWrites[path]` and `recentDriveWrites[fileID]` store `{expiresAtMs, md5, mtimeMs}` (~15 s TTL) to drop immediate watcher/poll echoes.
 - Secondary check against `FileRecord.LastSynced` handles delayed polls or expired TTLs deterministically.
-- **(multi-client)** A feed entry is this client's own echo exactly when its `headRevisionId` equals `LastSynced.LastSyncedRevisionID`
-  (and its name, parent and `trashed` match the record). The TTL map is only a shortcut. After a crash between an upload and the local
+- A feed entry is this client's own echo exactly when its `headRevisionId` equals `LastSynced.LastSyncedRevisionID`
+  (and its name, parent and `trashed` match the record, and the record has no conflict: a restore from the Drive trash keeps the
+  revision but must still be resolved). The TTL map is only a shortcut. After a crash between an upload and the local
   commit, the head carries this client's writer stamp and its MD5 equals the local file's: the task re-baselines without transfer.
+- A Drive rename is mirrored locally only when nothing is at the new local path; otherwise both paths are resolved (§8, C9), so a
+  rename never overwrites a local file. A feed entry that carries a rename and a newer head also queues the new path for the pull.
 
 ## 3. Two-Lane Priority Queue, Worker Pool & Lifecycle
 
@@ -362,8 +371,9 @@ and which wait for the user is decided per entry in §8; the rules below are the
   its candidates (`isGuardCandidate`: has `LastSynced`, not already `missing`) **before** dispatching any task. Full Scan holds back
   local-missing files found during the walk until the end (and queues them anyway if the walk stops early).
 - Above `massMissingThreshold = 20` candidates (counted after deduplicating a copy of the caller's list), `wouldBeMissing` checks each
-  with the resolver's own trash checks (`localDeleteConfirmed`, `driveFileFate`), so trashes drop out. These checks cost Drive calls, so
-  they only run past the threshold.
+  with the resolver's own trash checks (`localDeleteConfirmed`, `driveFileFate`), so trashes drop out, and a Drive file live at the path
+  means not missing. These checks cost Drive calls, so they only run past the threshold; the live-at-path check lists each folder once
+  per pass (`liveNames`). Each path is checked again under its lease, with a fresh lookup, just before it is flagged.
 - If more than 20 are missing, `guardMassMissing` flags each `Conflict{Kind: "missing"}` with an explanatory summary (dropping the gone
   side from its candidates, and so that the next batch doesn't count it again), pauses the engine, and emits a persistent Notice. It fails
   closed: paths it couldn't mark (a failed DB write) are logged and mentioned, and it still pauses. Paths are still enqueued (Full Scan
@@ -377,6 +387,9 @@ and which wait for the user is decided per entry in §8; the rules below are the
 - `drive`: a trashed version is untrashed first and must then be live at the path, judged from the returned metadata rather than a search
   (which can lag). Google doesn't document untrashing inside a trashed folder, so that case is reported, not assumed; the untrash stays
   done. A version Drive can't find is an error. The local file is overwritten only if it hasn't changed since the call began.
+- `merge` (text only): merges the local file with every Drive copy live at the path now, as the Merge rule does (the baseline
+  revision as base), writes the result locally and uploads it. A result with markers becomes a `markers` conflict; an unmergeable set is an error
+  and the conflict stays listed. Deferring is no call at all.
 - `delete`: trashes the Drive copies live at the path now (never other recorded IDs: they may have moved out of the vault, or been purged),
   then the local file, then the record. Drive goes first because it can fail; a Drive 404 counts as already gone. On any failure the record,
   and so the conflict, stays listed, usually with the local file untouched.
@@ -452,6 +465,8 @@ and which wait for the user is decided per entry in §8; the rules below are the
 - A delete mark survives a delete that lands mid-check and a failed Drive trash; deferred empty-folder trash (including after a manual
   lock); a stale cached trashed folder never deletes a live file; an interrupted or unconfirmed login keeps sync blocked until a check
   succeeds; a missing sync root pauses and **Resume** re-creates it; a trashed one mirrors deletions and holds uploads until restored.
+  A held upload is an expected hold, not a failure (no error log, no retry): the coordinator keeps its path and queues it again when
+  the folder is restored.
 - Full Scan pausing cleanly when conflict resolution pauses; the round-robin cycle resuming after an interruption, wrapping to revisit
   earlier folders, scanning folders found during the cycle, and finding local-only files (`fullscan_cycle_test.go`).
 - `changeToken` persisted only after all tasks in a `changes.list` batch finish (remains unadvanced if paused/canceled mid-batch).
@@ -532,14 +547,22 @@ replaced detects it, because it still holds that content locally:
 
 - On seeing a Drive head `H` that is not its baseline revision, a client reads `H`'s `vsb`:
   - `vsb` = its baseline revision → `H` descends from what this client has. Ordinary remote change.
-  - `vsb` ≠ its baseline revision, and the baseline is not authored here → this client only missed intermediate revisions. Ordinary remote change;
-    the authors of those revisions check their own.
-  - `vsb` ≠ its baseline revision, and the baseline is authored here → this client's write is not the direct base of `H`. It was either
-    overwritten, or included through a revision this client never saw. One three-way merge tells them apart: base = the baseline's
-    `Write.Base`, sides = the local file and `H`. If the merge reproduces `H`, the write was included: nothing is uploaded and no
-    conflict is raised. If it differs from `H`, the write was lost: the engine raises a manual conflict (C3) and uploads nothing.
-    A non-text file cannot be merged: local MD5 equal to `H`'s means included, anything else is C3.
-  - No `vsw` on `H` → external write (C14); if the baseline is authored here, also treat as the previous case.
+  - Baseline not authored here → this client only missed intermediate revisions. Ordinary remote change; the authors of those
+    revisions check their own.
+  - No `vsw` on `H` → external write (C14). Its interim handling (§8) is an ordinary remote change plus a log message, so it is not
+    tested as a lost write (Phase 5 implementation choice, pending review: an unstamped head says nothing about its base).
+  - Baseline authored here and `vsb` ≠ baseline revision → either the write was lost, or other clients made ordinary edits on top of
+    it (B edits twice: `H`'s base is B's first edit). Two tests tell them apart (decided 2026-12-02, after the Phase 5 review):
+    - **Same base**: `H`'s `vsb` equals the `vsb` of this client's write. `H` was written from the same revision, so it can't contain
+      the write: lost. Works for every file type and costs no download; it catches the direct race.
+    - **Buried write, text only**: three-way merge with base = the write's `vsb`, sides = the revision this client wrote and `H`. The
+      write was included exactly when the result equals `H`. The local file is not a side, so later local edits don't matter. This
+      fetches two earlier revisions and is logged as a warning.
+    - Anything else can't be decided and counts as not lost: a binary file with another base, a revision Drive has pruned (logged),
+      or a write that created the file (empty `vsb`).
+  - A lost write is resolved **automatically, like a concurrent edit (C1)**: the `SyncResolution` rules, where the merge uses the
+    write's `vsb` as base so both the write's edits and `H`'s count. Not lost → the ordinary paths (pull, or C1 with the baseline as
+    base).
 - A client offline when its write is replaced runs the same check when it returns; its local file keeps the content until then.
 
 ### Trash Stamps
@@ -561,8 +584,10 @@ All clients must reach the same state from the same inputs without coordinating:
     smallest ID is not the oldest item. The rule is arbitrary on purpose; it only has to be the same everywhere.
   - Picking a survivor never discards content: a duplicate file is trashed only after the resolved content is in the primary, and a
     duplicate folder only after its children were moved out. Repairing duplicates is therefore deterministic and repeatable.
-  - `gdrive.pickCanonicalFolder` and Full Scan's folder choice use this rule. `pickPrimaryDriveFile` (newest `modifiedTime` first) does
-    not yet; it changes in rewrite plan P5.5.
+  - `gdrive.pickCanonicalFolder`, Full Scan's folder choice and `pickPrimaryDriveFile` use this rule.
+- **Duplicates merge two-way**: with more than one Drive file at a path (C4, C9), each client's baseline names a different one of
+  them, so a three-way base would make clients disagree about which side changed. The merge of duplicates is two-way, which depends
+  only on the versions.
 - **Idempotent repairs**: consolidating duplicates or restoring a lost write may be done by two clients at once; the second finds the
   work done (same MD5, already trashed, already moved) and stops.
 - **Feed lag**: a write reaches the feed after about 1–3 s, and a file inherits a folder's trash several seconds after the folder's own
@@ -584,18 +609,18 @@ Each entry names the situation, how it is detected and how it is handled (decide
 | :--- | :--- | :--- | :--- | :--- |
 | C1 | **Concurrent edit, text**: local file changed and the Drive head is no longer the baseline. | Local hash ≠ baseline and `headRevisionId` ≠ baseline revision. | `SyncResolution` rules; merge may leave `markers`. | Same. |
 | C2 | **Concurrent edit, non-text** (PNG, MP4, PDF): as C1 but no merge is possible. | As C1, non-text extension. | `SyncResolution` rules without merge; else `versions`. | Same. |
-| C3 | **Lost write**: this client's upload was replaced by an upload that was not based on it. | §7: baseline authored here and head `vsb` ≠ baseline revision. | Not detected. | The §7 merge is the test. Result equals the head: nothing was lost, no conflict. Otherwise manual. |
-| C4 | **Duplicate file**: two clients created the same path; Drive holds two files with one name. | `FindByPath` returns more than one live file. | N-version resolution; extras trashed. | Same. |
-| C5 | **Duplicate folder**: two clients created the same folder path. | `len(foldersByPath[p]) > 1`. | Canonical folder only: duplicates are never consolidated, and files in a non-canonical folder never reach any vault (seen in the Phase 1 harness, 2026-12-02; test case C5 skipped until P5.5). | Same as the design: consolidate into the canonical folder (P5.5). |
-| C6 | **Edit versus trash**: one side changed the content, the other trashed the file. Includes a stale trash. | Local changed and Drive trashed; or Drive head changed and local delete confirmed; or `vstb` ≠ `headRevisionId`. | `missing`. | Manual. |
+| C3 | **Lost write**: this client's upload was replaced by an upload that was not based on it. | §7: baseline authored here, head `vsb` ≠ baseline revision, and the same-base or buried-write test says lost. | Not detected before Phase 5. | Automatic, like C1, merging against the write's own base (decided 2026-12-02; was manual). |
+| C4 | **Duplicate file**: two clients created the same path; Drive holds two files with one name. | `FindByPath` returns more than one live file. | N-version resolution; extras trashed. Since Phase 5 the duplicates merge two-way (§7), so text versions that can't be combined end in `markers`. | Same. |
+| C5 | **Duplicate folder**: two clients created the same folder path. | `len(foldersByPath[p]) > 1`. | Before Phase 5, never consolidated: files in a non-canonical folder never reached any vault. Full Scan now moves each duplicate's children into the canonical folder and trashes it. | Same. |
+| C6 | **Edit versus trash**: one side changed the content, the other trashed the file. Includes a stale trash. | Local changed and Drive trashed; or Drive head changed and local delete confirmed; or `vstb` ≠ `headRevisionId`. | `missing` (a stale trash is held, not mirrored, since Phase 5). | Manual. |
 | C7 | **Missing without trash**: a synced file is gone on one side with no trash signal (`404`, purged, vault folder unmounted). | Absent, and neither `driveFileFate` nor `localDeleteConfirmed` confirms. | `missing`; never auto-deleted. | Manual. |
-| C8 | **Rename versus rename**: two clients gave the same file different names or parents. | A pending local rename for a file ID whose Drive name or parent changed from the baseline to something else. | Not distinguished; last `files.update` wins. | Latent bug. Interim: same (last `files.update` wins). |
-| C9 | **Rename onto an occupied path**: a rename or move lands on a path where another client created or moved a different file. | After the rename, the path has more than one live file. | Falls into C4. | As C4. |
-| C10 | **Write into a trashed or removed folder**: a create, upload or move targets a folder another client trashed or moved out of the root. | Target `FolderRecord` trashed or forgotten; or the created file comes back `trashed`. | Only the sync root is checked. | Latent bug. Interim: same outcome, plus a log message naming the file and the folder. |
+| C8 | **Rename versus rename**: two clients gave the same file different names or parents. | A pending local rename for a file ID whose Drive name or parent changed from the baseline to something else. | Not distinguished; last `files.update` wins, with a log message. | Latent bug. Interim: same (last `files.update` wins). |
+| C9 | **Rename onto an occupied path**: a rename or move lands on a path where another client created or moved a different file. | After the rename, the path has more than one live file. | Falls into C4. A client holding its own file at the target doesn't mirror the rename; its old path is held as `missing`. | As C4. |
+| C10 | **Write into a trashed or removed folder**: a create, upload or move targets a folder another client trashed or moved out of the root. | Target `FolderRecord` trashed or forgotten; or the created file comes back `trashed`. | Only the sync root is checked; a created file that comes back `trashed` is logged. | Latent bug. Interim: same outcome, plus a log message naming the file and the folder. |
 | C11 | **Folder trash versus change inside**: one client trashed a folder while another edited or created a file in it. | File `trashed` with `explicitlyTrashed=false` while local changed or is new. | Mirrored as deletions, or `missing` if local changed. | Same. |
 | C12 | **Merge base unavailable**: C1 or C3 where the base revision was pruned (over 30 days offline, or 100 revisions) or cannot be downloaded (V1). | `DownloadRevision` reports not found. | Two-way merge fallback. | Same. |
-| C13 | **Name collision across platforms**: Drive files whose paths differ only by case, or contain characters a device cannot store. | Case-folded or sanitized path equals another tracked path. | Not handled. | Latent bug. Interim: treat as C4. |
-| C14 | **External change**: content, name, location or trash state changed by something other than the plugin. | Head without `vsw`; explicit trash without `vst`; move out of the sync root. | Treated as an ordinary remote change. | Latent bug. Interim: same outcome, plus a log message naming the file and what changed. |
+| C13 | **Name collision across platforms**: Drive files whose paths differ only by case, or contain characters a device cannot store. | Case-folded or sanitized path equals another tracked path. | Paths differing only by case are logged and resolved like duplicates (C4); unstorable characters are not handled. | Latent bug. Interim: treat as C4. |
+| C14 | **External change**: content, name, location or trash state changed by something other than the plugin. | Head without `vsw`; explicit trash without `vst`; move out of the sync root. | Treated as an ordinary remote change; a content change without `vsw` is logged. | Latent bug. Interim: same outcome, plus a log message naming the file and what changed. |
 | C15 | **Mass missing**: more than 20 synced files missing at once. | Mass-deletion guard (§4). | Flags each `missing`, pauses. | Same. |
 | C16 | **Unresolved merge markers**: a merged file still contains conflict regions. | Markers present after merge. | `markers`. | Manual; stays a conflict until the markers are removed. |
 

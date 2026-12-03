@@ -192,6 +192,7 @@ func (e *Engine) finishDrain(ctx context.Context, oldToken, newToken string, mis
 func (e *Engine) applyChangePage(ctx context.Context, page gdrive.ChangePage, deferred map[string]gdrive.ChangeItem) (affectedPaths, missing map[string]bool) {
 	rootID := e.cache.SyncRoot().RootFolderID
 	cfgDir := e.vault.ConfigDir()
+	fold := &foldIndex{}
 	affectedPaths = make(map[string]bool)
 	// missing collects the affected synced paths this page found gone without a
 	// trash signal. Trashes are trusted and not counted.
@@ -273,7 +274,7 @@ func (e *Engine) applyChangePage(ctx context.Context, page gdrive.ChangePage, de
 		}
 
 		delete(deferred, ch.FileID) // this entry supersedes an earlier deferred one
-		if e.applyFileChange(ctx, ch, cfgDir, affectedPaths, missing, false) {
+		if e.applyFileChange(ctx, ch, cfgDir, fold, affectedPaths, missing, false) {
 			deferred[ch.FileID] = ch
 		}
 	}
@@ -287,8 +288,9 @@ func (e *Engine) applyChangePage(ctx context.Context, page gdrive.ChangePage, de
 func (e *Engine) applyDeferred(ctx context.Context, deferred map[string]gdrive.ChangeItem) (affectedPaths, missing map[string]bool) {
 	affectedPaths, missing = make(map[string]bool), make(map[string]bool)
 	cfgDir := e.vault.ConfigDir()
+	fold := &foldIndex{}
 	for _, id := range slices.Sorted(maps.Keys(deferred)) {
-		e.applyFileChange(ctx, deferred[id], cfgDir, affectedPaths, missing, true)
+		e.applyFileChange(ctx, deferred[id], cfgDir, fold, affectedPaths, missing, true)
 	}
 	return affectedPaths, missing
 }
@@ -297,7 +299,7 @@ func (e *Engine) applyDeferred(ctx context.Context, deferred map[string]gdrive.C
 // resolve to affectedPaths and those gone without a trash signal to missing. If
 // the file's parent folder isn't known and final is false, it does nothing and
 // returns true: the caller defers the entry to the end of the drain.
-func (e *Engine) applyFileChange(ctx context.Context, ch gdrive.ChangeItem, cfgDir string, affectedPaths, missing map[string]bool, final bool) (deferIt bool) {
+func (e *Engine) applyFileChange(ctx context.Context, ch gdrive.ChangeItem, cfgDir string, fold *foldIndex, affectedPaths, missing map[string]bool, final bool) (deferIt bool) {
 	if prevRec, known := e.cache.GetFileByDriveID(ch.FileID); known {
 		if ch.Removed || ch.File == nil || ch.File.Trashed {
 			affectedPaths[prevRec.Path] = true
@@ -323,11 +325,33 @@ func (e *Engine) applyFileChange(ctx context.Context, ch gdrive.ChangeItem, cfgD
 		if parentRel != "" {
 			newPath = parentRel + "/" + ch.File.Name
 		}
+		// The head is still the synced revision at the same path: this client's
+		// own write echoed back, or a metadata-only change. Nothing to resolve.
+		// A record with a conflict, or whose Drive copy was trashed (now restored),
+		// still needs resolving.
+		if newPath == prevRec.Path && prevRec.LastSynced != nil && prevRec.Conflict == nil &&
+			prevRec.LastSynced.DriveFileID == ch.FileID && ch.File.HeadRevisionID == prevRec.LastSynced.LastSyncedRevisionID &&
+			!recordedTrashed(prevRec, ch.FileID) {
+			return false
+		}
+		if ch.File.Write == nil && prevRec.LastSynced != nil && ch.File.HeadRevisionID != prevRec.LastSynced.LastSyncedRevisionID {
+			// TODO(C14): content changed by something other than VaultShare (no
+			// write stamp; §8). Interim: log it and sync the change as usual.
+			e.log(settings.LogInfo, "File was changed outside VaultShare", prevRec.Path)
+		}
 		if newPath != prevRec.Path && !isExcludedPath(newPath, cfgDir) {
 			// Drive-side rename/move detected.
 			if err := e.mirrorDriveRenameLocally(ctx, prevRec, *ch.File, newPath); err == nil {
+				// One feed entry can carry a rename and a later edit together: the
+				// content change still has to be pulled at the new path.
+				if prevRec.LastSynced == nil || ch.File.HeadRevisionID != prevRec.LastSynced.LastSyncedRevisionID {
+					affectedPaths[newPath] = true
+				}
 				return false
 			}
+			// Not mirrored (for example the new path is taken locally): resolve both
+			// paths; two files then share the new path and resolve like C4 (C9).
+			affectedPaths[newPath] = true
 		}
 		affectedPaths[prevRec.Path] = true
 		return false
@@ -345,9 +369,47 @@ func (e *Engine) applyFileChange(ctx context.Context, ch gdrive.ChangeItem, cfgD
 		relPath = parentRel + "/" + ch.File.Name
 	}
 	if !isExcludedPath(relPath, cfgDir) {
+		if other, clash := fold.clash(e, relPath); clash {
+			// TODO(C13): paths that differ only by case collide on case-insensitive
+			// file systems (§8). Interim: log it; the two resolve like duplicates.
+			e.log(settings.LogWarning, "Drive has files whose names differ only by case", relPath+" / "+other)
+		}
 		affectedPaths[relPath] = true
 	}
 	return false
+}
+
+// recordedTrashed reports whether rec remembers Drive file fileID as trashed.
+func recordedTrashed(rec syncstate.FileRecord, fileID string) bool {
+	for _, dv := range rec.DriveVersions {
+		if dv.FileID == fileID {
+			return dv.Trashed
+		}
+	}
+	return false
+}
+
+// foldIndex maps lower-cased tracked paths to a tracked path, built on first use
+// and kept for one page (or the deferred pass) of a drain, so each new file
+// costs a map lookup instead of a scan of every record.
+type foldIndex struct {
+	byLower map[string]string
+}
+
+// clash returns a tracked path that equals relPath except for letter case, if
+// there is one.
+func (f *foldIndex) clash(e *Engine, relPath string) (string, bool) {
+	if _, exact := e.cache.GetFile(relPath); exact {
+		return "", false
+	}
+	if f.byLower == nil {
+		f.byLower = make(map[string]string)
+		for _, rec := range e.cache.ListFiles() {
+			f.byLower[strings.ToLower(rec.Path)] = rec.Path
+		}
+	}
+	other, ok := f.byLower[strings.ToLower(relPath)]
+	return other, ok && other != relPath
 }
 
 // leaveFolderScope handles a known Drive folder that left the vault's sync scope
@@ -490,12 +552,25 @@ func (e *Engine) collectDriveSubtreePaths(ctx context.Context, folderID, relDir 
 	}
 }
 
+// errRenameTargetTaken stops a Drive rename from being mirrored onto a path that
+// already holds a different local file.
+var errRenameTargetTaken = errors.New("syncengine: local file already exists at the rename target")
+
 func (e *Engine) mirrorDriveRenameLocally(ctx context.Context, prev syncstate.FileRecord, moved gdrive.DriveFile, newPath string) error {
 	oldPath := prev.Path
 	return e.withPathLocks(ctx, []string{oldPath, newPath}, func() error {
 		latest, ok := e.cache.GetFile(oldPath)
 		if !ok {
 			return nil
+		}
+		// Never rename onto a local file: that would overwrite it. The caller then
+		// resolves both paths instead (C9). A rename that only changes letter case
+		// finds the file itself on a case-insensitive file system, so it is exempt.
+		if _, taken, err := e.vault.Stat(ctx, newPath); !strings.EqualFold(oldPath, newPath) && (err != nil || taken) {
+			if err == nil {
+				err = errRenameTargetTaken
+			}
+			return err
 		}
 		endEcho := e.beginLocalWrite(newPath)
 		if err := e.vault.Rename(ctx, oldPath, newPath); err != nil {
@@ -516,15 +591,18 @@ func (e *Engine) mirrorDriveRenameLocally(ctx context.Context, prev syncstate.Fi
 
 func driveFileToState(f gdrive.DriveFile) syncstate.DriveVersionState {
 	return syncstate.DriveVersionState{
-		FileID:         f.ID,
-		ParentID:       f.FirstParent(),
-		Name:           f.Name,
-		MimeType:       f.MimeType,
-		ModifiedTime:   f.ModifiedTime,
-		Size:           f.ByteSize(),
-		MD5:            strings.ToLower(strings.TrimSpace(f.MD5Checksum)),
-		SHA256:         strings.ToLower(strings.TrimSpace(f.SHA256Checksum)),
-		HeadRevisionID: f.HeadRevisionID,
-		Trashed:        f.Trashed,
+		FileID:            f.ID,
+		ParentID:          f.FirstParent(),
+		Name:              f.Name,
+		MimeType:          f.MimeType,
+		ModifiedTime:      f.ModifiedTime,
+		Size:              f.ByteSize(),
+		MD5:               strings.ToLower(strings.TrimSpace(f.MD5Checksum)),
+		SHA256:            strings.ToLower(strings.TrimSpace(f.SHA256Checksum)),
+		HeadRevisionID:    f.HeadRevisionID,
+		Trashed:           f.Trashed,
+		ExplicitlyTrashed: f.ExplicitlyTrashed,
+		Write:             f.Write.Clone(),
+		Trash:             f.Trash.Clone(),
 	}
 }

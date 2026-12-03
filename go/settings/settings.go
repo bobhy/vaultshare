@@ -367,7 +367,7 @@ type GetConflictContentResult struct {
 // ResolveVersionConflictRequest selects the winning version for a versions/missing conflict.
 type ResolveVersionConflictRequest struct {
 	Path        string `json:"path"`
-	Winner      string `json:"winner"` // "local" | "drive" | "delete"
+	Winner      string `json:"winner"` // "local" | "drive" | "merge" | "delete"
 	DriveFileID string `json:"driveFileId,omitempty"`
 }
 

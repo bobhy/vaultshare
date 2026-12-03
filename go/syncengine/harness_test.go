@@ -214,6 +214,28 @@ func (h *harness) vaultEvent(dev *device, ev settings.VaultEventPayload) {
 	}
 }
 
+// Rename renames oldPath to newPath in dev's vault, as the user would.
+func (h *harness) Rename(dev *device, oldPath, newPath string) {
+	h.t.Helper()
+	if err := dev.vault.Rename(h.ctx, oldPath, newPath); err != nil {
+		h.t.Fatalf("%s: rename %s: %v", dev.name, oldPath, err)
+	}
+	h.vaultEvent(dev, settings.VaultEventPayload{Kind: "rename", OldPath: oldPath, Path: newPath})
+}
+
+// assertAgree checks that every device holds the same files as Drive, without
+// requiring the absence of conflicts (for cases that end in one).
+func (h *harness) assertAgree() {
+	h.t.Helper()
+	h.Settle()
+	driveFiles, _ := h.liveSyncedTree()
+	for _, dev := range h.devices {
+		if got := dev.contents(); !maps.Equal(got, driveFiles) {
+			h.t.Errorf("%s vault differs from Drive:\n%s", dev.name, describeDiff(got, driveFiles))
+		}
+	}
+}
+
 // Offline stops dev from syncing; its local edits wait in its queue.
 func (h *harness) Offline(dev *device) { dev.offline = true }
 

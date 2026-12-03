@@ -7,12 +7,14 @@ import (
 	"slices"
 
 	"vaultshare/go/gdrive"
+	"vaultshare/go/merge"
 	"vaultshare/go/settings"
 	"vaultshare/go/syncstate"
 )
 
-// ResolveVersionConflict applies the user's explicit winner choice ("local", "drive",
-// or "delete") for ConflictVersions or ConflictMissing records.
+// ResolveVersionConflict applies the user's explicit choice ("local", "drive",
+// "merge" or "delete") for ConflictVersions or ConflictMissing records. Deferring
+// is simply not calling it: the conflict stays listed.
 //
 // Every choice re-reads fresh Vault and Drive state instead of trusting the record's
 // candidate list, and none of them deletes anything except "delete":
@@ -20,6 +22,7 @@ import (
 //     one when none is live (a trashed or vanished Drive copy is never reused).
 //   - "drive" restores the chosen Drive version, untrashing it first when needed,
 //     and fails (leaving the local file alone) if Drive can't find it.
+//   - "merge" (text only) merges the local file with every live Drive copy.
 //   - "delete" trashes the local file and every Drive copy, and keeps the record
 //     (so the conflict stays listed) when any trash fails.
 func (e *Engine) ResolveVersionConflict(ctx context.Context, req settings.ResolveVersionConflictRequest) error {
@@ -54,12 +57,55 @@ func (e *Engine) resolveVersionConflictLocked(ctx context.Context, relPath strin
 		}
 		e.metrics.IncResolution(func(c *settings.ResolutionCounters) { c.Trashed++ })
 
+	case "merge":
+		if err := e.manualMerge(ctx, relPath, rec, hasRec); err != nil {
+			return err
+		}
+
 	default:
 		return fmt.Errorf("unknown conflict winner %q", req.Winner)
 	}
 
 	e.log(settings.LogInfo, "Resolved conflict manually ("+req.Winner+")", relPath)
 	e.emitGlobalStatusIfChanged()
+	return nil
+}
+
+// manualMerge merges the local file with every live Drive copy at the path (text
+// files only), the way the Merge rule does: the result is written locally and
+// uploaded, and a result with conflict markers stays flagged until they are
+// removed.
+func (e *Engine) manualMerge(ctx context.Context, relPath string, rec syncstate.FileRecord, hasRec bool) error {
+	if !merge.IsTextMergePath(relPath) {
+		return errors.New("only text files can be merged: " + relPath)
+	}
+	rootID, err := e.ensureSyncRootID(ctx)
+	if err != nil {
+		e.handleIOError(err, "EnsureSyncRoot")
+		return err
+	}
+	live, err := e.liveDriveFilesAtPath(ctx, rootID, relPath)
+	if err != nil {
+		return err
+	}
+	if len(live) == 0 {
+		return errors.New("no Drive copy to merge with: " + relPath)
+	}
+	if !hasRec {
+		rec = syncstate.FileRecord{Path: relPath}
+	}
+	_, localFound, err := e.vault.Stat(ctx, relPath)
+	if err != nil {
+		return err
+	}
+	handled, err := e.tryMergeConflict(ctx, rootID, relPath, &rec, localFound, live, mergeBase{})
+	if err != nil {
+		return err
+	}
+	if !handled {
+		return errors.New("these versions can't be merged automatically: " + relPath)
+	}
+	e.metrics.IncResolution(func(c *settings.ResolutionCounters) { c.Merged++ })
 	return nil
 }
 

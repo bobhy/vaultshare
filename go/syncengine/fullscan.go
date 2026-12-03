@@ -366,11 +366,14 @@ func (e *Engine) processScanFolders(
 			Path:          relChild,
 			ModifiedTime:  primary.ModifiedTime,
 		})
-		for _, fld := range group {
-			next = append(next, scanFolderItem{
-				folderID: fld.ID,
-				relDir:   relChild,
-			})
+		next = append(next, scanFolderItem{folderID: primary.ID, relDir: relChild})
+		for _, dup := range group[1:] {
+			// Consolidate (C5): move the duplicate's contents into the canonical
+			// folder, then trash it. A duplicate that can't be emptied now is still
+			// scanned, and a later scan tries again.
+			if !e.consolidateFolder(ctx, dup, primary, relChild) {
+				next = append(next, scanFolderItem{folderID: dup.ID, relDir: relChild})
+			}
 		}
 	}
 	if len(folderRecs) > 0 {
@@ -379,6 +382,58 @@ func (e *Engine) processScanFolders(
 		}
 	}
 	return next, nil
+}
+
+// consolidateFolder moves every item of the duplicate folder dup into the
+// canonical folder (the smallest ID of the same-named group), then trashes the
+// emptied duplicate, and reports whether it got that far. Two clients may do it
+// at once: an item already moved isn't listed any more, and trashing an already
+// trashed folder is harmless. Items moved into canonical that share a name with
+// one already there become duplicates at one path, resolved like C4.
+func (e *Engine) consolidateFolder(ctx context.Context, dup, canonical gdrive.DriveFile, relDir string) bool {
+	if e.syncBlocked() {
+		return false
+	}
+	folders, files, err := e.drive.ListChildren(ctx, dup.ID)
+	if err != nil {
+		e.handleIOError(err, "consolidate duplicate folder "+relDir)
+		return false
+	}
+	var movedFolders []syncstate.FolderRecord
+	for _, item := range append(folders, files...) {
+		e.recordDriveEcho(item.ID, item.MD5Checksum)
+		moved, err := e.drive.MoveRenameFile(ctx, item.ID, canonical.ID, dup.ID, item.Name)
+		if err != nil {
+			e.handleIOError(err, "move "+item.Name+" out of duplicate folder "+relDir)
+			return false
+		}
+		if moved.MimeType == gdrive.FolderMimeType {
+			movedFolders = append(movedFolders, syncstate.FolderRecord{
+				DriveFolderID: moved.ID, ParentID: canonical.ID, Name: moved.Name,
+				Path: relDir + "/" + moved.Name, ModifiedTime: moved.ModifiedTime,
+			})
+		} else if rec, ok := e.cache.GetFileByDriveID(moved.ID); ok {
+			// Keep the record's Drive parent current, so a later local rename
+			// doesn't mistake this move for another device's rename (C8).
+			for i := range rec.DriveVersions {
+				if rec.DriveVersions[i].FileID == moved.ID {
+					rec.DriveVersions[i].ParentID = canonical.ID
+				}
+			}
+			_ = e.cache.PutFile(ctx, rec)
+		}
+	}
+	if len(movedFolders) > 0 {
+		_ = e.cache.PutFolders(ctx, movedFolders)
+	}
+	e.recordDriveEcho(dup.ID, "")
+	if err := e.drive.TrashFile(ctx, dup.ID, e.stamp("")); err != nil && !gdrive.IsNotFound(err) {
+		e.handleIOError(err, "trash emptied duplicate folder "+relDir)
+		return false
+	}
+	_ = e.cache.DeleteFolder(ctx, dup.ID)
+	e.log(settings.LogInfo, "Merged a duplicate Drive folder into the canonical one", relDir)
+	return true
 }
 
 func (e *Engine) processScanFiles(

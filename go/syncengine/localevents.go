@@ -292,6 +292,15 @@ func (e *Engine) handleLocalFileRenameLocked(ctx context.Context, oldPath, newPa
 	oldParentID := ""
 	if len(rec.DriveVersions) > 0 {
 		oldParentID = rec.DriveVersions[0].ParentID
+		// TODO(C8): rename versus rename (dev-docs/sync-engine-design.md §8). If
+		// another device renamed or moved this file since this device last saw it,
+		// the two renames disagree. Interim: log it; this rename wins (the last
+		// files.update does), as before.
+		if meta, found, err := e.drive.GetFileMeta(ctx, rec.LastSynced.DriveFileID); err == nil && found &&
+			(meta.Name != rec.DriveVersions[0].Name || meta.FirstParent() != oldParentID) {
+			e.log(settings.LogWarning, "File was also renamed on another device; this device's rename wins", oldPath+" -> "+newPath)
+			oldParentID = meta.FirstParent()
+		}
 	}
 	e.recordDriveEcho(rec.LastSynced.DriveFileID, rec.LastSynced.MD5)
 	moved, err := e.drive.MoveRenameFile(ctx, rec.LastSynced.DriveFileID, newParentID, oldParentID, newName)

@@ -50,7 +50,7 @@ Runtime validators in `src/wasm/validators.ts` narrow parsed JSON without `any`.
 | `getLogs` / `setLogStream` | `{minSeverity}` / `{enabled}` | Hydrates ring buffer on `LogView` open; toggles live `logEntry` pushes. |
 | `listConflicts` | `{}` → `ConflictItem[]` | Lists all flagged `markers`, `versions`, and `missing` files. |
 | `getConflictContent` | `{path, source, fileId?}` → `{text?, binary?, mime, size}` | Lazy preview for non-modal `ReconcileView`. |
-| `resolveVersionConflict` | `{path, winner, driveFileId?}` → `{}` | Keeps the chosen local/Drive version or deletes everywhere (see sync-engine-design.md, Manual Resolution). On an error the conflict stays listed. A failed `drive` may already have restored the Drive version from the trash; a failed `delete` may have trashed some Drive copies but leaves the local file when a Drive trash fails. |
+| `resolveVersionConflict` | `{path, winner, driveFileId?}` → `{}` | `winner` is `local`, `drive`, `merge` (text only; merges the local file with every live Drive copy) or `delete`: keeps the chosen version, merges, or deletes everywhere (see sync-engine-design.md, Manual Resolution). No UI offers `merge` yet (rewrite plan P7.4). On an error the conflict stays listed. A failed `drive` may already have restored the Drive version from the trash; a failed `delete` may have trashed some Drive copies but leaves the local file when a Drive trash fails. |
 | `clearMarkerConflict` | `{path}` → `{}` | Verifies no conflict markers remain and clears `Conflict` flag. |
 
 ### Go → TS Single-Root Host (`window.__vaultshareHost`)

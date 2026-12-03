@@ -137,6 +137,11 @@ func HasConflictMarkersWith(text string, style MarkerStyle) bool {
 	return looksLikeConflict(text, specForStyle(style))
 }
 
+// NormalizeLF converts CRLF and bare CR line breaks to LF, as merge output uses.
+func NormalizeLF(text string) string {
+	return normalizeLF(text)
+}
+
 func normalizeLF(text string) string {
 	if !strings.Contains(text, "\r") {
 		return text

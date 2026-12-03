@@ -549,6 +549,11 @@ func (c *coState) noteOutcome(task *SyncTask, taskErr error) {
 		}
 		return
 	}
+	if errors.Is(taskErr, errSyncRootTrashed) {
+		// An expected hold, not a failure: restoring the folder queues it again.
+		c.rootTrashHeld[path] = true
+		return
+	}
 	if errors.Is(taskErr, context.Canceled) || errors.Is(taskErr, errJobReturned) {
 		// Stopped, not failed. A retry whose timer already fired would otherwise
 		// never run again: arm it once more at the same delay.

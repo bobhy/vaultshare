@@ -950,3 +950,28 @@ func (e *Engine) isQueuedForTest(path string) bool {
 func (e *Engine) retryAttemptsForTest(path string) int {
 	return call(e, func(r chan int) any { return msgRetryAttemptsForTest{path: path, reply: r} })
 }
+
+// GetFoldersByName returns the ID of the one live folder called name.
+func (d *fakeDrive) GetFoldersByName(t *testing.T, name string) string {
+	t.Helper()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for id, n := range d.nodes {
+		if n.file.Name == name && n.file.MimeType == gdrive.FolderMimeType && !n.file.Trashed {
+			return id
+		}
+	}
+	t.Fatalf("no folder named %q", name)
+	return ""
+}
+
+// ExternalEdit changes the content of the file called name as another app would:
+// a new revision with no write stamp.
+func (d *fakeDrive) ExternalEdit(t *testing.T, name, content string) {
+	t.Helper()
+	id := d.fileNamed(t, name).ID
+	d.UpdateRemoteFile(id, content, time.Now().UnixMilli())
+	d.mu.Lock()
+	d.nodes[id].file.Write = nil
+	d.mu.Unlock()
+}

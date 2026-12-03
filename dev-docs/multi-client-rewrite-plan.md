@@ -195,32 +195,39 @@ remediation items B2.1, B2.7, B2.10, B2.13 and B2.14 each closed by a test or ma
 Resolution policy is the **Handling** column of `sync-engine-design.md` §8 (D2). "Manual" there means the user chooses the local
 file, the remote file, an N-way merge (text only) or to defer; choosing a deleted or missing side deletes the other.
 
-- [ ] **P5.1** Every upload and trash carries the stamp; the baseline's `Write` is copied from the Drive head whenever it advances.
-- [ ] **P5.2** Echo detection by revision ID; crash-after-upload re-baseline without transfer.
-- [ ] **P5.3** Lost-write detection (C3): run the three-way merge on `Write.Base` as the test. Result equals the head (or, for a
+- [x] **P5.1** Every upload and trash carries the stamp; the baseline's `Write` is copied from the Drive head whenever it advances.
+- [x] **P5.2** Echo detection by revision ID; crash-after-upload re-baseline without transfer.
+- [x] **P5.3** Lost-write detection (C3): run the three-way merge on `Write.Base` as the test. Result equals the head (or, for a
   non-text file, local MD5 equals the head's): no conflict, no upload. Otherwise raise a manual conflict.
-- [ ] **P5.4** Stale-trash detection from the trash stamp (C6); inherited folder trash versus a change inside (C11).
-- [ ] **P5.5** Primary Drive file is the smallest ID (`pickPrimaryDriveFile`); never upload content whose MD5 equals the head's;
+  - Revised after the Phase 5 review (2026-12-02): the first version flagged ordinary sequential edits. Now two tests (same base; for
+    text, a merge of the written revision with the head, logged as a warning) and an undecidable case counts as not lost. A lost
+    write resolves automatically like C1 instead of manually (§7, §8).
+- [x] **P5.4** Stale-trash detection from the trash stamp (C6); inherited folder trash versus a change inside (C11).
+- [x] **P5.5** Primary Drive file is the smallest ID (`pickPrimaryDriveFile`); never upload content whose MD5 equals the head's;
   duplicate-file and duplicate-folder repairs stay automatic and are idempotent when two engines run them at once (C4, C5).
   Folder consolidation also covers duplicate folders that already exist in a vault from before this rewrite: Phase 2 changed
   `pickCanonicalFolder` from oldest to smallest ID, so an existing vault may hold files in a folder the new rule doesn't pick
   (Phase 2 review, 2026-12-02).
-- [ ] **P5.6** Latent bugs, interim handling only, each with a `TODO(C<n>)` comment at the detection site pointing to §8:
+- [x] **P5.6** Latent bugs, interim handling only, each with a `TODO(C<n>)` comment at the detection site pointing to §8:
   rename versus rename (C8, last `files.update` wins); write into a trashed or removed folder (C10, log message); cross-platform
   name collision (C13, treated as C4); external change (C14, log message naming the file and what changed). Rename onto an occupied
   path (C9) is handled as C4.
-- [ ] **P5.7** Missing merge base falls back to two-way (C12).
-- [ ] **P5.9a** Re-homed from remediation B2.14 (2026-12-02): `wouldBeMissing` should treat a Drive copy live at the path as not
+- [x] **P5.7** Missing merge base falls back to two-way (C12).
+- [x] **P5.9a** Re-homed from remediation B2.14 (2026-12-02): `wouldBeMissing` should treat a Drive copy live at the path as not
   missing; `holdMissingLocked` should re-check "still missing" under the lease; while the sync folder is trashed, a new note's failure
   should be logged once as an expected hold (the batch no longer fails since B2.10).
-- [ ] **P5.8** Manual conflicts (C3, C6, C7, C16) offer local, remote, N-way merge (text) and defer; add any new
+- [x] **P5.8** Manual conflicts (C6, C7, C16; C3 became automatic after review) offer local, remote, N-way merge (text) and defer; add any new
   `ConflictState.Kind` values this needs. C16 stays a conflict until the markers are gone. The rest keep today's behaviour.
 
-- [ ] **P5.9** Line endings: text files are LF on every device and on Drive (decided 2026-12-02, option A: CRLF must never reach a
+- [x] **P5.9** Line endings: text files are LF on every device and on Drive (decided 2026-12-02, option A: CRLF must never reach a
   non-Windows device). Normalize text files (`merge.IsTextMergePath`) to LF on upload and on pull, on every platform including
   Windows; a local CRLF file is rewritten LF on its first sync. Change detection must then compare LF-normalized content where it
   compares local and Drive bytes. **Open first**: check what Obsidian on Windows actually writes (does it ever create CRLF itself, or
   only external editors?), then confirm the approach before coding.
+  - 2026-12-02: no official Obsidian documentation; community reports and plugins (Line Ending Controller, Fix Line Endings on Copy)
+    agree that Obsidian's editor keeps notes LF on Windows and converts CRLF notes on open or save. **Decision (replaces option A)**:
+    rely on Obsidian; the engine doesn't normalize (a normalizer was built and then removed). `TestCRLFOnDiskSettles` guards that a
+    CRLF file on disk always settles (see `sync-engine-design.md` §1, Line endings).
 
 **Exit**: every case in the Phase 1 conflict table enabled and converging, with P5.8 cases either automatic or asserting a manual
 conflict.

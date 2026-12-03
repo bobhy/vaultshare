@@ -61,8 +61,9 @@ func (e *Engine) guardMassMissing(ctx context.Context, source string, paths []st
 	}
 	// Checking candidates costs Drive calls, so it only runs when the guard might trip.
 	var missing []string
+	live := &liveNames{}
 	for _, p := range paths {
-		if e.wouldBeMissing(ctx, p) {
+		if e.wouldBeMissing(ctx, p, live) {
 			missing = append(missing, p)
 		}
 	}
@@ -74,6 +75,10 @@ func (e *Engine) guardMassMissing(ctx context.Context, source string, paths []st
 	var unprotected []string
 	for _, p := range missing {
 		err := e.withPathLock(ctx, p, func() error {
+			// It may have come back between the count and now.
+			if !e.wouldBeMissing(ctx, p, nil) {
+				return nil
+			}
 			ok, err := e.holdMissingLocked(ctx, p, summary)
 			if ok {
 				held++
@@ -114,8 +119,10 @@ func (e *Engine) guardMassMissing(ctx context.Context, source string, paths []st
 // wouldBeMissing reports whether resolving relPath now would flag it missing, as
 // opposed to mirroring a trusted trash. It uses the resolver's own trash checks:
 // localDeleteConfirmed when the local file is gone, driveFileFate when the Drive
-// copy is. Lookup errors count as missing, erring toward pausing.
-func (e *Engine) wouldBeMissing(ctx context.Context, relPath string) bool {
+// copy is. Lookup errors count as missing, erring toward pausing. live, when not
+// nil, answers "is a Drive copy live at the path" from one listing per folder
+// for the whole pass; nil asks Drive afresh (the re-check under the lease).
+func (e *Engine) wouldBeMissing(ctx context.Context, relPath string, live *liveNames) bool {
 	rec, ok := e.cache.GetFile(relPath)
 	if !ok || !isGuardCandidate(rec) {
 		return false
@@ -127,8 +134,52 @@ func (e *Engine) wouldBeMissing(ctx context.Context, relPath string) bool {
 	if !localFound {
 		return !e.localDeleteConfirmed(ctx, relPath, rec.LastSynced.Size)
 	}
+	// A Drive copy live at the path (a same-named twin folder, or one a lagging
+	// listing missed) means the file isn't missing.
+	if rootID := e.cache.SyncRoot().RootFolderID; rootID != "" {
+		if live != nil {
+			if live.has(ctx, e, rootID, relPath) {
+				return false
+			}
+		} else if files, err := e.liveDriveFilesAtPath(ctx, rootID, relPath); err == nil && len(files) > 0 {
+			return false
+		}
+	}
 	fate, _, err := e.driveFileFate(ctx, rec.LastSynced.DriveFileID)
 	return err != nil || fate != driveFateTrashed
+}
+
+// liveNames caches, per vault folder, the names of the Drive files live in it,
+// so one guard pass lists each folder once instead of searching per path.
+type liveNames struct {
+	byDir map[string]map[string]bool
+}
+
+// has reports whether a Drive file is live at relPath. A folder whose listing
+// fails is reported once and counts as empty (erring toward pausing).
+func (l *liveNames) has(ctx context.Context, e *Engine, rootID, relPath string) bool {
+	dir, name := splitParentAndName(relPath)
+	if l.byDir == nil {
+		l.byDir = make(map[string]map[string]bool)
+	}
+	names, ok := l.byDir[dir]
+	if !ok {
+		names = make(map[string]bool)
+		for _, parentID := range e.parentIDsForDir(rootID, dir) {
+			_, files, err := e.drive.ListChildren(ctx, parentID)
+			if err != nil {
+				e.handleIOError(err, "list Drive folder for the mass-deletion guard "+dir)
+				continue
+			}
+			for _, f := range files {
+				if !f.Trashed {
+					names[f.Name] = true
+				}
+			}
+		}
+		l.byDir[dir] = names
+	}
+	return names[name]
 }
 
 // holdMissingLocked flags relPath ConflictMissing with summary. It also drops the
