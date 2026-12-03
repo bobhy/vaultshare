@@ -2,6 +2,7 @@ package syncengine
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,6 +51,30 @@ func driveHasFile(d *fakeDrive, name, content string) bool {
 		}
 	}
 	return false
+}
+
+// driveHasFileAt is driveHasFile by path: relPath's folders are followed from
+// the sync root, so a file of the right name in another folder doesn't count.
+func driveHasFileAt(d *fakeDrive, relPath, content string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	parent := d.rootID
+	parts := strings.Split(relPath, "/")
+	for i, name := range parts {
+		found := ""
+		for id, n := range d.nodes {
+			if n.file.Name == name && !n.file.Trashed && n.file.FirstParent() == parent &&
+				(i < len(parts)-1 || string(n.data) == content) {
+				found = id
+				break
+			}
+		}
+		if found == "" {
+			return false
+		}
+		parent = found
+	}
+	return true
 }
 
 // TestLoopsWorkersRunDispatchedTasks: a local edit reaches Drive through a file

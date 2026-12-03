@@ -36,6 +36,8 @@ type fakeVault struct {
 	trashed      map[string]fakeFileEntry
 	nowMs        int64
 	onWriteBytes func(relPath string, mtimeMs int64)
+	// onReadBytes, when set, is called (without the lock) for every ReadBytes.
+	onReadBytes func(relPath string)
 	// clockMs, when set, stamps writes instead of nowMs, so a harness can keep
 	// vault mtimes and engine time on one clock.
 	clockMs func() int64
@@ -94,6 +96,12 @@ func (v *fakeVault) ListAllStats(_ context.Context) ([]LocalStat, error) {
 }
 
 func (v *fakeVault) ReadBytes(_ context.Context, relPath string) ([]byte, LocalStat, error) {
+	v.mu.Lock()
+	hook := v.onReadBytes
+	v.mu.Unlock()
+	if hook != nil {
+		hook(normalizeRelPath(relPath))
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	p := normalizeRelPath(relPath)

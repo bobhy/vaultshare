@@ -137,8 +137,10 @@ type EventSink interface {
   coordinator keeps the list as `openPaths`, so "is this file open?" costs no call into JS; a change of active file asks for a poll.
 - **`OnLocalRename(oldPath, newPath)`** (`vault.on('rename')`): authoritative in-Obsidian rename (for `TFolder`, walks all tracked descendant paths
   in `Cache`). Suppresses follow-up echo, mirrors via `DrivePort.MoveRenameFile` + `Cache.MigrateFilePath` (preserving `LastSyncedRevisionID`),
-  then queues the new path at High: the rename cancels the old path's hold-down, so an edit made just before it is uploaded now instead
-  of at the next Full Scan (a no-op when the content is unchanged). Falls back to conflict check if missing on Drive. Remote renames mirror locally via `VaultPort.Rename` (`vault.rename`, no link rewrites).
+  then, when the old path had an edit pending (a hold-down or a queued task, which the rename cancels or orphans; recorded at ingestion
+  in `SyncTask.EditPending`), queues the new path at High so the edit is uploaded now instead of at the next Full Scan. Renames of
+  unchanged files, such as a folder's, queue nothing. If recording the rename fails after the Drive move, both paths are queued. Falls
+  back to conflict check if missing on Drive. Remote renames mirror locally via `VaultPort.Rename` (`vault.rename`, no link rewrites).
 - **`OnLocalModify(path)` / `OnLocalCreate(path)`**:
   1. Check `recentLocalWrites` / `LastSynced` checksum+mtime to ignore self-echoes.
   2. For `Create`, check `pendingDeletes` first (size + hash match → symmetric rename correlation).

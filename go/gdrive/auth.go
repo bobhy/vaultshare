@@ -92,7 +92,11 @@ func NewTokenManager(httpClient *http.Client, secrets SecretPort, relayBaseURL s
 }
 
 // LoadFromSecrets reads the persisted refresh token into memory on startup.
+// It holds persistMu, so a rotation being saved can't be overwritten in memory
+// by the token read before it.
 func (tm *TokenManager) LoadFromSecrets(ctx context.Context) (bool, error) {
+	tm.persistMu.Lock()
+	defer tm.persistMu.Unlock()
 	if tm.secrets == nil {
 		tm.mu.Lock()
 		has := tm.refreshToken != ""
@@ -214,7 +218,10 @@ func (tm *TokenManager) AccessToken(ctx context.Context) (string, error) {
 // token, a rotated refresh token (saved first), or an auth failure. If a login
 // or logout replaced rt meanwhile, the result belongs to the old token and is
 // dropped (replaced): nothing is saved and no failure is recorded, so it can't
-// overwrite the new login or put it in the failure cooldown.
+// overwrite the new login or put it in the failure cooldown. If saving a
+// rotated token fails, it is still used in memory (Google has already retired
+// rt) and the save error is returned, so it is logged; the access token stays
+// cached for the next call.
 func (tm *TokenManager) finishRefresh(
 	ctx context.Context,
 	rt string,
@@ -230,12 +237,13 @@ func (tm *TokenManager) finishRefresh(
 		return "", true, nil
 	}
 	rotated := ""
+	var saveErr error
 	if err == nil {
 		if r := strings.TrimSpace(parsed.RefreshToken); r != "" && r != rt {
 			rotated = r
 			if tm.secrets != nil {
-				if saveErr := tm.secrets.SaveRefreshToken(ctx, rotated); saveErr != nil {
-					err = fmt.Errorf("persist rotated refresh token: %w", saveErr)
+				if e := tm.secrets.SaveRefreshToken(ctx, rotated); e != nil {
+					saveErr = fmt.Errorf("persist rotated refresh token: %w", e)
 				}
 			}
 		}
@@ -253,6 +261,9 @@ func (tm *TokenManager) finishRefresh(
 	tm.authFailedAt = time.Time{}
 	if rotated != "" {
 		tm.refreshToken = rotated
+	}
+	if saveErr != nil {
+		return "", false, saveErr
 	}
 	return tm.accessToken, false, nil
 }

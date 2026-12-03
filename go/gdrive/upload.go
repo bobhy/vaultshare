@@ -284,11 +284,17 @@ func (c *Client) initResumableSession(
 // holds (no Range: nothing, start again at 0); after an interrupted request or a
 // retryable error (5xx, 429, rate-limit 403) the client asks Drive for its
 // offset and resumes from there, and a 200/201 to that query means the upload
-// already completed. It gives up after c.retry.MaxAttempts requests in a row
-// that make no progress.
+// already completed. A 2xx is success even if ctx was cancelled as it arrived:
+// Drive has the content, and the caller must record it. A request that makes
+// no progress is followed by a backoff; the upload gives up after
+// c.retry.MaxAttempts such requests in a row, or after Drive has lost bytes it
+// had acknowledged that many times.
 func (c *Client) streamResumableChunks(ctx context.Context, sessionURI string, data []byte, chunkSize int) (int, []byte, error) {
 	total := len(data)
-	offset, stalls := 0, 0
+	// acked is the most Drive has ever said it holds; stalls counts requests in a
+	// row that didn't move offset forward; losses counts replies holding less
+	// than acked.
+	offset, acked, stalls, losses := 0, 0, 0, 0
 	for {
 		end := min(offset+chunkSize, total)
 		hdrs := map[string]string{
@@ -300,10 +306,13 @@ func (c *Client) streamResumableChunks(ctx context.Context, sessionURI string, d
 
 		// Pre-authorized session URI: omit Authorization header on chunk PUTs.
 		status, body, respHdrs, err := c.putOnce(ctx, sessionURI, hdrs, data[offset:end])
-		if ctx.Err() != nil {
+		if err == nil && status >= 200 && status < 300 {
+			return status, body, nil
+		}
+		if err != nil && ctx.Err() != nil {
 			return 0, nil, ctx.Err()
 		}
-		next := offset
+		next, backedOff := offset, false
 		switch {
 		case err == nil && (status == http.StatusNotFound || status == http.StatusGone):
 			return 0, nil, errSessionExpired
@@ -311,8 +320,6 @@ func (c *Client) streamResumableChunks(ctx context.Context, sessionURI string, d
 			if next, err = rangeNextOffset(respHdrs.Get("Range"), total); err != nil {
 				return 0, nil, err
 			}
-		case err == nil && status >= 200 && status < 300:
-			return status, body, nil
 		case err == nil && !isRetryableResponse(status, body):
 			return status, body, nil
 		default:
@@ -327,6 +334,7 @@ func (c *Client) streamResumableChunks(ctx context.Context, sessionURI string, d
 			if sleepErr := c.retry.Sleep(ctx, c.backoffDelay(stalls+1, respHdrs)); sleepErr != nil {
 				return 0, nil, sleepErr
 			}
+			backedOff = true
 			qStatus, qBody, qNext, qErr := c.queryResumableOffset(ctx, sessionURI, total)
 			switch {
 			case errors.Is(qErr, errSessionExpired):
@@ -340,12 +348,24 @@ func (c *Client) streamResumableChunks(ctx context.Context, sessionURI string, d
 				next = qNext
 			}
 		}
+		if next < acked {
+			losses++
+			if losses >= c.retry.MaxAttempts {
+				return 0, nil, fmt.Errorf("gdrive: resumable upload: Drive lost bytes it had acknowledged %d times", losses)
+			}
+		}
+		acked = max(acked, next)
 		if next > offset {
 			stalls = 0
 		} else {
 			stalls++
 			if stalls >= c.retry.MaxAttempts {
 				return 0, nil, fmt.Errorf("gdrive: resumable upload made no progress at byte %d of %d", offset, total)
+			}
+			if !backedOff {
+				if sleepErr := c.retry.Sleep(ctx, c.backoffDelay(stalls, respHdrs)); sleepErr != nil {
+					return 0, nil, sleepErr
+				}
 			}
 		}
 		offset = next

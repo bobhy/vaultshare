@@ -59,6 +59,10 @@ type SyncTask struct {
 	// other task). It lets the task run before the drain gate opens and bounds its
 	// early open-file lock (dev-docs/sync-engine-design.md §7, Open file).
 	OpenedAt time.Time
+	// EditPending (TaskLocalRename) is set when OldPath had local work pending
+	// as the rename arrived (a hold-down or a queued task); the rename cancels
+	// it, so the new path is resolved afterwards to upload that edit.
+	EditPending bool
 	// gateBypass is set when the task was dispatched while the drain gate was
 	// closed: it must first check that it is safe to run before the drain.
 	gateBypass bool

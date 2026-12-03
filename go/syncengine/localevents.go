@@ -138,15 +138,13 @@ func (e *Engine) processVaultEventOrdered(ctx context.Context, ev settings.Vault
 			})
 			return nil
 		}
-		e.cancelDebounce(oldPath)
-		e.cancelDebounce(relPath)
-		e.consumeInSessionDelete(oldPath)
 		e.enqueueAction(SyncTask{
-			Kind:       TaskLocalRename,
-			OldPath:    oldPath,
-			Path:       relPath,
-			Source:     "rename",
-			EnqueuedAt: e.now(),
+			Kind:        TaskLocalRename,
+			OldPath:     oldPath,
+			Path:        relPath,
+			Source:      "rename",
+			EnqueuedAt:  e.now(),
+			EditPending: e.renameStarting(oldPath, relPath),
 		})
 		return nil
 
@@ -254,15 +252,21 @@ func (e *Engine) enqueueFolderTrashCheck(dir, source string) {
 	})
 }
 
-func (e *Engine) handleLocalFileRename(ctx context.Context, oldPath, newPath string) error {
-	call(e, func(r chan ack) any { return msgRenameStarting{oldPath: oldPath, newPath: newPath, reply: r} })
+// handleLocalFileRename mirrors a local rename; editPending says the rename
+// overtook an edit at oldPath (SyncTask.EditPending).
+func (e *Engine) handleLocalFileRename(ctx context.Context, oldPath, newPath string, editPending bool) error {
+	editPending = e.renameStarting(oldPath, newPath) || editPending
 
 	return e.withPathLocks(ctx, []string{oldPath, newPath}, func() error {
-		return e.handleLocalFileRenameLocked(ctx, oldPath, newPath)
+		return e.handleLocalFileRenameLocked(ctx, oldPath, newPath, editPending)
 	})
 }
 
-func (e *Engine) handleLocalFileRenameLocked(ctx context.Context, oldPath, newPath string) error {
+// handleLocalFileRenameLocked mirrors a local rename to Drive. editPending
+// (oldPath had a hold-down or queued task the rename cancelled or orphaned)
+// queues the new path afterwards, so the edit is uploaded now rather than at
+// the next Full Scan.
+func (e *Engine) handleLocalFileRenameLocked(ctx context.Context, oldPath, newPath string, editPending bool) error {
 	rec, ok := e.cache.GetFile(oldPath)
 	if !ok || rec.LastSynced == nil || rec.LastSynced.DriveFileID == "" || e.syncBlocked() {
 		e.enqueue(oldPath, PriorityHigh, "rename-old", 0)
@@ -314,14 +318,17 @@ func (e *Engine) handleLocalFileRenameLocked(ctx context.Context, oldPath, newPa
 	rec.DriveVersions = []syncstate.DriveVersionState{driveFileToState(moved)}
 	rec.UpdatedAtMs = e.now().UnixMilli()
 	if err := e.cache.MigrateFilePath(ctx, oldPath, newPath, rec); err != nil {
+		// Drive has the new name but the DB doesn't: resolve both paths, as the
+		// other fallbacks do (this also uploads an edit the rename overtook).
+		e.enqueue(oldPath, PriorityHigh, "rename-fallback", 0)
+		e.enqueue(newPath, PriorityHigh, "rename-fallback", 0)
 		return err
 	}
 	e.metrics.IncResolution(func(c *settings.ResolutionCounters) { c.Renamed++ })
 	e.log(settings.LogInfo, "Mirrored local rename to Drive", oldPath+" -> "+newPath)
-	// The rename cancelled any hold-down for oldPath, so an edit made just before
-	// it would wait for a Full Scan: resolve the new path now (nothing to do
-	// when the content is unchanged).
-	e.enqueue(newPath, PriorityHigh, "rename-content", 0)
+	if editPending {
+		e.enqueue(newPath, PriorityHigh, "rename-content", 0)
+	}
 	return nil
 }
 
@@ -330,7 +337,7 @@ func (e *Engine) handleLocalFolderRename(ctx context.Context, oldDir, newDir str
 	for _, rec := range descendants {
 		suffix := strings.TrimPrefix(rec.Path, oldDir)
 		newPath := normalizeRelPath(newDir + suffix)
-		if err := e.handleLocalFileRename(ctx, rec.Path, newPath); err != nil {
+		if err := e.handleLocalFileRename(ctx, rec.Path, newPath, false); err != nil {
 			e.log(settings.LogWarning, "Folder rename child fallback queued", rec.Path)
 		}
 	}

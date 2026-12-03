@@ -15,12 +15,23 @@ import (
 )
 
 // faultyStore wraps a Store and fails PutFile for chosen paths and, when
-// failReset is set, ResetSyncScope.
+// set, ResetSyncScope (failReset) or MigrateFilePath (failMigrate).
 type faultyStore struct {
 	syncstate.Store
-	mu        sync.Mutex
-	failPut   map[string]bool
-	failReset bool
+	mu          sync.Mutex
+	failPut     map[string]bool
+	failReset   bool
+	failMigrate bool
+}
+
+func (s *faultyStore) MigrateFilePath(ctx context.Context, oldPath, newPath string, updated syncstate.FileRecord) error {
+	s.mu.Lock()
+	fail := s.failMigrate
+	s.mu.Unlock()
+	if fail {
+		return errors.New("injected MigrateFilePath failure")
+	}
+	return s.Store.MigrateFilePath(ctx, oldPath, newPath, updated)
 }
 
 func (s *faultyStore) PutFile(ctx context.Context, rec syncstate.FileRecord) error {

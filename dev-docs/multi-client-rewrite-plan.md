@@ -338,6 +338,13 @@ conflict.
     `TestRefreshReplacedByLoginMidway`); B2.5 an edit made just before a local rename is uploaded at once
     (`TestEditThenRenameUploadsTheEdit`). Already done elsewhere: B2.3 (P2.5, P5.5), B2.5's Drive rename + edit, B2.14's engine items
     (P5.9a). The rest moved to the backlog below; B2.14's README item stays with remediation B3.4.
+  - Medium review of these fixes (2026-12-03), all fixed as proposed, each mutation-checked: the upload gives up when Drive keeps
+    losing acknowledged bytes (it could loop forever), counts a `2xx` that arrives as the context is cancelled, and backs off after a
+    reply without progress; a rename queues the new path only when an edit was pending, recorded at ingestion (`EditPending`), since
+    ingestion cancels the hold-down before the rename task runs (asking only at run time found nothing; the test caught it); a failed DB write
+    after the Drive move queues both paths; a rotated token whose save fails is kept in memory; `LoadFromSecrets` takes `persistMu`.
+    The review's claim that queueing a renamed file reads it was wrong (the resolver's stat fast path skips the read); the real cost
+    was one Drive `files.list` per file, which the test now counts.
 
 ## Decisions and Prerequisites
 

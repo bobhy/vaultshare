@@ -210,9 +210,11 @@ type (
 		reply             chan bool
 	}
 	// msgRenameStarting cancels both paths' debounces and oldPath's delete mark.
+	// It replies whether oldPath had local work pending (a hold-down or a queued
+	// task): an edit the rename overtook, which the new path then needs.
 	msgRenameStarting struct {
 		oldPath, newPath string
-		reply            chan ack
+		reply            chan bool
 	}
 	// msgResetLocal clears the transient local bookkeeping (epoch reset).
 	msgResetLocal struct{ reply chan ack }
@@ -353,10 +355,12 @@ func (c *coState) handleLocal(m any) bool {
 		c.enqueueRename(m.oldPath, m.candPath, "correlated-rename")
 		m.reply <- true
 	case msgRenameStarting:
+		_, held := l.debounces[m.oldPath]
+		_, queued := c.queue.queued[m.oldPath]
 		c.cancelDebounce(m.oldPath)
 		c.cancelDebounce(m.newPath)
 		delete(l.inSessionDeletes, m.oldPath)
-		m.reply <- ack{}
+		m.reply <- held || queued
 	case msgResetLocal:
 		l.stopAllTimers()
 		deferred := l.deferredFolderTrash
@@ -474,6 +478,12 @@ func (c *coState) enqueueRename(oldPath, newPath, source string) {
 
 // Engine wrappers. They are called from workers, RPCs and the vault-event
 // goroutine, never from the coordinator.
+
+// renameStarting cancels both paths' hold-downs and oldPath's delete mark for a
+// rename, and reports whether oldPath had local work pending (msgRenameStarting).
+func (e *Engine) renameStarting(oldPath, newPath string) bool {
+	return call(e, func(r chan bool) any { return msgRenameStarting{oldPath: oldPath, newPath: newPath, reply: r} })
+}
 
 // beginLocalWrite registers an active Vault write/rename BEFORE invoking Obsidian's
 // Vault API so watcher echoes are suppressed. Call the returned finisher after the

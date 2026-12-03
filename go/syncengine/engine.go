@@ -472,7 +472,7 @@ func (e *Engine) executeTask(ctx context.Context, task *SyncTask) error {
 	ctx = withHeldPaths(ctx, task.lockPaths())
 	switch task.Kind {
 	case TaskLocalRename:
-		return e.handleLocalFileRename(ctx, task.OldPath, task.Path)
+		return e.handleLocalFileRename(ctx, task.OldPath, task.Path, task.EditPending)
 	case TaskLocalFolderRename:
 		return e.handleLocalFolderRename(ctx, task.OldPath, task.Path)
 	case TaskTrashEmptyFolder:
