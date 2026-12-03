@@ -97,8 +97,9 @@ it, stamps arrive with the metadata the engine already fetches, at no extra requ
 | `ListChanges` | `changes.list` (see below) | |
 
 - **`changes.list` request**: `pageToken`, `includeRemoved=true`, `spaces=drive`, `pageSize=1000`,
-  `fields=nextPageToken,newStartPageToken,changes(fileId,removed,file(<standard projection>))`. Page through `nextPageToken`;
-  `newStartPageToken` is returned to the engine, which persists it only after the batch's tasks finish (see sync-engine-design.md).
+  `fields=nextPageToken,newStartPageToken,changes(fileId,removed,file(<standard projection>))`. `ListChanges` returns **one page**
+  per call (`ChangePage.NextPageToken` while more follow), so the engine applies each page as it arrives; the last page carries
+  `newStartPageToken`, which the engine persists only after the whole drain's tasks finish (see sync-engine-design.md).
 - **Stamps**: `appProperties` written in the same request as the change they describe, never in a follow-up call.
   A property is removed by sending it as `null`.
 

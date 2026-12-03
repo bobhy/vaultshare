@@ -525,18 +525,29 @@ func TestDeferredFolderCheckRunsAfterManualLock(t *testing.T) {
 func TestFullScanQueuesGoneFilesWhenWalkStops(t *testing.T) {
 	ctx := context.Background()
 	eng, v, d, _ := startedEngine(t, settings.DefaultSettings())
-	fld := d.SeedFolder(d.rootID, "Sub")
-	_ = eng.cache.PutFolders(ctx, []syncstate.FolderRecord{{DriveFolderID: fld.ID, ParentID: d.rootID, Name: "Sub", Path: "Sub"}})
-	gone := syncedNote(t, eng, v, d, d.rootID, "gone.md", "x")
-	removeLocalFiles(v, []gdrive.DriveFile{gone})
+	// The cycle visits folders in ID order: "Docs" (scanned first, holding the
+	// gone note), then "Sub" (whose listing fails and stops the walk).
+	docs := d.SeedFolder(d.rootID, "Docs")
+	sub := d.SeedFolder(d.rootID, "Sub")
+	if docs.ID >= sub.ID {
+		t.Fatalf("setup: expected %s to sort before %s", docs.ID, sub.ID)
+	}
+	_ = eng.cache.PutFolders(ctx, []syncstate.FolderRecord{
+		{DriveFolderID: docs.ID, ParentID: d.rootID, Name: "Docs", Path: "Docs"},
+		{DriveFolderID: sub.ID, ParentID: d.rootID, Name: "Sub", Path: "Sub"},
+	})
+	syncedNote(t, eng, v, d, docs.ID, "Docs/gone.md", "x")
+	v.mu.Lock()
+	delete(v.files, "Docs/gone.md")
+	v.mu.Unlock()
 	d.mu.Lock()
-	d.failListChildrenID = fld.ID
+	d.failListChildrenID = sub.ID
 	d.mu.Unlock()
 
 	if err := eng.runFullScan(ctx); err == nil {
 		t.Fatalf("expected the injected walk failure")
 	}
-	if !eng.isQueuedForTest("gone.md") {
+	if !eng.isQueuedForTest("Docs/gone.md") {
 		t.Fatalf("a file found gone before the walk stopped must still be queued")
 	}
 }

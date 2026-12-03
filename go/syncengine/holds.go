@@ -86,6 +86,28 @@ func (e *Engine) wakePoller() {
 	e.send(msgWakePoll{})
 }
 
+// RequestPoll asks for a changes.list poll soon. reason is "visible" (the window
+// was shown: also restarts the poll timer), "online" or "focus"; bursts
+// coalesce, and requests while paused or logged out are ignored.
+func (e *Engine) RequestPoll(reason string) {
+	if reason == "visible" {
+		e.SetVisible(true)
+		return
+	}
+	e.send(msgRequestPoll{})
+}
+
+// SetVisible tells the engine whether the Obsidian window is visible. While
+// hidden no timer polls run; becoming visible asks for a poll.
+func (e *Engine) SetVisible(visible bool) {
+	call(e, func(r chan ack) any { return msgSetVisible{visible: visible, reply: r} })
+}
+
+// noteActivity feeds the poll cadence (one-way: nobody waits on it).
+func (e *Engine) noteActivity(kind activityKind) {
+	e.send(msgActivity{kind: kind})
+}
+
 // RequestFullScan asks for a Full Scan on the system worker (never concurrently
 // with a poll).
 func (e *Engine) RequestFullScan() {

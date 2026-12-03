@@ -143,7 +143,7 @@ type FolderRecord struct {
 | `"changeToken"` | `ChangeTokenMeta` | `StartPageToken`, `UpdatedAtMs` |
 | `"engineState"` | `EngineStateMeta` | `Paused bool` — persisted across restarts; if `true` on load, show persistent Notice (`duration = 0`) |
 | `"clientId"` | `ClientIDMeta` | `ID string` — per-vault UUID (version 4), created by the engine at `Start` when none is stored. Also this client's identity in Drive stamps (`vsw`, `vst`), so it is created once and kept by `ResetSyncScope`: replacing it makes this client stop recognizing its own earlier uploads (they read as another client's, which is safe but skips the lost-write check for them). `ClearAll` may replace it, because it also drops every baseline. |
-| `"fullScan"` | `FullScanMeta` | `Initialized bool`, `LastStartedAtMs`, `LastCompletedAtMs` |
+| `"fullScan"` | `FullScanMeta` | `Initialized bool`, `LastStartedAtMs`, `LastCompletedAtMs`, `NextFolderID` (where the round-robin cycle over Drive folder IDs resumes; optional, so `DB_VERSION` stays 1) |
 | `"driveAccount"` | `DriveAccountMeta` | `PermissionID string` — Google account the sync state belongs to; a login with another account resets the sync scope. `CheckPending bool` — set before a new login's token is saved, cleared once its account is confirmed; while set, sync stays blocked, even across restarts. Kept by both `ResetSyncScope` and `ClearAll` (in the same write), since the token outlives them; see `syncstate.ResetSyncScopeMetaKeys` / `ClearAllMetaKeys` |
 
 - **`syncRootFolder` change handling**: When `settings.syncRootFolder` differs from `meta["syncRoot"].RootFolderName`, confirm with the user,
@@ -165,7 +165,7 @@ type FolderRecord struct {
    the baseline next advances. A rebuild would cost more than it saves: it drops every merge base and every record of an offline
    deletion.
    - If `clientId` is ever replaced, older baselines stop matching it and so stop counting as authored here, with no cleanup step.
-5. **Startup Full Scan**: Runs with randomized starting position / traversal order to audit Drive duplicates and recover any unseen remote shifts.
+5. **Startup Full Scan**: Runs once per start, continuing the round-robin cycle over Drive folder IDs from `NextFolderID`, to audit Drive duplicates and recover any unseen remote shifts.
 
 ## 5. `syncstate.Store` Interface & Transactions
 

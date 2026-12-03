@@ -2,6 +2,7 @@ package syncengine
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"strings"
@@ -15,9 +16,10 @@ import (
 // renames mirrored locally. A poll runs as a system job; the change batch it
 // starts is coordinator state.
 
-// pollDriveChangesOnce fetches Drive changes since meta["changeToken"], cascades
-// folder updates, enqueues affected file paths at High priority, and commits
-// newStartPageToken only once all non-errored paths in the batch complete.
+// pollDriveChangesOnce drains Drive changes since meta["changeToken"], page by
+// page: it cascades folder updates, queues affected file paths at High priority
+// in one change batch, and commits the drain's newStartPageToken only once every
+// task of the batch has completed without error.
 func (e *Engine) pollDriveChangesOnce(ctx context.Context) error {
 	if e.syncBlocked() {
 		return nil
@@ -39,21 +41,122 @@ func (e *Engine) pollDriveChangesOnce(ctx context.Context) error {
 		}); err != nil {
 			return err
 		}
+		// A fresh token has nothing behind it to drain.
+		call(e, func(r chan ack) any { return msgOpenGate{reply: r} })
 		return nil
 	}
 
-	page, err := e.drive.ListChanges(ctx, token)
+	// Apply the feed page by page, so a path in a long catch-up is queued (and
+	// known in pendingRemote) as soon as its page arrives. Paths found missing
+	// without a trash signal wait for the end of the drain, so the mass-deletion
+	// guard counts the whole drain at once.
+	heldMissing := make(map[string]bool)
+	pageToken := token
+	for {
+		page, err := e.drive.ListChanges(ctx, pageToken)
+		if err != nil {
+			call(e, func(r chan ack) any { return msgBatchAbort{reply: r} })
+			if pageToken == token && isRejectedToken(err) {
+				return e.replaceRejectedToken(ctx, err)
+			}
+			e.handleIOError(err, "ListChanges")
+			return err
+		}
+		affected, missing := e.applyChangePage(ctx, page)
+		if e.peerWroteIn(page) {
+			e.noteActivity(activityPeer)
+		}
+		var now []string
+		for p := range affected {
+			if missing[p] {
+				heldMissing[p] = true
+			} else {
+				now = append(now, p)
+			}
+		}
+		e.addToBatch(now)
+		if page.NextPageToken == "" {
+			return e.finishDrain(ctx, token, page.NewStartPageToken, heldMissing)
+		}
+		pageToken = page.NextPageToken
+	}
+}
+
+// peerWroteIn reports whether a feed page holds a file last written or trashed
+// by another client (a stamp naming someone else): a peer is active.
+func (e *Engine) peerWroteIn(page gdrive.ChangePage) bool {
+	me := e.cache.ClientID().ID
+	for _, ch := range page.Changes {
+		if ch.File == nil {
+			continue
+		}
+		for _, s := range []*syncstate.Stamp{ch.File.Write, ch.File.Trash} {
+			if s != nil && s.Client != me {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isRejectedToken reports whether changes.list refused the stored token itself
+// (expired, or from another account), which no retry will fix.
+func isRejectedToken(err error) bool {
+	var apiErr *gdrive.APIError
+	return errors.As(err, &apiErr) && (apiErr.StatusCode == 400 || apiErr.StatusCode == 404)
+}
+
+// replaceRejectedToken starts the feed over from a fresh token and asks for a
+// Full Scan, which finds whatever changed while the old token was unusable.
+func (e *Engine) replaceRejectedToken(ctx context.Context, cause error) error {
+	e.log(settings.LogWarning, "Google Drive rejected the stored change token; starting from a fresh one and running a Full Scan", cause.Error())
+	tok, err := e.drive.GetStartPageToken(ctx)
 	if err != nil {
-		e.handleIOError(err, "ListChanges")
+		e.handleIOError(err, "GetStartPageToken")
 		return err
 	}
+	if err := e.cache.PutChangeToken(ctx, syncstate.ChangeTokenMeta{StartPageToken: tok, UpdatedAtMs: e.now().UnixMilli()}); err != nil {
+		return err
+	}
+	e.RequestFullScan()
+	e.send(msgRequestPoll{}) // a drain from the fresh token reopens the gate
+	return nil
+}
 
+// addToBatch queues paths as part of the change batch of the current drain.
+func (e *Engine) addToBatch(paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	at := e.now()
+	call(e, func(r chan ack) any { return msgBatchAdd{paths: paths, at: at, reply: r} })
+}
+
+// finishDrain runs the mass-deletion guard over the drain's missing paths,
+// queues them, and marks the batch drained. The new token is committed now if
+// no task of the batch is outstanding, otherwise by the worker that finishes
+// the last one.
+func (e *Engine) finishDrain(ctx context.Context, oldToken, newToken string, missing map[string]bool) error {
+	paths := slices.Collect(maps.Keys(missing))
+	e.guardMassMissing(ctx, guardSourcePoll, paths)
+	e.addToBatch(paths)
+	commit := call(e, func(r chan string) any { return msgBatchDrained{newStartToken: newToken, reply: r} })
+	if commit == "" || commit == oldToken {
+		return nil
+	}
+	return e.cache.PutChangeToken(ctx, syncstate.ChangeTokenMeta{StartPageToken: commit, UpdatedAtMs: e.now().UnixMilli()})
+}
+
+// applyChangePage applies one page of the feed: folder transitions first, then
+// files. It returns the paths to resolve and, among them, those found gone
+// without a trash signal (for the mass-deletion guard).
+func (e *Engine) applyChangePage(ctx context.Context, page gdrive.ChangePage) (affectedPaths, missing map[string]bool) {
 	rootID := e.cache.SyncRoot().RootFolderID
 	cfgDir := e.vault.ConfigDir()
-	affectedPaths := make(map[string]bool)
-	// missing collects the affected synced paths this batch found gone without a
-	// trash signal, for the mass-deletion guard. Trashes are trusted and not counted.
-	missing := make(map[string]bool)
+	affectedPaths = make(map[string]bool)
+	// missing collects the affected synced paths this page found gone without a
+	// trash signal. Trashes are trusted and not counted.
+	missing = make(map[string]bool)
 
 	// Pass 1: Process folder transitions first (check foldersByID before change.File
 	// because removed: true omits change.File).
@@ -178,24 +281,7 @@ func (e *Engine) pollDriveChangesOnce(ctx context.Context) error {
 		}
 	}
 
-	if len(affectedPaths) == 0 {
-		if page.NewStartPageToken != "" && page.NewStartPageToken != token {
-			return e.cache.PutChangeToken(ctx, syncstate.ChangeTokenMeta{
-				StartPageToken: page.NewStartPageToken,
-				UpdatedAtMs:    e.now().UnixMilli(),
-			})
-		}
-		return nil
-	}
-
-	e.guardMassMissing(ctx, guardSourcePoll, slices.Collect(maps.Keys(missing)))
-
-	paths := slices.Collect(maps.Keys(affectedPaths))
-	at := e.now()
-	call(e, func(r chan ack) any {
-		return msgStartBatch{newStartToken: page.NewStartPageToken, paths: paths, at: at, reply: r}
-	})
-	return nil
+	return affectedPaths, missing
 }
 
 // leaveFolderScope handles a known Drive folder that left the vault's sync scope

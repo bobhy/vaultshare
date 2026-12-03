@@ -46,6 +46,8 @@ type changeBatch struct {
 	newStartToken string
 	pending       map[string]bool
 	aborted       bool
+	// drained is set when the drain that feeds this batch has read its last page.
+	drained bool
 }
 
 // localState is the coordinator-owned local bookkeeping.

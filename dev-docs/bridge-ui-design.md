@@ -16,7 +16,8 @@ Note: `manifest.json` has `minAppVersion: "1.13.0"` and `isDesktopOnly: false` (
 2. `onLayoutReady()`:
    - Initialize `GoWasmBridge`, inject `window.__vaultshareHost`, call `bridge.start(settings)` (loads DB, secret token, starts engine).
    - Register `vault` events (`create`, `modify`, `delete`, `rename`), `workspace.on('file-open')`, and `document` `visibilitychange` (calls
-     `bridge.flushHighPriority()` when hidden).
+     `bridge.flushHighPriority()` when hidden; **(multi-client, not implemented yet)** also `bridge.setVisible(false)`, so Go stops timer
+     polls while hidden).
    - **(multi-client, not implemented yet)** Also register the Drive poll triggers of `sync-engine-design.md` §2, each calling
      `bridge.requestPoll(reason)`: `visibilitychange` when visible (`"visible"`), `window` `online` (`"online"`), and
      `workspace.on('active-leaf-change')` (`"focus"`). `file-open` needs no extra call: Go triggers a poll from the `"open"` vault event.
@@ -41,6 +42,7 @@ Runtime validators in `src/wasm/validators.ts` narrow parsed JSON without `any`.
 | `onVaultEvent` | `VaultEventPayload` → `{}` | `kind`: `"open"\|"create"\|"modify"\|"delete"\|"rename"`. |
 | `setOpenPaths` **(multi-client)** | `{paths: string[], active?: string}` → `{}` | Replaces Go's `openPaths` set in one call (never one call per path). Used to promote pending Drive changes for open files to `PriorityInteractive`. |
 | `flushHighPriority` | `{}` → `{drained: bool}` | Cancels local debounces and waits for High-pri queue + in-flight High. |
+| `setVisible` **(multi-client)** | `{visible}` → `{}` | Window visibility: while hidden no timer polls run; `true` also asks for a poll. Go: `Engine.SetVisible`. |
 | `requestPoll` **(multi-client)** | `{reason}` → `{}` | `reason`: `"visible"\|"online"\|"focus"`. Asks the coordinator for a `changes.list` poll and returns at once; Go coalesces bursts and ignores it while paused or `NeedsLogin`. `"visible"` also restarts the poll timer, which stops while hidden. |
 | `pause` / `resume` | `{}` → `GlobalStatusEvent` | Persists `engineState.Paused`; pauses/resumes workers and Full Scan. |
 | `startFullScan` | `{}` → `{}` | Manually triggers Full Scan walker (`PriorityBulk`). |

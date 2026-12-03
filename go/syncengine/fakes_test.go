@@ -251,6 +251,14 @@ type fakeDrive struct {
 	// mutations counts every content, metadata or trash change, so a harness
 	// can tell when a round of syncing changed nothing.
 	mutations int
+	// feedPageSize, when positive, splits the automatic feed into pages of at
+	// most this many entries, like Drive's pageSize.
+	feedPageSize int
+	// beforeListChanges, when set, runs before each ListChanges call; a non-nil
+	// error fails that call.
+	beforeListChanges func(pageToken string) error
+	// ensureSyncRootErr, when set, makes EnsureSyncRoot fail.
+	ensureSyncRootErr error
 }
 
 func newFakeDrive() *fakeDrive {
@@ -348,6 +356,9 @@ func (d *fakeDrive) UpdateRemoteFile(fileID, content string, mtimeMs int64) gdri
 }
 
 func (d *fakeDrive) EnsureSyncRoot(_ context.Context, _ string) (gdrive.SyncRootIDs, error) {
+	if d.ensureSyncRootErr != nil {
+		return gdrive.SyncRootIDs{}, d.ensureSyncRootErr
+	}
 	return gdrive.SyncRootIDs{
 		VaultShareFolderID: d.vaultShareID,
 		RootFolderID:       d.rootID,
@@ -644,6 +655,11 @@ func (d *fakeDrive) GetStartPageToken(_ context.Context) (string, error) {
 // each file at most once, at its latest position, with its current state; a file
 // that no longer exists is reported as removed.
 func (d *fakeDrive) ListChanges(_ context.Context, pageToken string) (gdrive.ChangePage, error) {
+	if d.beforeListChanges != nil {
+		if err := d.beforeListChanges(pageToken); err != nil {
+			return gdrive.ChangePage{}, err
+		}
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if !d.recordFeed {
@@ -663,6 +679,11 @@ func (d *fakeDrive) ListChanges(_ context.Context, pageToken string) (gdrive.Cha
 	d.changes = nil
 	// A token is never moved backwards: past the visible end there is nothing yet.
 	end := max(d.visibleFeedEndLocked(), from)
+	next := ""
+	if d.feedPageSize > 0 && end-from > d.feedPageSize {
+		end = from + d.feedPageSize
+		next = feedTokenPrefix + strconv.Itoa(end)
+	}
 	last := make(map[string]int, end-from)
 	for i := from; i < end; i++ {
 		last[d.feed[i].fileID] = i
@@ -681,10 +702,22 @@ func (d *fakeDrive) ListChanges(_ context.Context, pageToken string) (gdrive.Cha
 		f.Parents = slices.Clone(f.Parents)
 		out = append(out, gdrive.ChangeItem{FileID: e.fileID, File: &f})
 	}
+	if next != "" {
+		return gdrive.ChangePage{Changes: out, NextPageToken: next}, nil
+	}
 	return gdrive.ChangePage{
 		Changes:           out,
 		NewStartPageToken: feedTokenPrefix + strconv.Itoa(end),
 	}, nil
+}
+
+// PurgeFile deletes fileID permanently, as emptying the Drive trash does; the
+// feed reports it as removed.
+func (d *fakeDrive) PurgeFile(fileID string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.nodes, fileID)
+	d.recordLocked(fileID)
 }
 
 // recordLocked notes a change to id: it counts as a mutation and, with
@@ -792,6 +825,8 @@ type fakeAuth struct {
 	logoutErr error
 	// logoutCtxErr records ctx.Err() as seen by the last Logout.
 	logoutCtxErr error
+	// setErr, when set, makes SetRefreshToken fail (the token isn't saved).
+	setErr error
 }
 
 func (a *fakeAuth) LoadFromSecrets(_ context.Context) (bool, error) {
@@ -809,6 +844,9 @@ func (a *fakeAuth) HasRefreshToken() bool {
 func (a *fakeAuth) SetRefreshToken(_ context.Context, token string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.setErr != nil {
+		return a.setErr
+	}
 	a.token = token
 	return nil
 }
@@ -886,4 +924,10 @@ func (e *Engine) queueCountsForTest() (high, bulk, inFlight int) {
 
 func (e *Engine) isQueuedForTest(path string) bool {
 	return call(e, func(r chan bool) any { return msgIsQueued{path: path, reply: r} })
+}
+
+// retryAttemptsForTest returns how many times path's task has failed in a row
+// (0 when it isn't in the retry set).
+func (e *Engine) retryAttemptsForTest(path string) int {
+	return call(e, func(r chan int) any { return msgRetryAttemptsForTest{path: path, reply: r} })
 }

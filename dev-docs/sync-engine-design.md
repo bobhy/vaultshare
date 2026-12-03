@@ -125,11 +125,12 @@ type EventSink interface {
 ## 2. Event Ingestion, Debouncing, Echo Suppression & Rename Handling
 
 ### Local Vault Events (`src/main.ts` → Go)
-- **`OnLocalOpen(path)`** (`workspace.on('file-open')`): **never debounced**; enqueues immediately at `PriorityHigh`.
-  **(multi-client)** Enqueues at `PriorityInteractive` instead, and locks the file at once if a Drive change for it is already known
-  (§7, Open file with a known pending change).
-- **(multi-client) `SetOpenPaths(paths, active)`**: the paths open in a view and the active one, pushed by TypeScript at start and on each
-  `layout-change`. Go keeps them as the in-memory `openPaths` set, so "is this file open?" costs no call into JS.
+- **`OnLocalOpen(path)`** (`workspace.on('file-open')`): **never debounced**; enqueues immediately at `PriorityInteractive` and asks for a
+  poll. **(multi-client)** It will also lock the file at once if a Drive change for it is already known (§7, Open file with a known
+  pending change; rewrite plan Phase 6).
+- **`SetOpenPaths(paths, active)`**: the paths open in a view and the active one, pushed by TypeScript at start and on each
+  `layout-change` (bridge wiring: rewrite plan Phase 7). The coordinator keeps them as `openPaths`, so "is this file open?" costs no call
+  into JS; a change of active file asks for a poll.
 - **`OnLocalRename(oldPath, newPath)`** (`vault.on('rename')`): authoritative in-Obsidian rename (for `TFolder`, walks all tracked descendant paths
   in `Cache`). Suppresses follow-up echo, mirrors via `DrivePort.MoveRenameFile` + `Cache.MigrateFilePath` (preserving `LastSyncedRevisionID`),
   or falls back to conflict check if missing on Drive. Remote renames mirror locally via `VaultPort.Rename` (`vault.rename`, no link rewrites).
@@ -158,14 +159,16 @@ type EventSink interface {
 
 ### Google Drive Poller (`changes.list`)
 - Capture `GetStartPageToken()` **before** startup `Full Scan` begins. Poll on active/idle cadence (Advanced settings); skip while `Paused`.
-- **(multi-client) Poll triggers**, in addition to the timer. All coalesce into one pending poll in the coordinator, with a short
+- **Poll triggers**, in addition to the timer. All coalesce into one pending poll in the coordinator, with a short
   minimum spacing so a burst of triggers costs one call:
   - `file-open` and active-leaf change (the user is about to edit; see §7, Fresh on focus).
   - Window or app becoming visible, and network coming back online.
   - Start, login and **Resume sync** (the drain gate, §7).
   - Before a worker's first upload after an idle period.
-- **(multi-client) Cadence**: active cadence while the user is editing, or while another client's stamp was seen in the feed recently
-  (a peer is active); idle cadence otherwise; no timer polls while the window is hidden (the visibility trigger covers the return).
+- **Cadence**: active cadence while the user is editing, or while another client's stamp was seen in the feed recently (a peer is
+  active), both within 5 minutes; idle cadence otherwise and while offline or held; no timer polls while the window is hidden
+  (`SetVisible(false)`; `RequestPoll("visible")` covers the return). Triggered polls are at least 2 s apart. The 1-minute heartbeat
+  never resets the poll timer (remediation B2.1).
 - Processes `ChangePage` entries:
   1. Check `foldersByID[change.FileID]` **before** inspecting `change.File` (permanently deleted folders with `removed: true` omit `file`).
      Update `folders` cache across all transitions: rename in place, move within sync root, move into sync root (walk subtree), move out of
@@ -181,11 +184,15 @@ type EventSink interface {
 - **Duplicate Drive folders**: When `len(foldersByPath[p]) > 1`, `FindByPath` queries all matching parent IDs, writes target one canonical folder
   (smallest ID; §7, Convergence), and `Full Scan` consolidates/cleans duplicate folders: it moves the children of every other duplicate
   into the canonical folder, then trashes the emptied duplicates.
-- **Crash-safe token commit**: Track batch completion via a `pendingBatchPaths` set; persist `meta["changeToken"]` once non-errored batch paths
-  finish (errored/offline paths move to retry so they cannot starve Drive polling).
-- **(multi-client) Page-by-page ingest**: each `ChangePage` is processed as it arrives, not after the whole drain, so the engine learns
-  of a pending change as early as possible during a long catch-up. The token is still committed only for the completed drain.
-- **(multi-client) `pendingRemote`**: in-memory set of paths that have a Drive change the engine has seen but not resolved. A path is
+- **Crash-safe token commit**: the drain's paths form one change batch; `meta["changeToken"]` is persisted once the drain has read its
+  last page and every task of the batch has finished. A drain that fails part-way never commits. A task that fails does not hold the
+  cursor back: the path goes to an in-memory **retry set** with exponential backoff (30 s doubling, capped at 30 min), and from the
+  third failure each one is logged as a warning; after a restart, Full Scan is the backstop (remediation B2.10). A token Drive rejects
+  (`400`/`404`) is replaced with a fresh start token, followed by a Full Scan.
+- **Page-by-page ingest**: `ListChanges` returns one page per call, and each page is applied as it arrives, so the engine learns of a
+  pending change as early as possible during a long catch-up. Paths found missing without a trash signal are held until the drain
+  ends, so the mass-deletion guard counts the whole drain at once.
+- **`pendingRemote`**: in-memory set of paths that have a Drive change the engine has seen but not resolved. A path is
   added when the poller enqueues it and when Full Scan finds its Drive side differs from the baseline; it is removed when that path's
   task finishes. It is not persisted: after a restart, the uncommitted token replays the same entries.
 
@@ -200,11 +207,12 @@ type EventSink interface {
 
 - **Strict priority lanes**: `PriorityHigh` (live Vault/Drive events, `file-open`, startup local stat diff) drains completely before any
   `PriorityBulk` (Full Scan) item is popped.
-- **(multi-client) `PriorityInteractive`**, above `PriorityHigh`: the file the user is looking at. A path enters it when the user opens
+- **`PriorityInteractive`**, above `PriorityHigh`: the file the user is looking at. A path enters it when the user opens
   it (`OnLocalOpen`), or when it is in both `openPaths` and `pendingRemote` (already queued lower: upgraded, like `Bulk → High`). The
   active file is popped first. The lane is small by construction (open tabs only), so it cannot starve `PriorityHigh`.
-- **(multi-client) Nothing here delays plugin load**: `onload` starts no sync work; `start` returns once the DB is loaded and the local
-  stat diff is queued. The feed drain, Full Scan and all tasks run afterwards in the coordinator and workers. The only thing that ever
+- **Nothing here delays plugin load**: `onload` starts no sync work; `start` returns once the DB is loaded and the local stat diff is
+  queued (offline renames it finds are queued as actions, not mirrored inside `start`). Its Drive work (account check, sync root, first
+  token) runs as the startup system job, followed by a drain and one Full Scan per start. The feed drain, Full Scan and all tasks run afterwards in the coordinator and workers. The only thing that ever
   holds the user is the open-file lock, and only for one file at a time.
 - **Queue deduplication & per-path execution lock**:
   - `queued map[string]*Task` indexes items currently waiting in either lane (`High` or `Bulk`).
@@ -374,8 +382,15 @@ and which wait for the user is decided per entry in §8; the rules below are the
 - **Triggers**: Startup (after fast local stat diff), periodic audit timer (Advanced settings), mobile wake, and manual `Full Scan` command.
 - **Pause coupling**: Checks `engine.IsPaused()` before each directory/chunk step and parks on a resume signal while paused (zero Drive API calls
   while paused).
-- **Mobile-safe randomized restart**: On wake/start, always starts from the beginning (never skips folders based on stale checkpoints) and picks a
-  randomized starting index / shuffled directory traversal order per run so partial sessions balance coverage across the vault.
+- **Round-robin cycle** (decided 2026-12-02, replacing a randomized order): a scan is one cycle over every known Drive folder ID (the
+  sync root and the cached `FolderRecord`s) sorted by ID. It starts at `meta["fullScan"].NextFolderID`, records the next ID after each
+  folder it finishes, wraps from the end of the list to the start, and stops back at the folder this session started from. Folders done
+  in an earlier session are visited again (they may have changed), short sessions continue the cycle instead of starting over, and a
+  folder interrupted mid-listing is rescanned. Folders found during the cycle are added to it; a cached folder Drive no longer has is
+  forgotten. Only a full cycle sets `Initialized` and `LastCompletedAtMs`.
+  - Local files absent on Drive are found per directory, once every Drive folder at that path has been listed this session; local files
+    in a directory with no Drive folder are found in a final pass that needs no Drive call. Missing files from the whole session still
+    go past the mass-deletion guard together.
 - **Audit & duplicate detection**:
   - Runs as a job on the system worker, which runs one poll or Full Scan at a time (`RequestFullScan` asks the coordinator for one), so
     `folders` updates never race.
@@ -414,9 +429,11 @@ and which wait for the user is decided per entry in §8; the rules below are the
 - Open-file lock ordering (verify `DownloadFile` / `DownloadRevision` complete *before* `WithOpenFileLock` enters).
 - **(multi-client)** Open with a known pending change: the lock is entered before the download finishes; it is released at
   `OpenLockTimeoutMs` with the file untouched, and the late write then merges edits typed after the release; `0` never locks early; an
-  open with no known change never locks before its write. `PriorityInteractive` preempts `PriorityHigh`, active file first; an
-  interactive task on a known Drive ID runs while the drain gate is closed and a create does not; `pendingRemote` is filled per page
-  and by Full Scan, and cleared on task completion; `start` returns before the first `changes.list` call.
+  open with no known change never locks before its write.
+- Interactive lane, gate and start (`interactive_test.go`, `gate_test.go`, `drivefeed_test.go`, `cadence_test.go`): `PriorityInteractive`
+  preempts `PriorityHigh`, active file first; an interactive task on a known Drive ID runs while the drain gate is closed and a create
+  does not; `pendingRemote` is filled per page and by Full Scan, and cleared on task completion; `start` returns before the first
+  `changes.list` call; the poll cadence on a virtual clock; a failing path doesn't hold back the token.
 - N-version resolution: duplicate Drive files folded by `Merge`, skipped by `Keep Drive` to fall through to `Manual resolution`.
 - Modify-vs-delete and missing-without-trash → `Conflict{Kind: "missing"}`; a Drive `404` flags `missing`, never a local trash; a path
   already flagged `missing` is never deleted automatically.
@@ -428,7 +445,8 @@ and which wait for the user is decided per entry in §8; the rules below are the
 - A delete mark survives a delete that lands mid-check and a failed Drive trash; deferred empty-folder trash (including after a manual
   lock); a stale cached trashed folder never deletes a live file; an interrupted or unconfirmed login keeps sync blocked until a check
   succeeds; a missing sync root pauses and **Resume** re-creates it; a trashed one mirrors deletions and holds uploads until restored.
-- Full Scan pausing cleanly when conflict resolution pauses, and randomized traversal visiting 100% of vault/Drive entries.
+- Full Scan pausing cleanly when conflict resolution pauses; the round-robin cycle resuming after an interruption, wrapping to revisit
+  earlier folders, scanning folders found during the cycle, and finding local-only files (`fullscan_cycle_test.go`).
 - `changeToken` persisted only after all tasks in a `changes.list` batch finish (remains unadvanced if paused/canceled mid-batch).
 - **(multi-client)** Two engines sharing one fake Drive (which allows duplicate names, has no conditional write, and delivers the feed
   with a controllable delay), one parameterized case per §8 entry: both engines reach the same final state, no content is lost, and
@@ -458,8 +476,8 @@ Written in the same request as the change they describe. Keys are short because 
 
 ### Pull Before Push (Client Was Offline, or Just Started)
 
-- **Drain gate**: at start, login, **Resume sync** and on coming back online, workers stay parked until one full `changes.list` drain
-  from the persisted token has been ingested. Reason: folder renames, moves and trashes made by other clients must reach the `folders`
+- **Drain gate**: at start, login, **Resume sync** and after going offline, workers stay parked until one full `changes.list` drain
+  from the persisted token has been ingested (implemented in rewrite plan 4b; closing it asks for a poll). Reason: folder renames, moves and trashes made by other clients must reach the `folders`
   cache before any path-based task runs, or a queued upload would re-create a file at its old path.
   - **Exception**: a `PriorityInteractive` task for a file whose Drive ID is known (from its record or its feed entry) runs while the
     gate is closed. It reads and writes that file by ID, so it cannot re-create anything at a stale path. A task that would *create* a

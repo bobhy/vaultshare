@@ -4,7 +4,7 @@ Turns the multi-client design into code. The design is everything tagged **(mult
 tagged items), `drive-api-design.md`, `db-design.md`, `bridge-ui-design.md`, and the **Multiple devices** and **Opening a file that is
 known to be out of date** sections of `functional spec.md`. Baseline code: commit `5aec36b`.
 
-**Status (2026-12-02): Phases 0–3 done. Phase 4a built and reviewed; awaiting your commit.**
+**Status (2026-12-02): Phases 0–4a done. Phase 4b built; awaiting review and commit.**
 
 ## Why a Rewrite and Not a Patch
 
@@ -152,7 +152,7 @@ write logs; **ask the user before giving the coordinator any other I/O**, naming
     `executeTask`), plus `loops_test.go` for live workers, the system-worker poll, pause/resume dispatch, and Stop/Start/Close.
   - Remediation: B2.13's wakeup race is obsolete; B2.14's `withPathLocks` defer nit is fixed; B2.1's timer reset is
     structurally fixed, its regression tests move to P4.5. B2.7, B2.10 and the rest of B2.13/B2.14 stay for 4b.
-- [ ] **4b also fixes these 4a review findings** (2026-12-02; old behavior that 4a moved unchanged):
+- [x] **4b also fixes these 4a review findings** (2026-12-02; old behavior that 4a moved unchanged):
   - Resume reports "re-created the Drive sync folder" when re-creating failed: `resetSyncScopeAndRelink` only logs the
     `ensureSyncRootID` error, so the missing flag is cleared and sync unpauses with no folder; settings changes and account resets hide
     the same failure (`syncroot.go`; also open as a B2.14 nit).
@@ -160,13 +160,32 @@ write logs; **ask the user before giving the coordinator any other I/O**, naming
     notifies only on a change (`coordinator.go`).
   - A Full Scan can be dispatched during a pending login check (`dispatchSystem` and `setLoops` test only paused and `needsLogin`, not
     `blocked()`); harmless today because `runFullScan` exits on any hold. Fix with the drain gate (P4.7).
-- [ ] **P4.4** `PriorityInteractive` lane above `PriorityHigh`, active file first; `SetOpenPaths` and the `openPaths` set.
-- [ ] **P4.5** Poll triggers with coalescing and minimum spacing; active, idle and hidden cadence; peer-active detection from stamps
+  - Done (2026-12-02): the Resume check (`TestResumeReportsFailedRecreate`) and the Full Scan hold. The login Notice is **not changed**:
+    the spec and bridge design surface a logged-out state through the status bar's **Log in** prompt, and the Notice is for a token
+    that stops working; a vault started without a token (never logged in, or logged out on purpose) gets no Notice by design.
+- [x] **P4.4** `PriorityInteractive` lane above `PriorityHigh`, active file first; `SetOpenPaths` and the `openPaths` set.
+- [x] **P4.5** Poll triggers with coalescing and minimum spacing; active, idle and hidden cadence; peer-active detection from stamps
   seen in the feed.
-- [ ] **P4.6** Page-by-page feed ingest; `pendingRemote` filled by the poller and by Full Scan, cleared on task completion; token
+- [x] **P4.6** Page-by-page feed ingest; `pendingRemote` filled by the poller and by Full Scan, cleared on task completion; token
   committed only for a completed drain.
-- [ ] **P4.7** Drain gate at start, login, resume and reconnect, with the exception for interactive tasks on a known Drive ID.
-- [ ] **P4.8** `start` returns before the first `changes.list` call.
+- [x] **P4.7** Drain gate at start, login, resume and reconnect, with the exception for interactive tasks on a known Drive ID.
+- [x] **P4.8** `start` returns before the first `changes.list` call.
+  - **4b done (2026-12-02)**, in five steps, each with tests:
+    - P4.6: `gdrive.ListChanges` returns one page per call (`ChangePage.NextPageToken`); the poll applies each page and grows one batch;
+      missing paths wait for the drain's end so the mass-deletion guard counts the whole drain; `pendingRemote` from feed and Full Scan
+      (`drivefeed_test.go`).
+    - P4.4: `PriorityInteractive` (a third value, so existing values don't change), active file first, `Engine.SetOpenPaths`; an open file
+      with a pending Drive change is promoted (`interactive_test.go`).
+    - P4.7/P4.8: the drain gate (closes at start with loops, login, Resume and going offline; opens on a completed drain; only an
+      interactive task on a known Drive ID passes); `Start` keeps only local work, the rest is the startup system job, then a drain and
+      one Full Scan; account checks share a lease (`gate_test.go`). The gate is on with loops, and in the harness (`drainGateInTests`).
+    - P4.5: triggers (open, active-file change, `RequestPoll`, `SetVisible`, before an upload after idle), 2 s spacing, active/idle/
+      hidden cadence with a 5-minute activity window, peer-active from other clients' stamps (`cadence_test.go`, virtual clock).
+    - B2.10: failing paths go to a retry set with backoff and no longer hold back the token; a rejected token is replaced.
+    - Also: `Close` now stops the vault-event goroutine (a leak), and a late `OnVaultEvent` returns instead of waiting forever.
+    - Full Scan is a resumable round-robin cycle over Drive folder IDs (decided 2026-12-02 for short sessions; replaces the randomized
+      order): the cursor `FullScanMeta.NextFolderID` is saved after each folder, and each session wraps to revisit earlier folders and
+      stops where it began (`fullscan_cycle_test.go`).
 
 **Exit (4a after P4.3, 4b after P4.8)**: `go test -race` clean with no engine mutex outside `Cache`, the log ring and metrics; the Phase 4 lines of the test list in `sync-engine-design.md` §6;
 remediation items B2.1, B2.7, B2.10, B2.13 and B2.14 each closed by a test or marked obsolete.
@@ -191,6 +210,9 @@ file, the remote file, an N-way merge (text only) or to defer; choosing a delete
   name collision (C13, treated as C4); external change (C14, log message naming the file and what changed). Rename onto an occupied
   path (C9) is handled as C4.
 - [ ] **P5.7** Missing merge base falls back to two-way (C12).
+- [ ] **P5.9a** Re-homed from remediation B2.14 (2026-12-02): `wouldBeMissing` should treat a Drive copy live at the path as not
+  missing; `holdMissingLocked` should re-check "still missing" under the lease; while the sync folder is trashed, a new note's failure
+  should be logged once as an expected hold (the batch no longer fails since B2.10).
 - [ ] **P5.8** Manual conflicts (C3, C6, C7, C16) offer local, remote, N-way merge (text) and defer; add any new
   `ConflictState.Kind` values this needs. C16 stays a conflict until the markers are gone. The rest keep today's behaviour.
 
@@ -215,8 +237,9 @@ conflict.
 
 ## Phase 7: TypeScript Shell (`src/`, `go/cmd/plugin/service.go`)
 
-- [ ] **P7.1** RPCs `requestPoll` and `setOpenPaths` in `service.go`, `src/wasm/bridge.ts` and `validators.ts`, with bridge tests.
-- [ ] **P7.2** `src/main.ts`: register visible, `online` and `active-leaf-change` triggers and `layout-change` → `setOpenPaths`, all
+- [ ] **P7.1** RPCs `requestPoll`, `setOpenPaths` and `setVisible` in `service.go`, `src/wasm/bridge.ts` and `validators.ts`, with bridge
+  tests. The Go side exists (`Engine.RequestPoll`, `SetOpenPaths`, `SetVisible`; 4b).
+- [ ] **P7.2** `src/main.ts`: register visible/hidden (`setVisible`), `online` and `active-leaf-change` triggers and `layout-change` → `setOpenPaths`, all
   through `this.register*`.
 - [ ] **P7.3** Settings: **Open file wait limit** under Advanced, in both the declarative definitions and the `display()` fallback.
 - [ ] **P7.4** For the conflict kinds and choices P5.8 adds: `ConflictItem`, `ReconcileView` and the status counts.
@@ -254,3 +277,8 @@ Review findings and ideas outside the current phase's scope.
     next touched (`coord_local.go`).
   - `finishJob` ignores a failed change-token commit; changes are then reprocessed with nothing logged. Log it (`engine.go`).
   - `GetConflictContent` previews a `.md` file with invalid UTF-8 as garbled text instead of treating it as binary (`api.go`).
+- Full Scan performance (re-homed from remediation B2.13, 2026-12-02): skip the marker audit for text files unchanged since the last
+  sync; make `Cache.PutFolders` update the path index incrementally instead of rebuilding it on every call.
+- **For Phase 7 (UI)**, added 2026-12-02: toolbar status icons. One shows a Full Scan is in progress (its round-robin cycle hasn't
+  come back to where this session started). Another shows the start-up catch-up is still running: the local changes diff and the
+  `changes.list` drain (the drain gate is closed). Go needs to report both states, for example as fields of `GlobalStatusEvent`.

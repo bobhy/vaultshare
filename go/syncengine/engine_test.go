@@ -75,8 +75,8 @@ func TestFileOpenSkipsDebounceAndResolvesImmediately(t *testing.T) {
 		t.Fatalf("OnVaultEvent(open): %v", err)
 	}
 	task := eng.takeJobIgnoringHoldsForTest()
-	if task == nil || task.Path != "note.md" || task.Priority != PriorityHigh || task.Source != "open" {
-		t.Fatalf("expected immediate PriorityHigh open task, got %+v", task)
+	if task == nil || task.Path != "note.md" || task.Priority != PriorityInteractive || task.Source != "open" {
+		t.Fatalf("expected immediate PriorityInteractive open task, got %+v", task)
 	}
 	eng.finishJob(ctx, task, nil)
 }
@@ -267,7 +267,10 @@ func TestRemoteDriveFolderTrashedOrRemoved(t *testing.T) {
 	}
 }
 
-func TestBatchGatedChangeTokenSkipsCommitOnTaskError(t *testing.T) {
+// TestFailingPathDoesNotHoldBackChangeToken covers remediation B2.10: a task
+// that fails no longer aborts its change batch. The token advances, and the path
+// goes to the retry set, where it is queued again after a backoff.
+func TestFailingPathDoesNotHoldBackChangeToken(t *testing.T) {
 	ctx := context.Background()
 	eng, _, d, _, _ := newTestEngine(t)
 	df := d.SeedFile(d.rootID, "broken.md", "remote text", 1_700_000_000_100, "rev-1")
@@ -294,8 +297,11 @@ func TestBatchGatedChangeTokenSkipsCommitOnTaskError(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected DownloadFile failure")
 	}
-	if got := eng.cache.ChangeToken().StartPageToken; got != "tok-1" {
-		t.Fatalf("changeToken must NOT advance when batch fails; got %q", got)
+	if got := eng.cache.ChangeToken().StartPageToken; got != "tok-2" {
+		t.Fatalf("changeToken must advance past a failing path; got %q", got)
+	}
+	if n := eng.retryAttemptsForTest("broken.md"); n != 1 {
+		t.Fatalf("expected broken.md in the retry set with 1 attempt, got %d", n)
 	}
 	eng.Stop()
 }

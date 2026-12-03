@@ -82,6 +82,8 @@ func (e *Engine) OnVaultEvent(ctx context.Context, ev settings.VaultEventPayload
 		return err
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-e.co.done:
+		return errEngineClosed
 	}
 }
 
@@ -112,7 +114,10 @@ func (e *Engine) processVaultEventOrdered(ctx context.Context, ev settings.Vault
 			return nil
 		}
 		e.cancelDebounce(relPath)
-		e.enqueue(relPath, PriorityHigh, "open", 0)
+		e.enqueue(relPath, PriorityInteractive, "open", 0)
+		// Fresh on focus: the user is about to edit; look for changes now.
+		e.noteActivity(activityLocal)
+		e.send(msgRequestPoll{})
 		return nil
 
 	case "rename":
@@ -167,6 +172,7 @@ func (e *Engine) processVaultEventOrdered(ctx context.Context, ev settings.Vault
 			return nil
 		}
 		e.scheduleDebouncedEnqueue(relPath, "modify")
+		e.noteActivity(activityLocal)
 		return nil
 
 	case "delete":
@@ -384,7 +390,8 @@ func (e *Engine) StartupLocalDiff(ctx context.Context) error {
 				if hashesMatch(v.Local.SHA256, v.Local.MD5, shaHex, md5Hex) {
 					matchedVanished[v.Path] = true
 					matchedNew[nf.Path] = true
-					_ = e.handleLocalFileRename(ctx, v.Path, nf.Path)
+					// Queued, not run here: Start must not wait on Drive.
+					e.enqueueAction(SyncTask{Kind: TaskLocalRename, OldPath: v.Path, Path: nf.Path, Source: "startup-rename", EnqueuedAt: e.now()})
 					break
 				}
 			}

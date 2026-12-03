@@ -146,10 +146,14 @@ func (h *harness) AddDevice(name string) *device {
 		Now:         func() time.Time { return time.UnixMilli(h.clockMs.Load()) },
 		WorkerCount: 1,
 	})
+	// Exercise the drain gate as a real start does: nothing but an interactive
+	// task on a known file runs until the first drain has been applied.
+	dev.eng.drainGateInTests = true
 	if err := dev.eng.Start(h.ctx, settings.DefaultSettings(), harnessVaultName, false); err != nil {
 		h.t.Fatalf("%s: Start: %v", name, err)
 	}
 	h.t.Cleanup(dev.eng.Stop)
+	h.Step(dev) // the first drain opens the gate
 	if err := dev.eng.runFullScan(h.ctx); err != nil {
 		h.t.Fatalf("%s: initial Full Scan: %v", name, err)
 	}

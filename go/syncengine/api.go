@@ -50,6 +50,16 @@ func (e *Engine) UpdateSettings(ctx context.Context, cfg settings.PluginSettings
 // SetRefreshToken stores an OAuth refresh token, clears NeedsLogin, initializes
 // the Drive sync root and cursor if missing, and triggers catch-up sync.
 func (e *Engine) SetRefreshToken(ctx context.Context, token string) error {
+	// One account check at a time: the heartbeat's retry must not lift or reset
+	// the hold while this login is being checked.
+	return e.withAccountCheck(ctx, func() error { return e.setRefreshTokenLocked(ctx, token) })
+}
+
+func (e *Engine) setRefreshTokenLocked(ctx context.Context, token string) error {
+	// A hold that existed before this login (an earlier check still outstanding)
+	// is restored if the token can't even be saved.
+	prevPending := e.cache.DriveAccount().CheckPending
+	prevLoginPending := e.holds().loginPending
 	// Record the outstanding account check before the token is saved, so an
 	// interrupted login can't leave a token that a later Start trusts unconfirmed.
 	if err := e.setAccountCheckPending(ctx, true); err != nil {
@@ -59,8 +69,8 @@ func (e *Engine) SetRefreshToken(ctx context.Context, token string) error {
 	// confirmed, so nothing syncs it against another account's baselines.
 	e.setLoginPending(true)
 	if err := e.auth.SetRefreshToken(ctx, token); err != nil {
-		e.setLoginPending(false)
-		_ = e.setAccountCheckPending(ctx, false)
+		e.setLoginPending(prevLoginPending)
+		_ = e.setAccountCheckPending(ctx, prevPending)
 		return err
 	}
 	e.setNeedsLogin(false)
@@ -105,7 +115,8 @@ func (e *Engine) SetRefreshToken(ctx context.Context, token string) error {
 	}
 
 	e.log(settings.LogInfo, "Google Drive authorization updated", "")
-	e.wakePoller()
+	// Pull before push: drain the feed before anything else syncs.
+	call(e, func(r chan ack) any { return msgCloseGate{reply: r} })
 	e.emitGlobalStatusIfChanged()
 	return nil
 }
@@ -145,9 +156,25 @@ func (e *Engine) Resume(ctx context.Context) error {
 		return err
 	}
 	e.log(settings.LogInfo, "Conflict resolution resumed", "")
-	e.wakePoller()
+	// Pull before push: changes made elsewhere while paused are applied first.
+	call(e, func(r chan ack) any { return msgCloseGate{reply: r} })
 	e.emitGlobalStatusIfChanged()
 	return nil
+}
+
+// SetOpenPaths tells the engine which files are open in a view and which one is
+// in the active editor (TypeScript sends it at start and on every layout change).
+// The active file's task is dispatched first, and an open file with a pending
+// Drive change is promoted to the interactive lane.
+func (e *Engine) SetOpenPaths(paths []string, active string) {
+	norm := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if np := normalizeRelPath(p); np != "" {
+			norm = append(norm, np)
+		}
+	}
+	active = normalizeRelPath(active)
+	call(e, func(r chan ack) any { return msgSetOpenPaths{paths: norm, active: active, reply: r} })
 }
 
 // TriggerFullScan initiates a Full Scan synchronously (when background loops are

@@ -1,0 +1,153 @@
+package syncengine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"vaultshare/go/syncstate"
+)
+
+// storedToken returns the change token dev has committed.
+func storedToken(dev *device) string {
+	return dev.eng.cache.ChangeToken().StartPageToken
+}
+
+// TestFeedAppliedPageByPage covers rewrite plan P4.6: a path on the first page
+// is queued, and known as a pending remote change, before the next page is even
+// requested; the drain's token is committed only after every task of the batch
+// has finished.
+func TestFeedAppliedPageByPage(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, "A", "B")
+	a, b := h.Device("A"), h.Device("B")
+	for i := range 3 {
+		h.Edit(a, fmt.Sprintf("n%d.md", i), fmt.Sprintf("note %d\n", i))
+	}
+	h.Step(a)
+	h.drive.feedPageSize = 1
+
+	before := storedToken(b)
+	var queuedBeforeLastPage []string
+	pages := 0
+	h.drive.beforeListChanges = func(string) error {
+		pages++
+		if pages == 3 {
+			for i := range 3 {
+				p := fmt.Sprintf("n%d.md", i)
+				if b.eng.isQueuedForTest(p) && b.eng.isPendingRemote(p) {
+					queuedBeforeLastPage = append(queuedBeforeLastPage, p)
+				}
+			}
+		}
+		return nil
+	}
+	if err := b.eng.pollDriveChangesOnce(ctx); err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+	h.drive.beforeListChanges = nil
+	if pages < 3 {
+		t.Fatalf("expected the drain to take several pages, got %d", pages)
+	}
+	if len(queuedBeforeLastPage) < 2 {
+		t.Fatalf("paths from earlier pages were not queued and pending before the last page: %v", queuedBeforeLastPage)
+	}
+	if got := storedToken(b); got != before {
+		t.Fatalf("token committed (%s -> %s) before the batch's tasks ran", before, got)
+	}
+	h.drain(b)
+	if got := storedToken(b); got == before {
+		t.Fatalf("token not committed after every task of the drain finished")
+	}
+	for i := range 3 {
+		if b.eng.isPendingRemote(fmt.Sprintf("n%d.md", i)) {
+			t.Fatalf("n%d.md still pending after its task ran", i)
+		}
+	}
+	h.drive.feedPageSize = 0
+	h.AssertConverged("note 0", "note 1", "note 2")
+}
+
+// TestFeedFailedPageKeepsToken: a drain that fails part-way never commits its
+// token, even after the tasks from its earlier pages finish, so the next poll
+// replays the whole range.
+func TestFeedFailedPageKeepsToken(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, "A", "B")
+	a, b := h.Device("A"), h.Device("B")
+	for i := range 3 {
+		h.Edit(a, fmt.Sprintf("n%d.md", i), fmt.Sprintf("note %d\n", i))
+	}
+	h.Step(a)
+	h.drive.feedPageSize = 1
+
+	before := storedToken(b)
+	pages := 0
+	h.drive.beforeListChanges = func(string) error {
+		pages++
+		if pages == 2 {
+			return errors.New("injected changes.list failure")
+		}
+		return nil
+	}
+	if err := b.eng.pollDriveChangesOnce(ctx); err == nil {
+		t.Fatalf("expected the injected failure")
+	}
+	h.drive.beforeListChanges = nil
+	h.drain(b)
+	if got := storedToken(b); got != before {
+		t.Fatalf("token committed (%s -> %s) for a drain that failed part-way", before, got)
+	}
+	h.drive.feedPageSize = 0
+	h.AssertConverged("note 0", "note 1", "note 2")
+}
+
+// TestFeedMassMissingGuardCountsWholeDrain: missing files spread over several
+// pages are counted together, so the guard trips although no single page holds
+// more than its threshold.
+func TestFeedMassMissingGuardCountsWholeDrain(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, "A")
+	a := h.Device("A")
+	n := massMissingThreshold + 5
+	for i := range n {
+		h.Edit(a, fmt.Sprintf("m%02d.md", i), fmt.Sprintf("m %d\n", i))
+	}
+	h.Settle()
+
+	h.drive.feedPageSize = 10
+	for i := range n {
+		h.drive.PurgeFile(h.drive.fileNamed(t, fmt.Sprintf("m%02d.md", i)).ID)
+	}
+	if err := a.eng.pollDriveChangesOnce(ctx); err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+	if !a.eng.IsPaused() {
+		t.Fatalf("the guard did not trip for %d missing files spread over pages of 10", n)
+	}
+	if got := len(a.eng.ListConflicts()); got != n {
+		t.Fatalf("expected %d files held as missing, got %d", n, got)
+	}
+}
+
+// TestRejectedTokenStartsOver covers B2.10: when Drive rejects the stored change
+// token, the poll replaces it with a fresh one instead of failing every cycle.
+func TestRejectedTokenStartsOver(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, "A")
+	a := h.Device("A")
+	if err := a.eng.cache.PutChangeToken(ctx, syncstate.ChangeTokenMeta{StartPageToken: "expired-token"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.eng.pollDriveChangesOnce(ctx); err != nil {
+		t.Fatalf("poll with a rejected token should recover, got %v", err)
+	}
+	if got := storedToken(a); !strings.HasPrefix(got, feedTokenPrefix) {
+		t.Fatalf("token not replaced: %q", got)
+	}
+	if err := a.eng.pollDriveChangesOnce(ctx); err != nil {
+		t.Fatalf("poll after recovery: %v", err)
+	}
+}

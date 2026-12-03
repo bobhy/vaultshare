@@ -390,6 +390,7 @@ func (e *Engine) pushNewLocalFile(
 	data []byte,
 	shaHex, md5Hex string,
 ) error {
+	e.noteActivity(activityUpload)
 	// Ask Drive each time rather than trust a cached flag: a file created inside a
 	// trashed sync folder is itself trashed, and the next resolve would then
 	// delete the local copy. A missing folder pauses sync instead.
@@ -437,6 +438,7 @@ func (e *Engine) pushExistingLocalFile(
 	data []byte,
 	shaHex, md5Hex string,
 ) (pushed bool, err error) {
+	e.noteActivity(activityUpload)
 	if expectedHeadRev != "" {
 		meta, found, metaErr := e.drive.GetFileMeta(ctx, driveFileID)
 		if metaErr != nil {

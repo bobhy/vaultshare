@@ -126,6 +126,12 @@ func (e *Engine) recreateSyncRootIfMissing(ctx context.Context) error {
 		e.setSyncRootMissing(true, false)
 		return err
 	}
+	// The reset only logs a failure to create the folder; check it worked before
+	// reporting success and unpausing.
+	if e.cache.SyncRoot().RootFolderID == "" || !e.holds().syncRootVerified {
+		e.setSyncRootMissing(true, false)
+		return errors.New("couldn't create the VaultShare folder in Google Drive; sync stays paused, try Resume sync again")
+	}
 	e.log(settings.LogInfo, "Re-created the Drive sync root folder and started fresh", name)
 	e.notice(fmt.Sprintf(syncRootRecreatedNoticeFormat, name))
 	return nil
@@ -177,6 +183,10 @@ func (e *Engine) resetSyncScopeAndRelink(ctx context.Context) error {
 	if err := e.cache.ResetSyncScope(ctx); err != nil {
 		return err
 	}
+	// The old folder's state doesn't carry over to the new scope.
+	e.setSyncRootMissing(false, false)
+	e.setSyncRootTrashed(false)
+	e.setSyncRootVerified(false)
 	if !e.NeedsLogin() {
 		if _, err := e.ensureSyncRootID(ctx); err != nil {
 			e.handleIOError(err, "EnsureSyncRoot")
@@ -210,7 +220,13 @@ func (e *Engine) retryAccountCheck(ctx context.Context) {
 	if !e.holds().loginPending || e.NeedsLogin() {
 		return
 	}
-	if err := e.syncDriveAccount(ctx, func() error { return e.resetSyncScopeAndRelink(ctx) }); err != nil {
+	err := e.withAccountCheck(ctx, func() error {
+		if !e.holds().loginPending {
+			return nil // a login confirmed the account meanwhile
+		}
+		return e.syncDriveAccount(ctx, func() error { return e.resetSyncScopeAndRelink(ctx) })
+	})
+	if err != nil {
 		e.handleIOError(err, "Drive account check")
 		if errors.Is(err, errAccountResetFailed) {
 			e.setNeedsLogin(true)

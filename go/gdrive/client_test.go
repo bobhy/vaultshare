@@ -189,12 +189,19 @@ func TestResumableUploadAndChangesPaging(t *testing.T) {
 		t.Fatalf("GetStartPageToken = (%q, %v), want (start-42, nil)", tok, err)
 	}
 
-	changes, err := client.ListChanges(ctx, "p1")
+	first, err := client.ListChanges(ctx, "p1")
 	if err != nil {
-		t.Fatalf("ListChanges: %v", err)
+		t.Fatalf("ListChanges p1: %v", err)
 	}
-	if changes.NewStartPageToken != "p3" || len(changes.Changes) != 2 || !changes.Changes[1].Removed {
-		t.Fatalf("unexpected changes: %+v", changes)
+	if first.NextPageToken != "p2" || first.NewStartPageToken != "" || len(first.Changes) != 1 {
+		t.Fatalf("first page = %+v, want one change and NextPageToken p2", first)
+	}
+	last, err := client.ListChanges(ctx, first.NextPageToken)
+	if err != nil {
+		t.Fatalf("ListChanges p2: %v", err)
+	}
+	if last.NextPageToken != "" || last.NewStartPageToken != "p3" || len(last.Changes) != 1 || !last.Changes[0].Removed {
+		t.Fatalf("last page = %+v, want the removed change and NewStartPageToken p3", last)
 	}
 }
 

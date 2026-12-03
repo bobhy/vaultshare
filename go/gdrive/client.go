@@ -148,7 +148,11 @@ type ChangeItem struct {
 
 // ChangePage holds all changes gathered across one changes.list poll cycle.
 type ChangePage struct {
-	Changes           []ChangeItem
+	Changes []ChangeItem
+	// NextPageToken is set when more pages follow; pass it to the next ListChanges.
+	NextPageToken string
+	// NewStartPageToken is set on the last page: the token to persist once the
+	// whole drain has been applied.
 	NewStartPageToken string
 }
 
@@ -610,40 +614,30 @@ type driveChangesResponse struct {
 	Changes           []ChangeItem `json:"changes"`
 }
 
-// ListChanges fetches all pages of Drive changes starting from pageToken.
+// ListChanges fetches one page of Drive changes starting at pageToken. The
+// caller follows NextPageToken until a page carries NewStartPageToken, so each
+// page can be applied as it arrives.
 func (c *Client) ListChanges(ctx context.Context, pageToken string) (ChangePage, error) {
-	fields := "nextPageToken,newStartPageToken,changes(fileId,removed,file(" + fileFields + "))"
-	var out ChangePage
-	curToken := pageToken
+	q := url.Values{}
+	q.Set("pageToken", pageToken)
+	q.Set("includeRemoved", "true")
+	q.Set("spaces", "drive")
+	q.Set("pageSize", "1000")
+	q.Set("fields", "nextPageToken,newStartPageToken,changes(fileId,removed,file("+fileFields+"))")
 
-	for {
-		q := url.Values{}
-		q.Set("pageToken", curToken)
-		q.Set("includeRemoved", "true")
-		q.Set("spaces", "drive")
-		q.Set("pageSize", "1000")
-		q.Set("fields", fields)
-
-		reqURL := fmt.Sprintf("%s/changes?%s", c.apiBase, q.Encode())
-		status, body, err := c.doAuthenticated(ctx, http.MethodGet, reqURL, nil, nil)
-		if err != nil {
-			return ChangePage{}, err
-		}
-		if err := checkStatus(status, body); err != nil {
-			return ChangePage{}, err
-		}
-		var page driveChangesResponse
-		if err := json.Unmarshal(body, &page); err != nil {
-			return ChangePage{}, fmt.Errorf("parse changes.list: %w", err)
-		}
-		out.Changes = append(out.Changes, page.Changes...)
-		if page.NextPageToken == "" {
-			out.NewStartPageToken = page.NewStartPageToken
-			break
-		}
-		curToken = page.NextPageToken
+	reqURL := fmt.Sprintf("%s/changes?%s", c.apiBase, q.Encode())
+	status, body, err := c.doAuthenticated(ctx, http.MethodGet, reqURL, nil, nil)
+	if err != nil {
+		return ChangePage{}, err
 	}
-	return out, nil
+	if err := checkStatus(status, body); err != nil {
+		return ChangePage{}, err
+	}
+	var page driveChangesResponse
+	if err := json.Unmarshal(body, &page); err != nil {
+		return ChangePage{}, fmt.Errorf("parse changes.list: %w", err)
+	}
+	return ChangePage{Changes: page.Changes, NextPageToken: page.NextPageToken, NewStartPageToken: page.NewStartPageToken}, nil
 }
 
 func (c *Client) createFolder(ctx context.Context, parentID, name string) (DriveFile, error) {

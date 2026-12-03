@@ -1,0 +1,175 @@
+package syncengine
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"vaultshare/go/settings"
+	"vaultshare/go/syncstate"
+)
+
+// TestDrainGateAdmitsOnlyKnownInteractiveTasks covers rewrite plan P4.7: after
+// Resume the gate is closed until a drain is applied; meanwhile only an
+// interactive task on a file whose Drive ID is known runs. A create waits, even
+// when interactive, and so does ordinary High work.
+func TestDrainGateAdmitsOnlyKnownInteractiveTasks(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, "B")
+	b := h.Device("B")
+	h.Edit(b, "known.md", "v1\n")
+	h.Settle()
+
+	if err := b.eng.Pause(ctx); err != nil {
+		t.Fatalf("Pause: %v", err)
+	}
+	if err := b.eng.Resume(ctx); err != nil { // closes the gate
+		t.Fatalf("Resume: %v", err)
+	}
+	h.Edit(b, "known.md", "v2\n")
+	h.Edit(b, "new.md", "fresh\n")
+	b.eng.FlushDebounces()
+	for _, p := range []string{"known.md", "new.md"} {
+		if err := b.eng.OnVaultEvent(ctx, settings.VaultEventPayload{Kind: "open", Path: p}); err != nil {
+			t.Fatalf("open %s: %v", p, err)
+		}
+	}
+
+	task := b.eng.tryTakeJob()
+	if task == nil || task.Path != "known.md" || task.Priority != PriorityInteractive {
+		t.Fatalf("gate closed: want only the known file's interactive task, got %+v", task)
+	}
+	b.eng.finishJob(ctx, task, b.eng.executeTask(ctx, task))
+	if extra := b.eng.tryTakeJob(); extra != nil {
+		t.Fatalf("gate closed: %s (%v) ran before the drain; a create must wait", extra.Path, extra.Priority)
+	}
+	if _, dup := h.drive.LiveTree(); len(dup) != 0 {
+		t.Fatalf("duplicates: %v", dup)
+	}
+	if files, _ := h.drive.LiveTree(); files["new.md"] != "" {
+		t.Fatalf("new.md was created while the gate was closed")
+	}
+
+	h.Step(b) // the drain opens the gate; the rest runs
+	h.AssertConverged("v2", "fresh")
+}
+
+// TestStartReturnsBeforeDriveCalls covers P4.8: with loops, Start returns while
+// the account check is still blocked, and changes.list is called only later, by
+// the startup job.
+func TestStartReturnsBeforeDriveCalls(t *testing.T) {
+	eng, _, d, _, _ := newTestEngine(t)
+	t.Cleanup(eng.Close)
+	release := make(chan struct{})
+	listed := make(chan struct{}, 1)
+	d.onAccountID = func() { <-release }
+	d.beforeListChanges = func(string) error {
+		select {
+		case listed <- struct{}{}:
+		default:
+		}
+		return nil
+	}
+
+	started := make(chan error, 1)
+	go func() { started <- eng.Start(context.Background(), settings.DefaultSettings(), "MyVault", true) }()
+	select {
+	case err := <-started:
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+	case <-time.After(loopWait):
+		close(release)
+		t.Fatalf("Start waited on the Google account check")
+	}
+	select {
+	case <-listed:
+		t.Fatalf("changes.list was called before the account check finished")
+	default:
+	}
+	close(release)
+	select {
+	case <-listed:
+	case <-time.After(loopWait):
+		t.Fatalf("the startup job never drained the feed")
+	}
+}
+
+// TestStartupOfflineRenameIsQueued covers B2.7: a rename made while Obsidian
+// was closed is found by the startup diff and queued as an action, not mirrored
+// to Drive inside Start.
+func TestStartupOfflineRenameIsQueued(t *testing.T) {
+	ctx := context.Background()
+	eng, v, d, _ := startedEngine(t, settings.DefaultSettings())
+	df := syncedNote(t, eng, v, d, d.rootID, "a.md", "content")
+	if err := v.Rename(ctx, "a.md", "b.md"); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.StartupLocalDiff(ctx); err != nil {
+		t.Fatalf("StartupLocalDiff: %v", err)
+	}
+	if name := d.nodes[df.ID].file.Name; name != "a.md" {
+		t.Fatalf("the startup diff renamed the Drive file itself (%s)", name)
+	}
+	drainQueueForTest(t, ctx, eng)
+	if name := d.nodes[df.ID].file.Name; name != "b.md" {
+		t.Fatalf("the queued rename didn't reach Drive: %s", name)
+	}
+}
+
+// TestLoginSaveFailureKeepsEarlierHold covers B2.14: a login whose token can't
+// be saved restores an account-check hold that existed before it, instead of
+// clearing it and letting an unconfirmed token sync.
+func TestLoginSaveFailureKeepsEarlierHold(t *testing.T) {
+	ctx := context.Background()
+	store := syncstate.NewMemoryStore()
+	if err := store.PutMeta(ctx, syncstate.MetaKeyDriveAccount, syncstate.DriveAccountMeta{PermissionID: "acct-1", CheckPending: true}); err != nil {
+		t.Fatal(err)
+	}
+	eng, _, d, a, _ := newTestEngineWithStore(t, store)
+	d.accountErr = errors.New("about.get: 503") // the start can't confirm the account
+	if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", false); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if !eng.syncBlocked() {
+		t.Fatalf("setup: expected sync held for the unconfirmed account")
+	}
+	a.setErr = errors.New("secret storage unavailable")
+	if err := eng.SetRefreshToken(ctx, "tok-2"); err == nil {
+		t.Fatalf("expected the failed save to fail the login")
+	}
+	if !eng.syncBlocked() || !eng.cache.DriveAccount().CheckPending {
+		t.Fatalf("the earlier hold was lifted (blocked=%v, pending=%v)", eng.syncBlocked(), eng.cache.DriveAccount().CheckPending)
+	}
+}
+
+// TestResumeReportsFailedRecreate: when Resume can't re-create a missing sync
+// folder, it says so and stays paused, instead of announcing a new folder.
+func TestResumeReportsFailedRecreate(t *testing.T) {
+	ctx := context.Background()
+	eng, _, d, sink := startedEngine(t, settings.DefaultSettings())
+	d.mu.Lock()
+	delete(d.nodes, d.rootID)
+	d.ensureSyncRootErr = errors.New("files.create: 500")
+	d.mu.Unlock()
+	_ = eng.handleSyncRootMissing(ctx)
+	if !eng.IsPaused() {
+		t.Fatalf("setup: expected the missing root to pause sync")
+	}
+
+	if err := eng.Resume(ctx); err == nil {
+		t.Fatalf("Resume reported success although the folder couldn't be created")
+	}
+	if !eng.IsPaused() || !eng.holds().syncRootMissing {
+		t.Fatalf("expected to stay paused with the root still missing")
+	}
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	for _, n := range sink.notices {
+		if strings.Contains(n, "created a new") {
+			t.Fatalf("announced a new folder: %q", n)
+		}
+	}
+}

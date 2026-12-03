@@ -178,6 +178,9 @@ type FullScanMeta struct {
 	Initialized       bool  `json:"initialized"`
 	LastStartedAtMs   int64 `json:"lastStartedAtMs"`
 	LastCompletedAtMs int64 `json:"lastCompletedAtMs"`
+	// NextFolderID is where the round-robin cycle over Drive folder IDs resumes:
+	// the folder after the last one scanned. Empty starts at the lowest ID.
+	NextFolderID string `json:"nextFolderId,omitempty"`
 }
 
 // Snapshot holds all persisted rows loaded at startup from the 3 object stores.

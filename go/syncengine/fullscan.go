@@ -3,9 +3,9 @@ package syncengine
 import (
 	"context"
 	"fmt"
-	"math/rand/v2"
 	"slices"
 	"sort"
+	"strings"
 
 	"vaultshare/go/gdrive"
 	"vaultshare/go/merge"
@@ -18,9 +18,17 @@ type scanFolderItem struct {
 	relDir   string
 }
 
-// runFullScan walks the entire Drive sync root and local vault paths in randomized
-// order on the system worker (so never concurrently with a poll), refreshes
-// FolderRecords, and enqueues diverged or unknown paths at PriorityBulk.
+// runFullScan is a discovery pass over the whole Drive sync root and the local
+// vault, run on the system worker (so never concurrently with a poll). It
+// refreshes FolderRecords and enqueues diverged or unknown paths at PriorityBulk.
+//
+// It is a round-robin cycle over every known Drive folder ID, sorted by ID: it
+// starts at the folder the last session stopped before (FullScanMeta.NextFolderID),
+// records progress after each folder, wraps from the end of the list to the
+// start, and stops once it is back where this session started. A short session
+// therefore continues the cycle instead of starting over, and folders finished
+// in an earlier session are visited again, since they may have changed since.
+// Folders discovered during the cycle are added to it.
 //
 // Full Scan is strictly a discovery pass: it never emits unlocked per-file state
 // discrepancy warnings; resolvePath (holding the exclusive per-path lock with
@@ -52,7 +60,7 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 	meta := e.cache.FullScan()
 	meta.LastStartedAtMs = e.now().UnixMilli()
 	_ = e.cache.PutFullScan(ctx, meta)
-	e.log(settings.LogInfo, "Full Scan started", "")
+	e.log(settings.LogInfo, "Full Scan started", meta.NextFolderID)
 	e.emitGlobalStatusIfChanged()
 
 	stats, err := e.vault.ListAllStats(ctx)
@@ -64,6 +72,7 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 	// Track only path presence so local-only files absent on Drive are discovered
 	// without keeping a stale Go-side copy of LocalStat metadata.
 	localPaths := make(map[string]bool, len(stats))
+	localByDir := make(map[string][]string)
 	for _, st := range stats {
 		if st.IsFolder {
 			continue
@@ -73,17 +82,30 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 			continue
 		}
 		localPaths[p] = true
+		dir, _ := splitParentAndName(p)
+		localByDir[dir] = append(localByDir[dir], p)
 	}
 
 	totalEstimate := len(localPaths)
 	scanned := 0
 	e.metrics.UpdateFullScan(scanned, totalEstimate, e.now())
 
+	order, queue := e.scanCycle(rootID, meta.NextFolderID, cfgDir)
+	inQueue := make(map[string]bool, len(queue))
+	for _, it := range queue {
+		inQueue[it.folderID] = true
+	}
+	// foldersAt counts the folders at each path still to visit this session, so a
+	// directory's local-only check runs once all its (duplicate) folders were seen.
+	foldersAt := make(map[string]int)
+	for _, it := range queue {
+		foldersAt[it.relDir]++
+	}
+
 	seenDrivePaths := make(map[string]bool, len(localPaths))
-	stack := []scanFolderItem{{folderID: rootID, relDir: ""}}
-	visitedFolders := make(map[string]bool)
-	// Synced files found gone locally are held back until the walk ends so the
-	// mass-deletion guard can count them. If the walk stops early, they're queued
+	var localOnly []string
+	// Synced files found gone locally are held back until the cycle ends so the
+	// mass-deletion guard can count them. If the cycle stops early, they're queued
 	// anyway (individually; each resolves as a trusted trash or a missing file).
 	var goneLocally []string
 	goneLocallyQueued := false
@@ -95,7 +117,7 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 		}
 	}()
 
-	for len(stack) > 0 {
+	for len(queue) > 0 {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -103,38 +125,47 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 			e.log(settings.LogInfo, "Full Scan paused before completion", "")
 			return nil
 		}
-
-		cur := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if visitedFolders[cur.folderID] {
-			continue
-		}
-		visitedFolders[cur.folderID] = true
+		cur := queue[0]
+		queue = queue[1:]
 
 		childFolders, childFiles, err := e.drive.ListChildren(ctx, cur.folderID)
-		if err != nil {
+		switch {
+		case gdrive.IsNotFound(err):
+			_ = e.cache.DeleteFolder(ctx, cur.folderID) // gone from Drive: forget it
+		case err != nil:
 			e.handleIOError(err, "FullScan ListChildren "+cur.relDir)
-			return err
+			return err // the cycle resumes at this folder next time
+		default:
+			found, err := e.processScanFolders(ctx, cur, childFolders, cfgDir)
+			if err != nil {
+				return err
+			}
+			for _, it := range found {
+				if !inQueue[it.folderID] {
+					inQueue[it.folderID] = true
+					foldersAt[it.relDir]++
+					queue = append(queue, it)
+				}
+			}
+			e.processScanFiles(ctx, cur, childFiles, cfgDir, localPaths, seenDrivePaths, &goneLocally, &scanned, &totalEstimate)
 		}
 
-		if err := e.processScanFolders(ctx, cur, childFolders, cfgDir, &stack); err != nil {
-			return err
+		if foldersAt[cur.relDir]--; foldersAt[cur.relDir] == 0 {
+			localOnly = append(localOnly, e.localOnlyIn(cur.relDir, localByDir, seenDrivePaths)...)
 		}
-
-		e.processScanFiles(ctx, cur, childFiles, cfgDir, localPaths, seenDrivePaths, &goneLocally, &scanned, &totalEstimate)
+		meta = e.cache.FullScan()
+		meta.NextFolderID = nextInCycle(order, cur.folderID)
+		_ = e.cache.PutFullScan(ctx, meta)
 		e.metrics.UpdateFullScan(scanned, totalEstimate, e.now())
 	}
 
-	// Enqueue local-only files absent on Drive and orphan DB records.
-	localOnly := make([]string, 0)
-	for relPath := range localPaths {
-		if !seenDrivePaths[relPath] {
-			localOnly = append(localOnly, relPath)
+	// Local files in directories with no Drive folder at all were in no listing.
+	for dir, paths := range localByDir {
+		if dir != "" && len(e.cache.GetFoldersByPath(dir)) == 0 {
+			localOnly = append(localOnly, paths...)
 		}
 	}
-	rand.Shuffle(len(localOnly), func(i, j int) {
-		localOnly[i], localOnly[j] = localOnly[j], localOnly[i]
-	})
+	slices.Sort(localOnly)
 
 	// Synced files gone on either side go past the mass-deletion guard before any
 	// is dispatched.
@@ -174,6 +205,7 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 		e.metrics.UpdateFullScan(scanned, max(totalEstimate, scanned), e.now())
 	}
 
+	// Records found neither on Drive nor locally (the cycle saw every folder).
 	for _, rec := range e.cache.ListFiles() {
 		if !seenDrivePaths[rec.Path] && !localPaths[rec.Path] && !e.isPathBusy(rec.Path) {
 			e.enqueue(rec.Path, PriorityBulk, "fullscan", 0)
@@ -190,13 +222,71 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 	return nil
 }
 
+// scanCycle returns every known in-scope Drive folder (the sync root and its
+// cached FolderRecords) sorted by ID, and the same list rotated to start at the
+// first folder whose ID is not less than next: the folder this session resumes
+// at (a folder gone since is simply passed over).
+func (e *Engine) scanCycle(rootID, next, cfgDir string) (order []string, queue []scanFolderItem) {
+	items := []scanFolderItem{{folderID: rootID, relDir: ""}}
+	for _, f := range e.cache.ListFolders() {
+		if f.Trashed || f.DriveFolderID == rootID || f.Path == "" || isExcludedPath(f.Path, cfgDir) {
+			continue
+		}
+		items = append(items, scanFolderItem{folderID: f.DriveFolderID, relDir: f.Path})
+	}
+	slices.SortFunc(items, func(a, b scanFolderItem) int { return strings.Compare(a.folderID, b.folderID) })
+	items = slices.CompactFunc(items, func(a, b scanFolderItem) bool { return a.folderID == b.folderID })
+	start := 0
+	if next != "" {
+		start, _ = slices.BinarySearchFunc(items, next, func(it scanFolderItem, id string) int { return strings.Compare(it.folderID, id) })
+		if start == len(items) {
+			start = 0
+		}
+	}
+	order = make([]string, len(items))
+	for i, it := range items {
+		order[i] = it.folderID
+	}
+	return order, append(slices.Clone(items[start:]), items[:start]...)
+}
+
+// nextInCycle is the folder after id in the sorted cycle order, wrapping to the
+// first; a folder discovered this session (not in order) resumes at the next
+// known ID after it.
+func nextInCycle(order []string, id string) string {
+	if len(order) == 0 {
+		return ""
+	}
+	i, found := slices.BinarySearch(order, id)
+	if found {
+		i++
+	}
+	if i >= len(order) {
+		i = 0
+	}
+	return order[i]
+}
+
+// localOnlyIn returns the local files directly in dir that no Drive listing of
+// dir showed.
+func (e *Engine) localOnlyIn(dir string, localByDir map[string][]string, seen map[string]bool) []string {
+	var out []string
+	for _, p := range localByDir[dir] {
+		if !seen[p] {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// processScanFolders records the subfolders of cur (the canonical one of each
+// same-named group in the cache) and returns every one of them to visit.
 func (e *Engine) processScanFolders(
 	ctx context.Context,
 	cur scanFolderItem,
 	childFolders []gdrive.DriveFile,
 	cfgDir string,
-	stack *[]scanFolderItem,
-) error {
+) ([]scanFolderItem, error) {
 	byName := make(map[string][]gdrive.DriveFile, len(childFolders))
 	for _, fld := range childFolders {
 		if fld.Trashed {
@@ -239,15 +329,10 @@ func (e *Engine) processScanFolders(
 	}
 	if len(folderRecs) > 0 {
 		if err := e.cache.PutFolders(ctx, folderRecs); err != nil {
-			return err
+			return nil, err
 		}
 	}
-
-	rand.Shuffle(len(next), func(i, j int) {
-		next[i], next[j] = next[j], next[i]
-	})
-	*stack = append(*stack, next...)
-	return nil
+	return next, nil
 }
 
 func (e *Engine) processScanFiles(
@@ -280,10 +365,6 @@ func (e *Engine) processScanFiles(
 		}
 		byPath[relPath] = append(byPath[relPath], f)
 	}
-
-	rand.Shuffle(len(paths), func(i, j int) {
-		paths[i], paths[j] = paths[j], paths[i]
-	})
 
 	for _, relPath := range paths {
 		group := byPath[relPath]
@@ -323,8 +404,24 @@ func (e *Engine) processScanFiles(
 			}
 		}
 
-		e.enqueue(relPath, PriorityBulk, "fullscan", 0)
+		if driveDiffersFromBaseline(group, rec, hasRec) {
+			e.enqueueRemote(relPath, PriorityBulk, "fullscan")
+		} else {
+			e.enqueue(relPath, PriorityBulk, "fullscan", 0)
+		}
 	}
+}
+
+// driveDiffersFromBaseline reports whether the Drive side of a path (group, its
+// live Drive files) differs from the synced baseline: a file with no baseline, a
+// duplicate, or a different file or head revision. Such a path goes into
+// pendingRemote.
+func driveDiffersFromBaseline(group []gdrive.DriveFile, rec syncstate.FileRecord, hasRec bool) bool {
+	if !hasRec || rec.LastSynced == nil || len(group) != 1 {
+		return true
+	}
+	df := group[0]
+	return df.ID != rec.LastSynced.DriveFileID || df.HeadRevisionID != rec.LastSynced.LastSyncedRevisionID
 }
 
 // auditUnflaggedConflictMarkers checks an otherwise clean text file during Full

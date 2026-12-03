@@ -10,11 +10,27 @@ import (
 type Priority int
 
 const (
-	// PriorityHigh preempts PriorityBulk for live edits, file-open, and Drive changes.
+	// PriorityHigh preempts PriorityBulk for live edits and Drive changes.
 	PriorityHigh Priority = iota
 	// PriorityBulk is used for Full Scan discovery and audits.
 	PriorityBulk
+	// PriorityInteractive preempts PriorityHigh: the file the user is looking at
+	// (an open event, or an open file with a pending Drive change). The active
+	// file is popped first.
+	PriorityInteractive
 )
+
+// rank orders priorities for dispatch: lower runs first.
+func (p Priority) rank() int {
+	switch p {
+	case PriorityInteractive:
+		return 0
+	case PriorityHigh:
+		return 1
+	default:
+		return 2
+	}
+}
 
 // TaskKind identifies the operation a worker executes for a queued SyncTask.
 type TaskKind int
@@ -57,11 +73,14 @@ func (t *SyncTask) lockPaths() []string {
 // queued-only path deduplication for TaskSync, and active in-flight guards. It is
 // plain data owned by the coordinator goroutine, so it has no lock.
 type workQueue struct {
-	actionLane []*SyncTask
-	highLane   []string
-	bulkLane   []string
-	queued     map[string]*SyncTask
-	inFlight   map[string]*SyncTask
+	actionLane      []*SyncTask
+	interactiveLane []string
+	highLane        []string
+	bulkLane        []string
+	// active is the file in the active editor; the interactive lane pops it first.
+	active   string
+	queued   map[string]*SyncTask
+	inFlight map[string]*SyncTask
 	// busy, when set, reports paths that may not be dispatched although no task
 	// of this queue runs them (held by another lease, or awaited by one).
 	busy func(path string) bool
@@ -86,12 +105,12 @@ func (q *workQueue) unavailable(path string) bool {
 // In-flight paths are not in queued, so new events arriving mid-execution queue once.
 func (q *workQueue) Enqueue(path string, pri Priority, source string, now time.Time, batchID uint64) {
 	if existing, ok := q.queued[path]; ok {
-		if pri == PriorityHigh && existing.Priority == PriorityBulk {
-			existing.Priority = PriorityHigh
+		if pri.rank() < existing.Priority.rank() {
+			*q.lane(existing.Priority) = removePath(*q.lane(existing.Priority), path)
+			existing.Priority = pri
 			existing.Source = source
 			existing.EnqueuedAt = now
-			q.bulkLane = removePath(q.bulkLane, path)
-			q.highLane = append(q.highLane, path)
+			*q.lane(pri) = append(*q.lane(pri), path)
 		}
 		if batchID != 0 && !slices.Contains(existing.BatchIDs, batchID) {
 			existing.BatchIDs = append(existing.BatchIDs, batchID)
@@ -110,16 +129,34 @@ func (q *workQueue) Enqueue(path string, pri Priority, source string, now time.T
 		task.BatchIDs = []uint64{batchID}
 	}
 	q.queued[path] = task
-	if pri == PriorityHigh {
-		q.highLane = append(q.highLane, path)
-	} else {
-		q.bulkLane = append(q.bulkLane, path)
+	*q.lane(pri) = append(*q.lane(pri), path)
+}
+
+// lane returns the lane that holds tasks of priority pri.
+func (q *workQueue) lane(pri Priority) *[]string {
+	switch pri {
+	case PriorityInteractive:
+		return &q.interactiveLane
+	case PriorityHigh:
+		return &q.highLane
+	default:
+		return &q.bulkLane
 	}
 }
 
 // EnqueueAction appends an ordered High-priority filesystem action (rename or
 // empty-folder trash) that executes FIFO ahead of regular sync tasks.
+//
+// An empty-folder check for a folder that already has one waiting is dropped:
+// one check covers every cleanup that asked for it (remediation B2.14).
 func (q *workQueue) EnqueueAction(task SyncTask) {
+	if task.Kind == TaskTrashEmptyFolder {
+		for _, t := range q.actionLane {
+			if t.Kind == TaskTrashEmptyFolder && t.Path == task.Path {
+				return
+			}
+		}
+	}
 	task.Priority = PriorityHigh
 	copied := task
 	q.actionLane = append(q.actionLane, &copied)
@@ -138,11 +175,21 @@ func (q *workQueue) PopNext(blocked bool) (*SyncTask, bool) {
 	if len(q.actionLane) > 0 {
 		return nil, false
 	}
+	if q.active != "" && slices.Contains(q.interactiveLane, q.active) && !q.unavailable(q.active) {
+		q.interactiveLane = removePath(q.interactiveLane, q.active)
+		task := q.queued[q.active]
+		delete(q.queued, q.active)
+		q.inFlight[q.active] = task
+		return task, true
+	}
+	if task, ok := q.popFromLaneLocked(&q.interactiveLane); ok {
+		return task, true
+	}
 	if task, ok := q.popFromLaneLocked(&q.highLane); ok {
 		return task, true
 	}
-	// Strict lane separation: never pop Bulk while any High task is waiting.
-	if len(q.highLane) > 0 {
+	// Strict lane separation: never pop Bulk while any higher task is waiting.
+	if len(q.highLane) > 0 || len(q.interactiveLane) > 0 {
 		return nil, false
 	}
 	return q.popFromLaneLocked(&q.bulkLane)
@@ -166,9 +213,27 @@ func (q *workQueue) popActionLocked() (*SyncTask, bool) {
 	return head, true
 }
 
+// PopInteractiveWhere pops the first runnable interactive task whose path ok
+// accepts, the active file first, ignoring the action lane's FIFO barrier. The
+// drain gate uses it to let through only interactive tasks on a known Drive ID.
+func (q *workQueue) PopInteractiveWhere(ok func(path string) bool) (*SyncTask, bool) {
+	if q.active != "" && slices.Contains(q.interactiveLane, q.active) && !q.unavailable(q.active) && ok(q.active) {
+		q.interactiveLane = removePath(q.interactiveLane, q.active)
+		task := q.queued[q.active]
+		delete(q.queued, q.active)
+		q.inFlight[q.active] = task
+		return task, true
+	}
+	return q.popFromLaneWhere(&q.interactiveLane, ok)
+}
+
 func (q *workQueue) popFromLaneLocked(lane *[]string) (*SyncTask, bool) {
+	return q.popFromLaneWhere(lane, func(string) bool { return true })
+}
+
+func (q *workQueue) popFromLaneWhere(lane *[]string, ok func(path string) bool) (*SyncTask, bool) {
 	for i, p := range *lane {
-		if q.unavailable(p) {
+		if q.unavailable(p) || !ok(p) {
 			continue
 		}
 		task := q.queued[p]
@@ -200,6 +265,7 @@ func (q *workQueue) FinishTask(task *SyncTask) {
 // Clear drops all pending queued tasks (used after stopping an epoch on reset).
 func (q *workQueue) Clear() {
 	q.actionLane = nil
+	q.interactiveLane = nil
 	q.highLane = nil
 	q.bulkLane = nil
 	clear(q.queued)
@@ -208,7 +274,7 @@ func (q *workQueue) Clear() {
 
 // Counts returns (highQueued, bulkQueued, inFlight).
 func (q *workQueue) Counts() (high, bulk, inFlight int) {
-	high = len(q.highLane) + len(q.actionLane)
+	high = len(q.interactiveLane) + len(q.highLane) + len(q.actionLane)
 	bulk = len(q.bulkLane)
 	seen := make(map[*SyncTask]bool, len(q.inFlight))
 	for _, t := range q.inFlight {
@@ -239,12 +305,12 @@ func (q *workQueue) HasPathUnder(dir string) bool {
 	return false
 }
 
-// highCount is the number of High-priority tasks queued or running.
+// highCount is the number of High or Interactive tasks queued or running.
 func (q *workQueue) highCount() int {
-	n := len(q.highLane) + len(q.actionLane)
+	n := len(q.interactiveLane) + len(q.highLane) + len(q.actionLane)
 	seen := make(map[*SyncTask]bool, len(q.inFlight))
 	for _, t := range q.inFlight {
-		if t.Priority == PriorityHigh && !seen[t] {
+		if t.Priority != PriorityBulk && !seen[t] {
 			seen[t] = true
 			n++
 		}

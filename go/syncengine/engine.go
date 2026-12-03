@@ -30,6 +30,9 @@ const (
 	// the argument) can't be found and sync pauses.
 	syncRootMissingNoticeFormat = "VaultShare paused sync: the %q folder in Google Drive can't be found (deleted permanently, or this account can't see it). " +
 		"Run Resume sync to create a new folder and start fresh (nothing is deleted), or choose another sync folder in Settings."
+	// accountPendingNoticeMessage is shown when a start can't confirm which Google
+	// account a recent login belongs to, so sync stays on hold.
+	accountPendingNoticeMessage = "VaultShare can't yet confirm which Google account signed in, so sync is on hold. It retries every minute; check your connection, or sign in again in Settings."
 	// syncRootRecreatedNoticeFormat is shown after Resume re-created a missing
 	// sync-root folder (named by the argument).
 	syncRootRecreatedNoticeFormat = "VaultShare created a new %q folder in Google Drive and started fresh. Files are matched again by content or uploaded again; nothing was deleted."
@@ -78,6 +81,10 @@ type Engine struct {
 	// arrival order for the engine's whole life.
 	eventCh     chan vaultEventReq
 	eventCancel context.CancelFunc
+
+	// drainGateInTests closes the drain gate at Start even without loops, so the
+	// multi-device harness exercises it. Set before Start; tests only.
+	drainGateInTests bool
 
 	// Loop control, touched only by the goroutine holding the epoch lease.
 	runLoops   bool
@@ -166,64 +173,28 @@ func (e *Engine) Start(ctx context.Context, cfg settings.PluginSettings, vaultNa
 		e.notice(pauseNoticeMessage)
 	}
 
-	// Check the Google account before diffing so a switched account never acts on
-	// the previous account's baselines. Loops aren't running yet, so reset directly.
-	e.setSyncRootVerified(false)
 	// A login whose account check never finished keeps sync blocked until a check
-	// succeeds (here, or later on the coordinator's heartbeat).
+	// succeeds (in the startup job, or later on the heartbeat).
 	pending := e.cache.DriveAccount().CheckPending
 	e.setLoginPending(pending && hasToken)
 	if pending && !hasToken {
 		_ = e.setAccountCheckPending(ctx, false) // no token left to confirm
 	}
-	if hasToken {
-		// Otherwise a lookup failure (say, offline) is only logged: the stored token
-		// passed this check at login, so its account can't have changed since (a
-		// token saved before this check existed has no recorded account to differ).
-		// A detected mismatch whose reset failed must not sync, so it needs login.
-		if err := e.syncDriveAccount(ctx, func() error { return e.cache.ResetSyncScope(ctx) }); err != nil {
-			e.handleIOError(err, "Drive account check")
-			switch {
-			case errors.Is(err, errAccountResetFailed):
-				e.log(settings.LogError, "Different Google account detected but its sync state couldn't be reset; sign in again", err.Error())
-				e.setNeedsLogin(true)
-			case pending:
-				e.log(settings.LogWarning, "Waiting to confirm which Google account signed in; sync stays on hold until then", err.Error())
-			}
-		} else {
-			e.setLoginPending(false)
-		}
-	}
 
 	if err := e.StartupLocalDiff(ctx); err != nil {
 		return err
 	}
-
-	needInitialScan := false
-	if hasToken {
-		if _, err := e.ensureSyncRootID(ctx); err != nil {
-			e.handleIOError(err, "EnsureSyncRoot")
-		} else {
-			if e.cache.ChangeToken().StartPageToken == "" {
-				tok, tokErr := e.drive.GetStartPageToken(ctx)
-				if tokErr != nil {
-					e.handleIOError(tokErr, "GetStartPageToken")
-				} else if tok != "" {
-					_ = e.cache.PutChangeToken(ctx, syncstate.ChangeTokenMeta{
-						StartPageToken: tok,
-						UpdatedAtMs:    e.now().UnixMilli(),
-					})
-				}
-			}
-			fsMeta := e.cache.FullScan()
-			interval := time.Duration(cfg.FullScanIntervalMin) * time.Minute
-			if !fsMeta.Initialized || e.now().Sub(time.UnixMilli(fsMeta.LastCompletedAtMs)) >= interval {
-				needInitialScan = true
-			}
-		}
-	}
-
 	e.emitGlobalStatusIfChanged()
+
+	// Pull before push: nothing but an interactive task on a known file runs
+	// until the first drain has been applied.
+	if runLoops || e.drainGateInTests {
+		call(e, func(r chan ack) any { return msgCloseGate{enable: true, reply: r} })
+	}
+	if !runLoops {
+		// Tests drive the engine step by step: do the Drive work now.
+		e.startupSync(ctx)
+	}
 
 	release, err := e.acquireLease(context.WithoutCancel(ctx), []string{epochLeaseKey})
 	if err != nil {
@@ -233,9 +204,74 @@ func (e *Engine) Start(ctx context.Context, cfg settings.PluginSettings, vaultNa
 	e.runLoops = runLoops
 	e.stopped = false
 	if runLoops {
-		e.startLoopsLocked(needInitialScan)
+		// Start returns now; the startup job does the Drive work on the system
+		// worker, followed by a drain and a Full Scan.
+		e.startLoopsLocked(true)
 	}
 	return nil
+}
+
+// startupSync is Start's Drive work: it confirms the Google account (resetting
+// the sync scope if it changed), resolves the sync-root folder and captures a
+// first change token. It runs as the startup system job, after Start returned.
+func (e *Engine) startupSync(ctx context.Context) {
+	if e.NeedsLogin() {
+		return
+	}
+	pending := e.holds().loginPending
+	// Check the Google account before anything syncs, so a switched account never
+	// acts on the previous account's baselines.
+	e.setSyncRootVerified(false)
+	err := e.withAccountCheck(ctx, func() error {
+		return e.syncDriveAccount(ctx, func() error { return e.cache.ResetSyncScope(ctx) })
+	})
+	if err != nil {
+		// Otherwise a lookup failure (say, offline) is only logged: the stored token
+		// passed this check at login, so its account can't have changed since (a
+		// token saved before this check existed has no recorded account to differ).
+		// A detected mismatch whose reset failed must not sync, so it needs login.
+		e.handleIOError(err, "Drive account check")
+		switch {
+		case errors.Is(err, errAccountResetFailed):
+			e.log(settings.LogError, "Different Google account detected but its sync state couldn't be reset; sign in again", err.Error())
+			e.setNeedsLogin(true)
+			return
+		case pending:
+			e.log(settings.LogWarning, "Waiting to confirm which Google account signed in; sync stays on hold until then", err.Error())
+			e.notice(accountPendingNoticeMessage)
+		}
+	} else {
+		e.setLoginPending(false)
+	}
+
+	if _, err := e.ensureSyncRootID(ctx); err != nil {
+		e.handleIOError(err, "EnsureSyncRoot")
+		return
+	}
+	if e.cache.ChangeToken().StartPageToken == "" {
+		tok, err := e.drive.GetStartPageToken(ctx)
+		if err != nil {
+			e.handleIOError(err, "GetStartPageToken")
+		} else if tok != "" {
+			_ = e.cache.PutChangeToken(ctx, syncstate.ChangeTokenMeta{StartPageToken: tok, UpdatedAtMs: e.now().UnixMilli()})
+		}
+	}
+	e.emitGlobalStatusIfChanged()
+}
+
+// accountLeaseKey serializes Google account checks (login, start, heartbeat
+// retry), so one can't lift or reset what another is checking.
+const accountLeaseKey = "\x00account"
+
+// withAccountCheck runs fn holding the account-check lease. Workers pass their
+// loop context, so stopping the loops never waits on a check queued here.
+func (e *Engine) withAccountCheck(ctx context.Context, fn func() error) error {
+	release, err := e.acquireLease(ctx, []string{accountLeaseKey})
+	if err != nil {
+		return err
+	}
+	defer release()
+	return fn()
 }
 
 // Stop cancels all background loops and waits for the workers to exit. The
@@ -334,7 +370,7 @@ func (e *Engine) fileWorker(ctx context.Context) {
 			if !errors.Is(err, context.Canceled) {
 				e.log(settings.LogError, "Sync task failed: "+task.Path, err.Error())
 			}
-		} else if task.Priority == PriorityHigh && !task.EnqueuedAt.IsZero() {
+		} else if task.Priority != PriorityBulk && !task.EnqueuedAt.IsZero() {
 			e.metrics.RecordHighPriLatency(e.now().Sub(task.EnqueuedAt))
 		}
 	}
@@ -370,6 +406,8 @@ func (e *Engine) systemWorker(ctx context.Context) {
 			}
 		case sysAccountCheck:
 			e.retryAccountCheck(ctx)
+		case sysStartup:
+			e.startupSync(ctx)
 		default:
 			return // loops stopped
 		}
@@ -450,6 +488,20 @@ func (e *Engine) enqueue(path string, pri Priority, source string, batchID uint6
 	call(e, func(r chan ack) any {
 		return msgEnqueue{path: path, pri: pri, source: source, at: at, batchID: batchID, reply: r}
 	})
+}
+
+// enqueueRemote queues path for a Drive change found outside the feed (Full
+// Scan), recording it in pendingRemote.
+func (e *Engine) enqueueRemote(path string, pri Priority, source string) {
+	at := e.now()
+	call(e, func(r chan ack) any {
+		return msgEnqueue{path: path, pri: pri, source: source, at: at, remote: true, reply: r}
+	})
+}
+
+// isPendingRemote reports whether path has a Drive change seen but not resolved.
+func (e *Engine) isPendingRemote(path string) bool {
+	return call(e, func(r chan bool) any { return msgIsPendingRemote{path: path, reply: r} })
 }
 
 func (e *Engine) enqueueAction(task SyncTask) {

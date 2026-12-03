@@ -190,8 +190,9 @@ Full Scan runs once at startup to initialize or refresh the Sync State DB.
 It runs periodically while the plugin is active to audit the Sync State DB (interval configurable in Advanced settings).
 
 On mobile, Obsidian's WebView runtime does not support background plugin execution, so Full Scan cannot continue while backgrounded.
-Because the underlying store may change arbitrarily while Obsidian is inactive, Full Scan restarts conservatively from the beginning on wake
-rather than skipping files, randomizing its starting place / traversal order each run so partial sessions balance coverage across the vault.
+So that many short sessions still cover the whole vault, Full Scan works through every Google Drive folder in a fixed round-robin order
+and remembers where it stopped. The next session continues from there, wraps around to the beginning, and stops when it is back where
+that session started: folders finished in an earlier session are scanned again, because they may have changed since.
 
 When auditing the Sync State DB, Full Scan logs INFO messages for any unknown or newer files it finds (compared to info in Sync State DB), but
 logs WARN messages for any discrepancies it finds (e.g file on disk appears *older* than info in Sync State DB).

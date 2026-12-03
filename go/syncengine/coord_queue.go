@@ -1,8 +1,13 @@
 package syncengine
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"time"
+
+	"vaultshare/go/settings"
 )
 
 // Coordinator state and messages for the work queue, path leases, worker jobs,
@@ -135,12 +140,15 @@ type leaseTicket struct {
 
 // Messages for the queue, leases, jobs, the change batch and Full Scan.
 type (
+	// msgEnqueue queues a path; remote marks a Drive change found for it (Full
+	// Scan), which puts it in pendingRemote.
 	msgEnqueue struct {
 		path    string
 		pri     Priority
 		source  string
 		at      time.Time
 		batchID uint64
+		remote  bool
 		reply   chan ack
 	}
 	msgEnqueueAction struct {
@@ -187,11 +195,41 @@ type (
 	msgWaitHighDrained struct{ reply chan bool }
 	msgClearQueue      struct{ reply chan ack }
 	msgHasActiveBatch  struct{ reply chan bool }
-	msgStartBatch      struct {
+	// msgBatchAdd queues paths from a feed page in the current drain's batch,
+	// starting the batch if needed, and records them in pendingRemote.
+	msgBatchAdd struct {
+		paths []string
+		at    time.Time
+		reply chan ack
+	}
+	// msgBatchDrained marks the drain complete; the reply is the token to commit
+	// now (the batch is already settled), or "" (a worker commits it later, or the
+	// batch was aborted).
+	msgBatchDrained struct {
 		newStartToken string
-		paths         []string
-		at            time.Time
-		reply         chan ack
+		reply         chan string
+	}
+	// msgBatchAbort ends a drain that failed part-way: its token is never committed.
+	msgBatchAbort struct{ reply chan ack }
+	// msgRetryAttemptsForTest reports a path's failed attempts (tests).
+	msgRetryAttemptsForTest struct {
+		path  string
+		reply chan int
+	}
+	// msgRetryDue is a failed path's backoff timer firing (one-way).
+	msgRetryDue struct {
+		path string
+		gen  uint64
+	}
+	msgIsPendingRemote struct {
+		path  string
+		reply chan bool
+	}
+	// msgSetOpenPaths replaces the set of open files and the active one.
+	msgSetOpenPaths struct {
+		paths  []string
+		active string
+		reply  chan ack
 	}
 	// msgFullScanBegin replies false when a Full Scan is already running.
 	msgFullScanBegin    struct{ reply chan bool }
@@ -205,7 +243,11 @@ type (
 func (c *coState) handleQueue(m any) bool {
 	switch m := m.(type) {
 	case msgEnqueue:
-		c.queue.Enqueue(m.path, m.pri, m.source, m.at, m.batchID)
+		if m.remote {
+			c.queueRemote(m.path, m.pri, m.source, m.at, m.batchID)
+		} else {
+			c.queue.Enqueue(m.path, m.pri, m.source, m.at, m.batchID)
+		}
 		c.dispatch()
 		m.reply <- ack{}
 	case msgEnqueueAction:
@@ -262,21 +304,64 @@ func (c *coState) handleQueue(m any) bool {
 		c.queue.Clear()
 		c.lease.dropJobLeases()
 		c.batch = nil
+		clear(c.pendingRemote)
+		c.stopRetries()
 		c.fileTakers = nil
 		c.local.deferredFolderTrash = make(map[string]bool)
 		c.afterRelease()
 		m.reply <- ack{}
 	case msgHasActiveBatch:
-		m.reply <- c.batch != nil && len(c.batch.pending) > 0
-	case msgStartBatch:
-		c.nextBatchID++
-		b := &changeBatch{id: c.nextBatchID, newStartToken: m.newStartToken, pending: make(map[string]bool, len(m.paths))}
-		for _, p := range m.paths {
-			b.pending[p] = true
+		m.reply <- c.batch != nil
+	case msgBatchAdd:
+		if c.batch == nil {
+			c.nextBatchID++
+			c.batch = &changeBatch{id: c.nextBatchID, pending: make(map[string]bool)}
 		}
-		c.batch = b
 		for _, p := range m.paths {
-			c.queue.Enqueue(p, PriorityHigh, "drive-change", m.at, b.id)
+			c.batch.pending[p] = true
+			c.queueRemote(p, PriorityHigh, "drive-change", m.at, c.batch.id)
+		}
+		c.dispatch()
+		m.reply <- ack{}
+	case msgBatchDrained:
+		m.reply <- c.drainBatch(m.newStartToken)
+		c.openGate()
+	case msgBatchAbort:
+		if c.batch != nil {
+			c.batch.aborted = true
+			c.drainBatch("")
+		}
+		m.reply <- ack{}
+	case msgIsPendingRemote:
+		m.reply <- c.pendingRemote[m.path]
+	case msgRetryAttemptsForTest:
+		if r, ok := c.retries[m.path]; ok {
+			m.reply <- r.attempts
+		} else {
+			m.reply <- 0
+		}
+	case msgRetryDue:
+		if r, ok := c.retries[m.path]; ok && r.gen == m.gen {
+			r.timer = nil
+			c.queue.Enqueue(m.path, PriorityHigh, "retry", c.now(), 0)
+			c.dispatch()
+		}
+	case msgSetOpenPaths:
+		clear(c.openPaths)
+		for _, p := range m.paths {
+			c.openPaths[p] = true
+		}
+		if m.active != "" && m.active != c.queue.active {
+			c.requestPoll() // the user is about to edit another file
+		}
+		c.queue.active = m.active
+		// An open file that already has a pending Drive change moves up.
+		for p := range c.openPaths {
+			if c.pendingRemote[p] {
+				if _, queued := c.queue.queued[p]; queued {
+					c.queue.Enqueue(p, PriorityInteractive, "open-pending", c.now(), 0)
+				}
+			}
 		}
 		c.dispatch()
 		m.reply <- ack{}
@@ -297,6 +382,27 @@ func (c *coState) handleQueue(m any) bool {
 		return false
 	}
 	return true
+}
+
+// queueRemote queues path for a Drive change and records it in pendingRemote.
+// A file open in a view goes to the interactive lane.
+func (c *coState) queueRemote(path string, pri Priority, source string, at time.Time, batchID uint64) {
+	c.pendingRemote[path] = true
+	if c.openPaths[path] {
+		pri = PriorityInteractive
+	}
+	c.queue.Enqueue(path, pri, source, at, batchID)
+}
+
+// driveIDKnown reports whether the engine knows path's Drive file ID, from its
+// record or from a feed entry, so a task on it works by ID and can't re-create a
+// file at a stale path (the drain gate's exception).
+func (c *coState) driveIDKnown(path string) bool {
+	if c.pendingRemote[path] {
+		return true
+	}
+	rec, ok := c.cache.GetFile(path)
+	return ok && len(rec.DriveFileIDs) > 0
 }
 
 // pathUnavailable is the queue's busy check: a path is not dispatched while a
@@ -324,7 +430,16 @@ func (c *coState) busyUnder(dir string) bool {
 // popJob takes the next runnable task, if sync isn't held, and grants it the
 // lease on its paths.
 func (c *coState) popJob(ignoreHolds bool) *SyncTask {
-	task, ok := c.queue.PopNext(c.h.blocked() && !ignoreHolds)
+	var task *SyncTask
+	var ok bool
+	switch {
+	case c.h.blocked() && !ignoreHolds:
+		return nil
+	case c.gateClosed && !ignoreHolds:
+		task, ok = c.queue.PopInteractiveWhere(c.driveIDKnown)
+	default:
+		task, ok = c.queue.PopNext(false)
+	}
 	if !ok {
 		return nil
 	}
@@ -354,6 +469,10 @@ func (c *coState) jobDone(task *SyncTask, taskErr error) string {
 	}
 	c.queue.FinishTask(task)
 	c.lease.release(task.lease)
+	for _, p := range task.lockPaths() {
+		delete(c.pendingRemote, p)
+	}
+	c.noteOutcome(task, taskErr)
 	token := c.settleBatch(task, taskErr)
 	c.afterRelease()
 	c.emitStatus()
@@ -374,17 +493,101 @@ func (c *coState) settleBatch(task *SyncTask, taskErr error) string {
 	if !matched {
 		return ""
 	}
-	if taskErr != nil {
-		b.aborted = true
-		c.batch = nil
+	// A failed path doesn't abort the batch: it goes to the retry set (see
+	// noteOutcome), so one persistently failing path can't hold the cursor back.
+	delete(b.pending, task.Path)
+	if !b.drained || len(b.pending) > 0 {
 		return ""
 	}
-	delete(b.pending, task.Path)
+	c.batch = nil
+	if b.aborted {
+		return ""
+	}
+	return b.newStartToken
+}
+
+// retryEntry is a path whose task failed and is waiting to run again.
+type retryEntry struct {
+	attempts int
+	gen      uint64
+	timer    *time.Timer
+}
+
+const (
+	retryBaseDelay = 30 * time.Second
+	retryMaxDelay  = 30 * time.Minute
+	// retryWarnAfter is the attempt count from which each failure is logged as
+	// a warning, so a path that keeps failing shows up in the sync log.
+	retryWarnAfter = 3
+)
+
+// noteOutcome updates the retry set for a finished task: success forgets the
+// path; a failure (other than a stop) schedules another try with exponential
+// backoff and, after retryWarnAfter attempts, logs it.
+func (c *coState) noteOutcome(task *SyncTask, taskErr error) {
+	if task.Kind != TaskSync {
+		return
+	}
+	path := task.Path
+	if taskErr == nil {
+		if r, ok := c.retries[path]; ok {
+			if r.timer != nil {
+				r.timer.Stop()
+			}
+			delete(c.retries, path)
+		}
+		return
+	}
+	if errors.Is(taskErr, context.Canceled) || errors.Is(taskErr, errJobReturned) {
+		return // stopped, not failed: the task is queued again elsewhere
+	}
+	r := c.retries[path]
+	if r == nil {
+		r = &retryEntry{}
+		c.retries[path] = r
+	}
+	r.attempts++
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+	delay := retryBaseDelay << min(r.attempts-1, 10)
+	delay = min(delay, retryMaxDelay)
+	c.local.timerGen++
+	r.gen = c.local.timerGen
+	co, gen := c.co, r.gen
+	r.timer = time.AfterFunc(delay, func() { sendTo(co, msgRetryDue{path: path, gen: gen}) })
+	if r.attempts >= retryWarnAfter {
+		c.log(settings.LogWarning, fmt.Sprintf("Sync keeps failing for %s (attempt %d); retrying in %s", path, r.attempts, delay), taskErr.Error())
+	}
+}
+
+func (c *coState) stopRetries() {
+	for p, r := range c.retries {
+		if r.timer != nil {
+			r.timer.Stop()
+		}
+		delete(c.retries, p)
+	}
+}
+
+// drainBatch marks the current drain complete with its new token and returns the
+// token to commit now: it is committed at once when no task of the batch is
+// outstanding (or there is no batch at all), never for an aborted batch.
+func (c *coState) drainBatch(newStartToken string) string {
+	b := c.batch
+	if b == nil {
+		return newStartToken
+	}
+	b.drained = true
+	b.newStartToken = newStartToken
 	if len(b.pending) > 0 {
 		return ""
 	}
 	c.batch = nil
-	return b.newStartToken
+	if b.aborted {
+		return ""
+	}
+	return newStartToken
 }
 
 // afterRelease runs whenever paths may have become free: waiting lease requests
