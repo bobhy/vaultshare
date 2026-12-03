@@ -317,6 +317,10 @@ type ConflictItem struct {
 	Summary      string              `json:"summary"`
 	DetectedAtMs int64               `json:"detectedAtMs"`
 	Candidates   []ConflictCandidate `json:"candidates"`
+	// Mergeable reports whether the "merge" choice applies: a text file in a
+	// versions or missing conflict with a live Drive copy and at least two live
+	// versions in all.
+	Mergeable bool `json:"mergeable"`
 }
 
 // VaultEventPayload carries local Obsidian Vault / Workspace events into Go.
@@ -350,6 +354,19 @@ type SetLogStreamRequest struct {
 type SetOpenPathsRequest struct {
 	Paths  []string `json:"paths"`
 	Active string   `json:"active"`
+}
+
+// RequestPollRequest asks for a Drive changes poll. Reason is "visible" (the
+// window was shown; also restarts the poll timer), "online" or "focus" (the
+// active editor changed).
+type RequestPollRequest struct {
+	Reason string `json:"reason"`
+}
+
+// SetVisibleRequest reports whether the Obsidian window is visible; while it is
+// hidden no timer polls run.
+type SetVisibleRequest struct {
+	Visible bool `json:"visible"`
 }
 
 // GetLogsRequest optionally filters the returned ring-buffer entries by severity.

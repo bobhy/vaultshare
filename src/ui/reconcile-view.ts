@@ -207,6 +207,14 @@ export class ReconcileView extends ItemView {
 		}
 
 		const deleteRow = this.detailEl.createDiv({ cls: 'vaultshare-toolbar' });
+		if (item.mergeable) {
+			new ButtonComponent(deleteRow)
+				.setButtonText('Merge all versions')
+				.setTooltip('Combine the local file with every Drive copy. Fails without changes if they overlap.')
+				.onClick(() => {
+					void this.resolveCandidate(item.path, 'merge');
+				});
+		}
 		new ButtonComponent(deleteRow)
 			.setButtonText('Delete everywhere')
 			.setDestructive()

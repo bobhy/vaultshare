@@ -16,8 +16,10 @@ import type {
 	GlobalStatusEvent,
 	LogEntry,
 	PluginSettings,
+	RequestPollRequest,
 	ResolveVersionConflictRequest,
 	SetOpenPathsRequest,
+	SetVisibleRequest,
 	SyncStatusSnapshot,
 	VaultEventPayload,
 } from '../settings.generated';
@@ -41,6 +43,9 @@ export type OpenFileLockHandler = (path: string, fn: () => Promise<void>) => Pro
 function wasmGlobals(): WasmWindowGlobals {
 	return window as unknown as WasmWindowGlobals;
 }
+
+/** Why a Drive changes poll is requested: window shown, back online, or active editor changed. */
+export type PollReason = 'visible' | 'online' | 'focus';
 
 /**
  * Manages the lifecycle of the Go WebAssembly runtime and marshals Promise-based
@@ -138,6 +143,21 @@ export class GoWasmBridge {
 	async setOpenPaths(paths: string[], active: string): Promise<void> {
 		const req: SetOpenPathsRequest = { paths, active };
 		await this.invoke('setOpenPaths', req);
+	}
+
+	/**
+	 * Asks the engine for a Drive changes poll; it returns at once, and the engine
+	 * coalesces bursts and ignores the request while paused or signed out.
+	 */
+	async requestPoll(reason: PollReason): Promise<void> {
+		const req: RequestPollRequest = { reason };
+		await this.invoke('requestPoll', req);
+	}
+
+	/** Reports window visibility: while hidden the engine runs no timer polls. */
+	async setVisible(visible: boolean): Promise<void> {
+		const req: SetVisibleRequest = { visible };
+		await this.invoke('setVisible', req);
 	}
 
 	/** Toggles live `logEntry` pushes while `LogView` is open or closed. */

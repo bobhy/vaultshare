@@ -287,7 +287,10 @@ CodeMirror 6 editor extension to highlight conflict regions and offer inline chu
 If the conflict involves multiple conflicting versions of the file, the non-modal tab shows:
 - a list of candidate versions with metadata (Local vs. Drive, Drive file ID for duplicates, modified time, size),
 - a non-modal "View" / side-by-side preview action for inspecting individual versions,
-- a "Keep this version" action to choose the winner and discard the rest (no rename control needed).
+- a "Keep this version" action to choose the winner and discard the rest (no rename control needed),
+- for a text file, **Merge all versions**: combines every version into one (if they overlap, nothing changes and the conflict stays),
+- **Delete everywhere**, and
+- leaving the conflict for later: moving on or closing the tab keeps it listed.
 
 ### Global conflict indicator
 A single compact status bar item on desktop (`addStatusBarItem()`), mirrored on a ribbon icon on mobile (where the status bar is hidden),

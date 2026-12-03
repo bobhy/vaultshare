@@ -250,19 +250,32 @@ conflict.
 
 ## Phase 7: TypeScript Shell (`src/`, `go/cmd/plugin/service.go`)
 
-- [ ] **P7.1** RPCs `requestPoll`, `setOpenPaths` and `setVisible` in `service.go`, `src/wasm/bridge.ts` and `validators.ts`, with bridge
+- [x] **P7.1** RPCs `requestPoll`, `setOpenPaths` and `setVisible` in `service.go`, `src/wasm/bridge.ts` and `validators.ts`, with bridge
   tests. The Go side exists (`Engine.RequestPoll`, `SetOpenPaths`, `SetVisible`; 4b).
   - `setOpenPaths` done in Phase 6 (review finding 3, 2026-12-02): `service.go`, `bridge.ts`, generated `SetOpenPathsRequest`;
-    no validator (it returns nothing). `requestPoll` and `setVisible` remain.
-- [ ] **P7.2** `src/main.ts`: register visible/hidden (`setVisible`), `online` and `active-leaf-change` triggers and `layout-change` → `setOpenPaths`, all
+    no validator (it returns nothing).
+  - `requestPoll` and `setVisible` done 2026-12-03 (`RequestPollRequest`, `SetVisibleRequest`, `PollReason`); like `setOpenPaths`,
+    they return nothing, so no validator and no bridge test beyond the trigger tests (`src/sync-triggers.test.ts`).
+- [x] **P7.2** `src/main.ts`: register visible/hidden (`setVisible`), `online` and `active-leaf-change` triggers and `layout-change` → `setOpenPaths`, all
   through `this.register*`.
   - `layout-change` and `file-open` → `setOpenPaths` done in Phase 6 (`src/ui/open-paths.ts`, `OpenPathsTracker`). The order
     question is settled by design: the list holds only files already seen by `file-open`, and the open event is awaited before the
-    list is sent. Still to confirm in a live vault: `file-open` fires on a tab switch (the case the list exists for).
-    `setVisible`, `online` and `active-leaf-change` remain.
-- [ ] **P7.3** Settings: **Open file wait limit** and **Minimum time between Full Scans** (`fullScanMinSpacingMin`) under Advanced,
-  in both the declarative definitions and the `display()` fallback.
-- [ ] **P7.4** For the conflict kinds and choices P5.8 adds: `ConflictItem`, `ReconcileView` and the status counts.
+    list is sent. Confirmed live (2026-12-02, `test1`): `file-open` fires on a tab switch, and the list already holds the file then.
+  - Visible/hidden, `online` and `active-leaf-change` done 2026-12-03 in `src/sync-triggers.ts` (`registerSyncTriggers`; replaces the
+    old `visibilitychange` handler in `main.ts`).
+  - Review fixes (medium, 2026-12-03): "hidden" is sent at once with the flush alongside, not after it (a late "hidden" could
+    override a newer "visible"); the current visibility is reported once after engine start (`reportVisibility`).
+- [x] **P7.3** Settings: **Open file wait limit** and **Minimum time between Full Scans** (`fullScanMinSpacingMin`) under Advanced,
+  in the declarative settings definitions.
+  - Done 2026-12-03.
+    gents now emits `SETTINGS_LIMITS` from the Go bounds; the new and the existing number controls use it.
+  - Review fix (2026-12-03): the spacing control's `validate` rejects a value above the full scan audit interval
+    (`fullScanSpacingError`), which Go would silently cap.
+- [x] **P7.4** For the conflict kinds and choices P5.8 adds: `ConflictItem`, `ReconcileView` and the status counts.
+  - Done 2026-12-03. P5.8 added no new kind, so the counts were already complete. New: `ConflictItem.mergeable` (Go-computed) and
+    **Merge all versions** in `ReconcileView`; defer is leaving the item listed, as before.
+  - Review fix (2026-12-03): `mergeable` also needs a live Drive copy and at least two live versions (`conflictMergeable`), so a
+    modify-vs-delete conflict with the Drive copy trashed doesn't offer a merge that always fails.
 
 **Exit**: `npm test`, `npm run build`, `npm run lint` green.
 
@@ -278,7 +291,7 @@ conflict.
 
 - **D1 (decided 2026-12-01)**: restructure `go/syncengine` around a coordinator goroutine and channel-fed workers (Phase 4).
 - [x] **D2 (decided 2026-12-01)**: the **Handling** column of `sync-engine-design.md` §8. C3 uses the merge as its test and is manual
-  only when a write was really lost; C4 stays automatic; C8, C10, C13 and C14 are latent bugs with interim handling and a `TODO` in
+  only when a write was really lost (revised after the Phase 5 review: a lost write now resolves automatically, like C1); C4 stays automatic; C8, C10, C13 and C14 are latent bugs with interim handling and a `TODO` in
   the code (P5.6).
 - [x] **D3 (ready 2026-12-01)**: a dedicated test Google account. The live check reads its refresh token from the environment and
   creates and trashes files only inside its own scratch folder there.

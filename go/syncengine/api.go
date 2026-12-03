@@ -240,6 +240,28 @@ func (e *Engine) SetLogStream(enabled bool) {
 	e.logs.SetStream(enabled)
 }
 
+// conflictMergeable reports whether the "merge" choice can work for a conflict,
+// judged from its recorded candidates: a text file that isn't a markers
+// conflict (those are resolved in the editor), with a live Drive copy (manualMerge
+// needs one) and at least two live versions to combine. The merge re-reads
+// fresh state, so this only decides whether to offer the choice.
+func conflictMergeable(rec syncstate.FileRecord, candidates []settings.ConflictCandidate) bool {
+	if rec.Conflict.Kind == syncstate.ConflictMarkers || !merge.IsTextMergePath(rec.Path) {
+		return false
+	}
+	live, liveDrive := 0, 0
+	for _, c := range candidates {
+		if c.Trashed {
+			continue
+		}
+		live++
+		if c.Source == "drive" {
+			liveDrive++
+		}
+	}
+	return liveDrive > 0 && live >= 2
+}
+
 // ListConflicts returns all active conflict items formatted for ReconcileView.
 func (e *Engine) ListConflicts() []settings.ConflictItem {
 	recs := e.cache.ListConflicts()
@@ -277,6 +299,7 @@ func (e *Engine) ListConflicts() []settings.ConflictItem {
 			Summary:      rec.Conflict.Summary,
 			DetectedAtMs: rec.Conflict.DetectedAtMs,
 			Candidates:   candidates,
+			Mergeable:    conflictMergeable(rec, candidates),
 		})
 	}
 	sort.Slice(items, func(i, j int) bool {

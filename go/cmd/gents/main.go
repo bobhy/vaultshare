@@ -62,6 +62,14 @@ var rootTypes = []tsRootSpec{
 		typ: reflect.TypeFor[settings.SetOpenPathsRequest](),
 	},
 	{
+		doc: "Payload asking for a Drive changes poll.",
+		typ: reflect.TypeFor[settings.RequestPollRequest](),
+	},
+	{
+		doc: "Payload reporting whether the Obsidian window is visible.",
+		typ: reflect.TypeFor[settings.SetVisibleRequest](),
+	},
+	{
 		doc: "Optional filter for hydrating LogView from Go's ring buffer.",
 		typ: reflect.TypeFor[settings.GetLogsRequest](),
 	},
@@ -100,6 +108,7 @@ func main() {
 	if err := writeDefaults(&buf, settings.DefaultSettings()); err != nil {
 		fatalf("generate DEFAULT_SETTINGS: %v", err)
 	}
+	writeLimits(&buf)
 
 	if err := os.WriteFile(*outPath, buf.Bytes(), 0o644); err != nil {
 		fatalf("write %s: %v", *outPath, err)
@@ -181,6 +190,26 @@ func writeDefaults(buf *bytes.Buffer, defaults settings.PluginSettings) error {
 	}
 	buf.WriteString("};\n")
 	return nil
+}
+
+// writeLimits emits the settings bounds Go enforces in NormalizeSettings, so
+// the settings UI uses the same numbers.
+func writeLimits(buf *bytes.Buffer) {
+	buf.WriteString("\n/** Settings bounds enforced by Go's settings.NormalizeSettings(). */\n")
+	buf.WriteString("export const SETTINGS_LIMITS = {\n")
+	for _, l := range []struct {
+		name  string
+		value int
+	}{
+		{"minPendingRequests", settings.MinPendingRequests},
+		{"maxPendingRequests", settings.MaxPendingRequestsLimit},
+		{"minLogHorizon", settings.MinLogHorizon},
+		{"maxLogHorizon", settings.MaxLogHorizon},
+		{"maxOpenLockTimeoutMs", settings.MaxOpenLockTimeoutMs},
+	} {
+		fmt.Fprintf(buf, "\t%s: %d,\n", l.name, l.value)
+	}
+	buf.WriteString("} as const;\n")
 }
 
 func parseJSONTag(f reflect.StructField) (name string, omitempty bool) {

@@ -196,6 +196,22 @@ func (s *syncService) invoke(method, payload string) (any, error) {
 		eng.SetOpenPaths(req.Paths, req.Active)
 		return struct{}{}, nil
 
+	case "requestPoll":
+		var req settings.RequestPollRequest
+		if err := json.Unmarshal([]byte(payload), &req); err != nil {
+			return nil, err
+		}
+		eng.RequestPoll(req.Reason)
+		return struct{}{}, nil
+
+	case "setVisible":
+		var req settings.SetVisibleRequest
+		if err := json.Unmarshal([]byte(payload), &req); err != nil {
+			return nil, err
+		}
+		eng.SetVisible(req.Visible)
+		return struct{}{}, nil
+
 	case "flushHighPriority":
 		flushCtx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
 		defer cancel()

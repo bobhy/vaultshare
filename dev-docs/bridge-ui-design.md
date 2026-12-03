@@ -16,14 +16,15 @@ Note: `manifest.json` has `minAppVersion: "1.13.0"` and `isDesktopOnly: false` (
 2. `onLayoutReady()`:
    - Initialize `GoWasmBridge`, inject `window.__vaultshareHost`, call `bridge.start(settings)` (loads DB, secret token, starts engine).
    - Register `vault` events (`create`, `modify`, `delete`, `rename`), `workspace.on('file-open')`, and `document` `visibilitychange` (calls
-     `bridge.flushHighPriority()` when hidden; **(multi-client, not implemented yet)** also `bridge.setVisible(false)`, so Go stops timer
-     polls while hidden).
-   - **(multi-client, not implemented yet)** Also register the Drive poll triggers of `sync-engine-design.md` §2, each calling
+     `bridge.setVisible(false)` when hidden, so Go stops timer polls, and `bridge.flushHighPriority()` alongside it; never "hidden" after
+     the flush, which could override a newer "visible"; `src/sync-triggers.ts`). Right after `bridge.start`, report the current
+     visibility once (`reportVisibility`): the engine assumes visible, and a hide during startup reached no engine.
+   - Also register the Drive poll triggers of `sync-engine-design.md` §2 (`src/sync-triggers.ts`), each calling
      `bridge.requestPoll(reason)`: `visibilitychange` when visible (`"visible"`), `window` `online` (`"online"`), and
      `workspace.on('active-leaf-change')` (`"focus"`). `file-open` needs no extra call: Go triggers a poll from the `"open"` vault event.
-     All use `this.registerDomEvent` / `this.registerEvent`.
-   - **(multi-client, not implemented yet)** Call `bridge.setOpenPaths(...)` once after `bridge.start` and on every
-     `workspace.on('layout-change')`, with the paths of all open file views and the active file.
+     All use `this.registerDomEvent` / `this.registerEvent`, and do nothing until the engine has started (a trigger never starts Wasm).
+   - Call `bridge.setOpenPaths(...)` once after `bridge.start`, on every `workspace.on('layout-change')`, and after each `file-open`'s open
+     event (`src/ui/open-paths.ts`; see the RPC table).
 3. `onunload()`:
    - Call `bridge.unload()` (`__vaultshare.shutdown()`), closing IDB, canceling Go goroutines, releasing `js.Func` callbacks, deleting globals.
 
@@ -40,18 +41,17 @@ Runtime validators in `src/wasm/validators.ts` narrow parsed JSON without `any`.
 | `setRefreshToken` | `{token}` → `GlobalStatusEvent` | Stores in `SecretStorage`, clears `NeedsLogin`, triggers immediate sync. |
 | `logout` | `{}` → `GlobalStatusEvent` | Clears local SecretStorage secret (no Google `/revoke`), enters `NeedsLogin`. |
 | `onVaultEvent` | `VaultEventPayload` → `{}` | `kind`: `"open"\|"create"\|"modify"\|"delete"\|"rename"`. |
-| `setOpenPaths` **(multi-client)** | `{paths: string[], active?: string}` → `{}` | Replaces Go's `openPaths` set in one call (never one call per path). Used to promote pending Drive changes for open files to `PriorityInteractive`. |
 | `flushHighPriority` | `{}` → `{drained: bool}` | Cancels local debounces and waits for High-pri queue + in-flight High. |
-| `setVisible` **(multi-client)** | `{visible}` → `{}` | Window visibility: while hidden no timer polls run; `true` also asks for a poll. Go: `Engine.SetVisible`. |
-| `requestPoll` **(multi-client)** | `{reason}` → `{}` | `reason`: `"visible"\|"online"\|"focus"`. Asks the coordinator for a `changes.list` poll and returns at once; Go coalesces bursts and ignores it while paused or `NeedsLogin`. `"visible"` also restarts the poll timer, which stops while hidden. |
+| `setVisible` | `{visible}` → `{}` | Window visibility: while hidden no timer polls run; `true` also asks for a poll. Go: `Engine.SetVisible`. |
+| `requestPoll` | `{reason}` → `{}` | `reason`: `"visible"\|"online"\|"focus"`. Asks the coordinator for a `changes.list` poll and returns at once; Go coalesces bursts and ignores it while paused or `NeedsLogin`. `"visible"` also restarts the poll timer, which stops while hidden. |
 | `pause` / `resume` | `{}` → `GlobalStatusEvent` | Persists `engineState.Paused`; pauses/resumes workers and Full Scan. |
 | `startFullScan` | `{}` → `{}` | Manually triggers Full Scan walker (`PriorityBulk`). |
 | `getStatusSnapshot` | `{}` → `SyncStatusSnapshot` | O(1) read from Go memory; polled by `SyncStatusView` only while open. |
-| `setOpenPaths` | `{paths, active}` → `{}` | The files open in a view that have been in the active editor, and the active file (`src/ui/open-paths.ts`). Sent after a file's open event, never before, so the engine can tell a real open from a tab switch (sync-engine-design.md §2). |
+| `setOpenPaths` | `{paths, active}` → `{}` | Replaces Go's `openPaths` set in one call (never one call per path): the files open in a view that have been in the active editor, and the active file (`src/ui/open-paths.ts`). Sent after a file's open event, never before, so the engine can tell a real open from a tab switch (sync-engine-design.md §2). |
 | `getLogs` / `setLogStream` | `{minSeverity}` / `{enabled}` | Hydrates ring buffer on `LogView` open; toggles live `logEntry` pushes. |
-| `listConflicts` | `{}` → `ConflictItem[]` | Lists all flagged `markers`, `versions`, and `missing` files. |
+| `listConflicts` | `{}` → `ConflictItem[]` | Lists all flagged `markers`, `versions`, and `missing` files. `mergeable` (set by Go: a text file in a `versions` or `missing` conflict, with a live Drive copy and at least two live versions in all) says whether to offer `merge`. |
 | `getConflictContent` | `{path, source, fileId?}` → `{text?, binary?, mime, size}` | Lazy preview for non-modal `ReconcileView`. |
-| `resolveVersionConflict` | `{path, winner, driveFileId?}` → `{}` | `winner` is `local`, `drive`, `merge` (text only; merges the local file with every live Drive copy) or `delete`: keeps the chosen version, merges, or deletes everywhere (see sync-engine-design.md, Manual Resolution). No UI offers `merge` yet (rewrite plan P7.4). On an error the conflict stays listed. A failed `drive` may already have restored the Drive version from the trash; a failed `delete` may have trashed some Drive copies but leaves the local file when a Drive trash fails. |
+| `resolveVersionConflict` | `{path, winner, driveFileId?}` → `{}` | `winner` is `local`, `drive`, `merge` (text only; merges the local file with every live Drive copy) or `delete`: keeps the chosen version, merges, or deletes everywhere (see sync-engine-design.md, Manual Resolution). `ReconcileView` offers `merge` when `ConflictItem.mergeable`. On an error the conflict stays listed. A failed `drive` may already have restored the Drive version from the trash; a failed `delete` may have trashed some Drive copies but leaves the local file when a Drive trash fails. |
 | `clearMarkerConflict` | `{path}` → `{}` | Verifies no conflict markers remain and clears `Conflict` flag. |
 
 ### Go → TS Single-Root Host (`window.__vaultshareHost`)
@@ -65,7 +65,8 @@ Injected once before `bridge.start(...)` (zero per-API JSON fat thunks):
 
 ### Codegen (`go/cmd/gents/main.go` → `src/settings.generated.ts`)
 Extend `gents` (currently primitive-only) in Milestone 1 to emit recursive structs, slices, pointers (`omitempty` → `?:`), and maps for
-`PluginSettings`, `SyncStatusSnapshot`, `GlobalStatusEvent`, `LogEntry`, `ConflictItem`, and `DEFAULT_SETTINGS`. Never hand-edit generated TS.
+`PluginSettings`, `SyncStatusSnapshot`, `GlobalStatusEvent`, `LogEntry`, `ConflictItem`, `DEFAULT_SETTINGS`, and `SETTINGS_LIMITS` (the
+numeric bounds `NormalizeSettings` enforces, used as the settings controls' min/max). Never hand-edit generated TS.
 
 ## 3. Open-File Locking Overlay (`src/ui/open-file-lock.ts`)
 
@@ -113,7 +114,9 @@ Extend `gents` (currently primitive-only) in Milestone 1 to emit recursive struc
 - **Primary command (`Reconcile conflicts`)**: Opens/focuses a **non-modal** main-panel tab (`workspace.getLeaf('tab')`) stepping through
   flagged conflicts (`Conflict 1 of N`, `Previous`, `Next`, `Skip`).
 - **Multi-version / missing conflicts**: Lists candidate versions (`Local` vs. `Drive`, `DriveFileID` for duplicates, `ModifiedTime`, `Size`,
-  trashed/missing flag), non-modal **View** preview pane (lazy-fetched via `getConflictContent`), and **Keep this version** (no rename control).
+  trashed/missing flag), non-modal **Preview** (lazy-fetched via `getConflictContent`), and **Keep local** / **Keep Drive** per candidate (no
+  rename control). Below the candidates: **Merge all versions** when `ConflictItem.mergeable`, and **Delete everywhere**. Leaving the item
+  (**Next**, **Skip**, closing the tab) defers it: it stays listed.
 - **Text marker conflicts**: For `.md` notes, opens in an editor tab and jumps to the first marker via `Next conflict marker`. For non-`.md`
   text files (which Obsidian does not open natively in `MarkdownView`), `ReconcileView` renders an inline segment chooser for plain markers.
 - **CM6 extension** (ported from `../vault-share/src/ui/conflict-marker-navigator.ts`): Highlights conflict regions and floats a CM6 panel (top
@@ -131,12 +134,14 @@ Path A (`minAppVersion: "1.13.0"`): implement `getSettingDefinitions()` only (no
   public in `obsidian.d.ts`, defensively read `${app.vault.configDir}/app.json` via `vault.adapter.read` (treating missing `trashOption` as
   system trash).
 - **Advanced (Timers & Concurrency)**: `localDebounceMs`, `localMaxWaitMs`, `drivePollActiveMs`, `drivePollIdleMs`, `fullScanIntervalMin`,
-  `maxPendingRequests` (1–10 slider), `logMinSeverity`, `logHorizon`.
-  - **(multi-client)** `openLockTimeoutMs` (**Open file wait limit**; default 5000, `0` = never make the user wait, max 60000): the
+  `maxPendingRequests` (slider), `logMinSeverity`, `logHorizon`. Bounds come from `SETTINGS_LIMITS`. Declarative definitions only:
+  `minAppVersion` is 1.13.0, so there is no `display()` fallback.
+  - `openLockTimeoutMs` (**Open file wait limit**; default 5000, `0` = never make the user wait, max 60000): the
     longest the **Synchronizing...** overlay holds a newly opened file while a known Drive change is fetched.
-  - **(multi-client)** `fullScanMinSpacingMin` (**Minimum time between Full Scans**; default 10 minutes, capped at
-    `fullScanIntervalMin`): automatic Full Scans start at least this far apart, across sessions too; **Scan now** isn't held back.
-  - **(multi-client)** No other new setting: `drivePollActiveMs` also applies while another device was recently seen writing, and
+  - `fullScanMinSpacingMin` (**Minimum time between full scans**; default 10 minutes, capped at
+    `fullScanIntervalMin`, and the control's `validate` rejects a larger value): automatic Full Scans start at least this far apart,
+    across sessions too; **Scan now** isn't held back.
+  - No other new setting: `drivePollActiveMs` also applies while another device was recently seen writing, and
     `drivePollIdleMs` otherwise. Event-triggered polls are not configurable.
 - **Sync status view**: also shows the startup catch-up (local diff plus first drain): its last and longest duration, or that it is
   running (`SyncStatusSnapshot.startupCatchUp`; done 2026-12-02).

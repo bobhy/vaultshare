@@ -17,6 +17,7 @@ import {
 	ConflictMarkerNavigator,
 	conflictHighlightExtension,
 } from './ui/conflict-marker-navigator';
+import { registerSyncTriggers, reportVisibility } from './sync-triggers';
 import { GlobalStatusIndicator } from './ui/global-status-bar';
 import { LogView, VIEW_TYPE_LOG_VIEW } from './ui/log-view';
 import { OpenFileLocker, openFileLockExtension } from './ui/open-file-lock';
@@ -102,13 +103,9 @@ export default class VaultSharePlugin extends Plugin {
 		this.addSettingTab(new VaultShareSettingTab(this.app, this));
 		this.registerCommands();
 
-		this.registerDomEvent(activeDocument, 'visibilitychange', () => {
-			if (activeDocument.visibilityState === 'hidden' && this.wasmBridge && !this.dormant) {
-				void this.wasmBridge.flushHighPriority().catch(() => {
-					// Best-effort flush when backgrounding mobile/desktop window.
-				});
-			}
-		});
+		registerSyncTriggers(this, () =>
+			this.engineStarted && !this.dormant ? this.wasmBridge : null,
+		);
 
 		this.app.workspace.onLayoutReady(() => {
 			void this.startEngineAndWatchers();
@@ -354,6 +351,9 @@ export default class VaultSharePlugin extends Plugin {
 			this.registerVaultWatchers();
 			this.openPaths = null; // a fresh engine knows no open files yet
 			this.reportOpenPaths();
+			void reportVisibility(this.wasmBridge).catch((err: unknown) => {
+				console.error('VaultShare failed to report window visibility:', err);
+			});
 		} catch (err: unknown) {
 			const msg = err instanceof Error ? err.message : String(err);
 			console.error('VaultShare Wasm startup failed:', err);

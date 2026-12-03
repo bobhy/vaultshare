@@ -313,3 +313,43 @@ func TestRestoredSyncRootRequeuesHeldUploads(t *testing.T) {
 	}
 	eng.Stop()
 }
+
+// ListConflicts offers "merge" only when it can work: a text file, not a markers
+// conflict (resolved in the editor), with a live Drive copy and at least two
+// live versions in all.
+func TestListConflictsMergeable(t *testing.T) {
+	local := &syncstate.LocalFileState{MtimeMs: 1}
+	live := syncstate.DriveVersionState{FileID: "d1"}
+	live2 := syncstate.DriveVersionState{FileID: "d2"}
+	trashed := syncstate.DriveVersionState{FileID: "d3", Trashed: true}
+	cases := []struct {
+		name, path, kind string
+		local            *syncstate.LocalFileState
+		drive            []syncstate.DriveVersionState
+		want             bool
+	}{
+		{"text versions", "n.md", syncstate.ConflictVersions, local, []syncstate.DriveVersionState{live}, true},
+		{"text missing, live Drive copy", "m.md", syncstate.ConflictMissing, local, []syncstate.DriveVersionState{live}, true},
+		{"two Drive copies, no local", "d.md", syncstate.ConflictVersions, nil, []syncstate.DriveVersionState{live, live2}, true},
+		{"Drive copy trashed", "t.md", syncstate.ConflictMissing, local, []syncstate.DriveVersionState{trashed}, false},
+		{"local deleted", "x.md", syncstate.ConflictMissing, &syncstate.LocalFileState{DeletedAtMs: 5}, []syncstate.DriveVersionState{live}, false},
+		{"no Drive copy", "o.md", syncstate.ConflictMissing, local, nil, false},
+		{"text markers", "k.md", syncstate.ConflictMarkers, local, []syncstate.DriveVersionState{live}, false},
+		{"binary versions", "p.png", syncstate.ConflictVersions, local, []syncstate.DriveVersionState{live}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, _, _, _ := startedEngine(t, settings.DefaultSettings())
+			if err := eng.cache.PutFile(context.Background(), syncstate.FileRecord{
+				Path: tc.path, Local: tc.local, DriveVersions: tc.drive,
+				Conflict: &syncstate.ConflictState{Kind: tc.kind},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			items := eng.ListConflicts()
+			if len(items) != 1 || items[0].Mergeable != tc.want {
+				t.Fatalf("got %+v, want one item with mergeable=%v", items, tc.want)
+			}
+		})
+	}
+}

@@ -62,6 +62,12 @@ describe('Wasm JSON validators', () => {
 		expect(parseConflictItems(null)).toEqual([]);
 	});
 
+	it('parses ConflictItem.mergeable and rejects an item without it', () => {
+		const item = { path: 'n.md', kind: 'versions', summary: 's', detectedAtMs: 1, candidates: [] };
+		expect(parseConflictItems([{ ...item, mergeable: true }])[0]?.mergeable).toBe(true);
+		expect(() => parseConflictItems([item])).toThrow(/mergeable/);
+	});
+
 	it('validates LogEntry and GetConflictContentResult', () => {
 		const entry = parseLogEntry({
 			timestampMs: 1700000000000,

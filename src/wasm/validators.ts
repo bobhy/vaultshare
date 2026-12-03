@@ -225,6 +225,7 @@ export function parseConflictItems(value: unknown): ConflictItem[] {
 			summary: expectString(rec, 'summary', 'ConflictItem'),
 			detectedAtMs: expectNumber(rec, 'detectedAtMs', 'ConflictItem'),
 			candidates: rec.candidates.map((c) => parseConflictCandidate(c)),
+			mergeable: expectBool(rec, 'mergeable', 'ConflictItem'),
 		};
 	});
 }

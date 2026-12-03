@@ -17,6 +17,7 @@ import {
 	DEFAULT_SETTINGS,
 	type GlobalStatusEvent,
 	type PluginSettings,
+	SETTINGS_LIMITS,
 } from './settings.generated';
 
 export { DEFAULT_SETTINGS, type PluginSettings };
@@ -72,6 +73,19 @@ export function normalizeSyncResolutionRules(rules: readonly string[]): string[]
 	}
 	out.push(...middle, 'manual');
 	return out;
+}
+
+/**
+ * Checks the minimum time between full scans against the full scan audit
+ * interval: Go caps the spacing at the interval (`NormalizeSettings`), so a
+ * larger value would be saved but never used. Returns the message to show, or
+ * `undefined` when the value is accepted.
+ */
+export function fullScanSpacingError(spacingMin: number, intervalMin: number): string | undefined {
+	if (spacingMin > intervalMin) {
+		return `Must be at most the full scan audit interval (${intervalMin} minutes).`;
+	}
+	return undefined;
 }
 
 /**
@@ -323,13 +337,36 @@ export class VaultShareSettingTab extends PluginSettingTab {
 						},
 					},
 					{
+						name: 'Minimum time between full scans (minutes)',
+						desc: 'Shortest time between two automatic full scans, also across restarts; at most the full scan audit interval. A scan you start yourself runs at once.',
+						control: {
+							type: 'number',
+							key: 'fullScanMinSpacingMin',
+							min: 1,
+							step: 5,
+							validate: (value) =>
+								fullScanSpacingError(value, this.plugin.settings.fullScanIntervalMin),
+						},
+					},
+					{
+						name: 'Open file wait limit (ms)',
+						desc: 'Longest time opening a file waits for a newer version on Google Drive before showing it. 0 never waits.',
+						control: {
+							type: 'number',
+							key: 'openLockTimeoutMs',
+							min: 0,
+							max: SETTINGS_LIMITS.maxOpenLockTimeoutMs,
+							step: 1000,
+						},
+					},
+					{
 						name: 'Max concurrent Drive requests',
-						desc: 'Maximum number of parallel HTTP requests to Google Drive (1 to 10).',
+						desc: `Maximum number of parallel HTTP requests to Google Drive (${SETTINGS_LIMITS.minPendingRequests} to ${SETTINGS_LIMITS.maxPendingRequests}).`,
 						control: {
 							type: 'slider',
 							key: 'maxPendingRequests',
-							min: 1,
-							max: 10,
+							min: SETTINGS_LIMITS.minPendingRequests,
+							max: SETTINGS_LIMITS.maxPendingRequests,
 							step: 1,
 						},
 					},
@@ -353,8 +390,8 @@ export class VaultShareSettingTab extends PluginSettingTab {
 						control: {
 							type: 'number',
 							key: 'logHorizon',
-							min: 50,
-							max: 5000,
+							min: SETTINGS_LIMITS.minLogHorizon,
+							max: SETTINGS_LIMITS.maxLogHorizon,
 							step: 50,
 						},
 					},
