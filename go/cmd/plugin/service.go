@@ -224,11 +224,7 @@ func (s *syncService) invoke(method, payload string) (any, error) {
 	case "flushAndPoll":
 		flushCtx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
 		defer cancel()
-		drained, err := eng.FlushAndPoll(flushCtx)
-		if err != nil {
-			return nil, err
-		}
-		return settings.FlushResult{Drained: drained}, nil
+		return eng.FlushAndPoll(flushCtx), nil
 
 	case "pause":
 		if err := eng.Pause(s.ctx); err != nil {

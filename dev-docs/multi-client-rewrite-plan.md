@@ -307,6 +307,12 @@ conflict.
     `pending_test.go`, `flush-pending.test.ts`; each fix mutation-checked.
   - Live check found the RPC replies (`pause`, `resume`, `start` …) built their own `GlobalStatusEvent` in `service.go` without the new
     fields, resetting the count to 0; now one source, `coState.globalStatus` (`Engine.GlobalStatus`), test `TestGlobalStatusMatchesPush`.
+  - Medium review of P8.4 + P8.5 (2026-12-03), all fixed as proposed, each mutation-checked: a flush's poll goes ahead of a due Full
+    Scan and doesn't wait for a running one (`DriveCheckDeferred`); a poll that fails is reported (`FlushResult.driveCheck`, poll-cycle
+    outcome in `msgSystemJobDone.ok`); the count is recomputed at most every 250 ms, not per message; `catchingUp` only while sync can
+    run; a running rename counts once; TS notices for engine not running, Drive unreachable and check deferred, and engine-call errors
+    caught; stale TSDoc removed; `EngineDeps.Now` documented as wall or synctest clock. `save()` on unchanged notes checked live: no
+    write, no change needed.
 - [x] **P8.5** (added 2026-12-03, before P8.2) **Adaptive polling**: after a `changes.list` that yields actionable changes (another device's
   or an outside app's changes inside the sync root; not this device's echoes), the next timer poll comes after a fixed 5 s (never below
   `minPollSpacing`, 2 s); each empty poll doubles the interval, up to `drivePollActiveMs` while the user edited within 5 minutes and up

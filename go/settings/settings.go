@@ -227,7 +227,8 @@ type GlobalStatusEvent struct {
 	// changes are on Drive and what its last poll found is applied.
 	PendingWork int `json:"pendingWork"`
 	// CatchingUp is true during the startup catch-up (local diff and first
-	// Drive changes drain), which counts as pending work too.
+	// Drive changes drain), which counts as pending work too. It is false while
+	// sync is paused, signed out or offline, when the catch-up can't progress.
 	CatchingUp bool `json:"catchingUp"`
 }
 
@@ -349,10 +350,22 @@ type SetRefreshTokenRequest struct {
 	Token string `json:"token"`
 }
 
-// FlushResult reports whether all High-priority sync tasks drained cleanly.
+// FlushResult reports whether all High-priority sync tasks drained cleanly
+// and, for flushAndPoll, how its Drive check went.
 type FlushResult struct {
 	Drained bool `json:"drained"`
+	// DriveCheck is the flush's changes.list poll: DriveCheckDone,
+	// DriveCheckFailed (Drive unreachable), DriveCheckDeferred (a Full Scan was
+	// running; the poll runs after it), or "" when there was none.
+	DriveCheck string `json:"driveCheck"`
 }
+
+// FlushResult.DriveCheck values.
+const (
+	DriveCheckDone     = "done"
+	DriveCheckFailed   = "failed"
+	DriveCheckDeferred = "deferred"
+)
 
 // SetLogStreamRequest toggles live logEntry event emission when LogView opens/closes.
 type SetLogStreamRequest struct {

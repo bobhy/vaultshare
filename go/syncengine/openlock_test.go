@@ -328,7 +328,7 @@ func TestStartupPendingSurvivesOldStartupJob(t *testing.T) {
 			c := newCoordinatorState(eng)
 			c.startupPending, c.sys.startupDue = true, tc.newDue
 			c.sys.running = sysStartup
-			c.systemJobDone(sysStartup)
+			c.systemJobDone(sysStartup, true)
 			if c.startupPending != tc.wantPending {
 				t.Fatalf("startupPending = %v, want %v", c.startupPending, tc.wantPending)
 			}

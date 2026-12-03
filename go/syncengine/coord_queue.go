@@ -202,9 +202,11 @@ type (
 	msgGlobalStatus struct {
 		reply chan settings.GlobalStatusEvent
 	}
-	// msgPollAndWait asks for a poll and replies once a poll cycle handed out
-	// after it has finished (FlushAndPoll).
-	msgPollAndWait struct{ reply chan bool }
+	// msgPollAndWait asks for a poll and replies, with a
+	// settings.FlushResult.DriveCheck value, once a poll cycle handed out after
+	// it has finished; at once with DriveCheckDeferred while a Full Scan runs,
+	// or "" when blocked or stopped (FlushAndPoll).
+	msgPollAndWait struct{ reply chan string }
 	// msgWaitHighDrained is answered once no High task is queued or running.
 	msgWaitHighDrained struct{ reply chan bool }
 	msgClearQueue      struct{ reply chan ack }
@@ -331,7 +333,13 @@ func (c *coState) handleQueue(m any) bool {
 		m.reply <- c.globalStatus()
 	case msgPollAndWait:
 		if c.h.blocked() || !c.h.loopsActive {
-			m.reply <- false
+			m.reply <- ""
+			break
+		}
+		if c.sys.running == sysFullScan {
+			// A scan can take minutes and isn't interrupted: poll after it.
+			c.requestPoll()
+			m.reply <- settings.DriveCheckDeferred
 			break
 		}
 		c.pollWaiters = append(c.pollWaiters, m.reply)

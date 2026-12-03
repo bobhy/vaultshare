@@ -44,12 +44,15 @@ const epochLeaseKey = "\x00epoch"
 
 // EngineDeps bundles external ports and clocks required to construct an Engine.
 type EngineDeps struct {
-	Vault       VaultPort
-	Drive       DrivePort
-	Auth        AuthPort
-	Store       syncstate.Store
-	Transport   *gdrive.Transport
-	Sink        EventSink
+	Vault     VaultPort
+	Drive     DrivePort
+	Auth      AuthPort
+	Store     syncstate.Store
+	Transport *gdrive.Transport
+	Sink      EventSink
+	// Now is the engine's clock (nil: time.Now). The engine also waits on real
+	// timers (time.NewTimer) measured against it, so it must follow wall time:
+	// time.Now, or the fake clock inside a testing/synctest bubble.
 	Now         func() time.Time
 	WorkerCount int
 }
@@ -433,9 +436,10 @@ func (e *Engine) systemWorker(ctx context.Context) {
 		case <-e.co.done:
 			return
 		}
+		ok := true
 		switch kind {
 		case sysPollCycle:
-			e.runPollCycle(ctx)
+			ok = e.runPollCycle(ctx)
 		case sysFullScan:
 			if !e.IsPaused() && !e.NeedsLogin() {
 				_ = e.runFullScan(ctx)
@@ -447,19 +451,21 @@ func (e *Engine) systemWorker(ctx context.Context) {
 		default:
 			return // loops stopped
 		}
-		call(e, func(r chan ack) any { return msgSystemJobDone{kind: kind, reply: r} })
+		call(e, func(r chan ack) any { return msgSystemJobDone{kind: kind, ok: ok, reply: r} })
 	}
 }
 
-// runPollCycle is one poll; the coordinator decides afterwards whether a
-// periodic Full Scan is due.
-func (e *Engine) runPollCycle(ctx context.Context) {
+// runPollCycle is one poll, reporting whether it reached Drive; the
+// coordinator decides afterwards whether a periodic Full Scan is due.
+func (e *Engine) runPollCycle(ctx context.Context) bool {
 	if e.syncBlocked() {
-		return
+		return false
 	}
-	if err := e.pollDriveChangesOnce(ctx); err == nil {
-		e.setOffline(false)
+	if err := e.pollDriveChangesOnce(ctx); err != nil {
+		return false
 	}
+	e.setOffline(false)
+	return true
 }
 
 func (e *Engine) executeTask(ctx context.Context, task *SyncTask) error {

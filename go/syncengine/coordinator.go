@@ -74,8 +74,9 @@ type coState struct {
 	loginNotified bool
 	lastEmitted   settings.GlobalStatusEvent
 	hasEmitted    bool
-	lastEmitAt    time.Time   // when lastEmitted was pushed
-	statusTimer   *time.Timer // a rate-limited push still to send
+	lastCountAt   time.Time    // when the pending-work count was last computed
+	countRuns     atomic.Int64 // pending-work computations; atomic so tests can read it
+	statusTimer   *time.Timer  // a rate-limited push still to send
 
 	queue *workQueue
 	lease leaseTable
@@ -86,7 +87,7 @@ type coState struct {
 	// pollWaiters wait for a poll cycle not handed out yet; cycleWaiters for the
 	// one running (FlushAndPoll). Both get true when it ends, false when the
 	// loops stop.
-	pollWaiters, cycleWaiters []chan bool
+	pollWaiters, cycleWaiters []chan string
 
 	batch       *changeBatch
 	nextBatchID uint64
@@ -408,7 +409,7 @@ func (c *coState) handle(m any) {
 		c.sys.taker = m.reply
 		c.dispatchSystem()
 	case msgSystemJobDone:
-		c.systemJobDone(m.kind)
+		c.systemJobDone(m.kind, m.ok)
 		m.reply <- ack{}
 
 	default:
@@ -608,27 +609,26 @@ func (c *coState) setSyncRootTrashed(trashed bool) {
 	c.notice(fmt.Sprintf(syncRootTrashedNoticeFormat, name))
 }
 
-// statusMinSpacing limits pushes that change only the pending-work count (it
-// moves with every task during a burst); other changes, the catch-up flag
-// included, go out at once.
+// statusMinSpacing limits how often the pending-work count is recomputed (it
+// walks every queued path, and moves with every task during a burst); other
+// status changes, the catch-up flag included, go out at once.
 const statusMinSpacing = 250 * time.Millisecond
 
 // emitStatus pushes the global status to TypeScript when it changed. The
-// coordinator calls it after every message.
+// coordinator calls it after every message. The cheap fields are checked every
+// time; the count is recomputed with them when they changed, and otherwise at
+// most once per statusMinSpacing (statusTimer catches up after a burst).
 func (c *coState) emitStatus() {
 	if c.sink == nil {
 		return
 	}
-	ev := c.globalStatus()
-	if c.hasEmitted && c.lastEmitted == ev {
-		return
-	}
-	if c.hasEmitted && onlyCountChanged(c.lastEmitted, ev) {
-		if c.statusTimer != nil {
-			return // already scheduled; it sends the state current then
-		}
-		if wait := statusMinSpacing - c.now().Sub(c.lastEmitAt); wait > 0 {
-			c.statusTimer = time.NewTimer(wait)
+	ev := c.statusFields()
+	ev.PendingWork = c.lastEmitted.PendingWork
+	if c.hasEmitted && ev == c.lastEmitted {
+		if wait := statusMinSpacing - c.now().Sub(c.lastCountAt); wait > 0 {
+			if c.statusTimer == nil {
+				c.statusTimer = time.NewTimer(wait)
+			}
 			return
 		}
 	}
@@ -636,31 +636,37 @@ func (c *coState) emitStatus() {
 		c.statusTimer.Stop()
 		c.statusTimer = nil
 	}
-	c.lastEmitted, c.hasEmitted, c.lastEmitAt = ev, true, c.now()
+	ev.PendingWork, c.lastCountAt = c.pendingWork(), c.now()
+	if c.hasEmitted && ev == c.lastEmitted {
+		return
+	}
+	c.lastEmitted, c.hasEmitted = ev, true
 	c.sink.EmitGlobalStatus(ev)
 }
 
 // globalStatus is the current GlobalStatusEvent: the one source for the push
 // (emitStatus) and for RPC replies (Engine.GlobalStatus).
 func (c *coState) globalStatus() settings.GlobalStatusEvent {
+	ev := c.statusFields()
+	ev.PendingWork = c.pendingWork()
+	return ev
+}
+
+// statusFields is the GlobalStatusEvent without PendingWork, the one field
+// expensive to compute.
+func (c *coState) statusFields() settings.GlobalStatusEvent {
 	return settings.GlobalStatusEvent{
 		Paused:         c.h.paused,
 		NeedsLogin:     c.h.needsLogin,
 		ConflictsTotal: c.cache.ConflictCounts().Total,
-		PendingWork:    c.pendingWork(),
-		CatchingUp:     c.h.loopsActive && c.gateClosed,
+		CatchingUp:     c.h.loopsActive && c.gateClosed && !c.h.blocked() && !c.h.offline,
 	}
-}
-
-// onlyCountChanged reports whether a and b differ only in PendingWork.
-func onlyCountChanged(a, b settings.GlobalStatusEvent) bool {
-	a.PendingWork = b.PendingWork
-	return a == b
 }
 
 // pendingWork counts the distinct files with event-driven work pending (see
 // settings.GlobalStatusEvent.PendingWork).
 func (c *coState) pendingWork() int {
+	c.countRuns.Add(1)
 	paths := make(map[string]struct{})
 	add := func(p string) { paths[p] = struct{}{} }
 	for p := range c.local.debounces {
@@ -730,6 +736,7 @@ type (
 	msgTakeSystemJob   struct{ reply chan systemJobKind }
 	msgSystemJobDone   struct {
 		kind  systemJobKind
+		ok    bool // a poll cycle reached Drive
 		reply chan ack
 	}
 )
@@ -752,8 +759,8 @@ func (c *coState) setLoops(active bool) {
 			t <- nil
 		}
 		c.fileTakers = nil
-		releaseWaiters(&c.pollWaiters, false)
-		releaseWaiters(&c.cycleWaiters, false)
+		releaseWaiters(&c.pollWaiters, "")
+		releaseWaiters(&c.cycleWaiters, "")
 		return
 	}
 	// Every loop start is a session start: the startup job, then a drain behind
@@ -766,10 +773,11 @@ func (c *coState) setLoops(active bool) {
 	c.armPollTimer()
 }
 
-// releaseWaiters answers and forgets every waiter in *ws.
-func releaseWaiters(ws *[]chan bool, ok bool) {
+// releaseWaiters answers and forgets every waiter in *ws with a
+// settings.FlushResult.DriveCheck value ("" when the loops stopped).
+func releaseWaiters(ws *[]chan string, outcome string) {
 	for _, w := range *ws {
-		w <- ok
+		w <- outcome
 	}
 	*ws = nil
 }
@@ -876,16 +884,18 @@ func (c *coState) requestPoll() {
 }
 
 // dispatchSystem hands the idle system worker its next job: a requested Full
-// Scan first, then a due poll, then an account check.
+// Scan first, then a due poll, then an account check. A poll a flush waits for
+// goes ahead of the scan.
 func (c *coState) dispatchSystem() {
 	if c.sys.taker == nil || c.sys.running != sysNone {
 		return
 	}
+	flushWaits := c.sys.pollDue && len(c.pollWaiters) > 0
 	var kind systemJobKind
 	switch {
 	case c.sys.startupDue:
 		kind, c.sys.startupDue = sysStartup, false
-	case c.sys.scanDue && !c.h.blocked() && !c.gateClosed:
+	case c.sys.scanDue && !c.h.blocked() && !c.gateClosed && !flushWaits:
 		kind, c.sys.scanDue = sysFullScan, false
 	case c.sys.pollDue:
 		kind, c.sys.pollDue = sysPollCycle, false
@@ -902,13 +912,19 @@ func (c *coState) dispatchSystem() {
 	c.sys.taker = nil
 }
 
-func (c *coState) systemJobDone(kind systemJobKind) {
+// systemJobDone records that the system worker finished a job; ok is whether
+// a poll cycle reached Drive.
+func (c *coState) systemJobDone(kind systemJobKind, ok bool) {
 	if c.sys.running == kind {
 		c.sys.running = sysNone
 	}
 	switch kind {
 	case sysPollCycle:
-		releaseWaiters(&c.cycleWaiters, true)
+		outcome := settings.DriveCheckDone
+		if !ok {
+			outcome = settings.DriveCheckFailed
+		}
+		releaseWaiters(&c.cycleWaiters, outcome)
 		c.adaptPollStep()
 		c.armPollTimer()
 		// The periodic scan: due when no cycle has completed yet, or the last one

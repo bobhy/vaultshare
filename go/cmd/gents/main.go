@@ -109,6 +109,7 @@ func main() {
 		fatalf("generate DEFAULT_SETTINGS: %v", err)
 	}
 	writeLimits(&buf)
+	writeDriveCheck(&buf)
 
 	if err := os.WriteFile(*outPath, buf.Bytes(), 0o644); err != nil {
 		fatalf("write %s: %v", *outPath, err)
@@ -208,6 +209,20 @@ func writeLimits(buf *bytes.Buffer) {
 		{"maxOpenLockTimeoutMs", settings.MaxOpenLockTimeoutMs},
 	} {
 		fmt.Fprintf(buf, "\t%s: %d,\n", l.name, l.value)
+	}
+	buf.WriteString("} as const;\n")
+}
+
+// writeDriveCheck emits the settings.FlushResult.DriveCheck values.
+func writeDriveCheck(buf *bytes.Buffer) {
+	buf.WriteString("\n/** Values of FlushResult.driveCheck (Go: settings.DriveCheck*). */\n")
+	buf.WriteString("export const DRIVE_CHECK = {\n")
+	for _, c := range []struct{ name, value string }{
+		{"done", settings.DriveCheckDone},
+		{"failed", settings.DriveCheckFailed},
+		{"deferred", settings.DriveCheckDeferred},
+	} {
+		fmt.Fprintf(buf, "\t%s: %q,\n", c.name, c.value)
 	}
 	buf.WriteString("} as const;\n")
 }

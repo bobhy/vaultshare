@@ -367,9 +367,11 @@ func (q *workQueue) eventPaths(add func(path string)) {
 	for _, t := range q.actionLane {
 		add(t.Path)
 	}
-	for p, t := range q.inFlight {
+	// A running task holds every path it locks (both names of a rename, each
+	// file of a folder rename) but is still one file's work, as when queued.
+	for _, t := range q.inFlight {
 		if t.Priority != PriorityBulk {
-			add(p)
+			add(t.Path)
 		}
 	}
 }

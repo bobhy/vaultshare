@@ -238,16 +238,13 @@ export default class VaultSharePlugin extends Plugin {
 		await this.wasmBridge.startFullScan();
 	}
 
-	/** Cancels local debounces, flushes High-priority sync tasks, and notifies result. */
 	/**
 	 * Saves open editors, polls Drive and waits until pending sync is done
 	 * (`src/ui/flush-pending.ts`); a notice explains when it can't.
 	 */
-	async flushPendingSync(): Promise<boolean> {
-		if (!this.wasmBridge || this.dormant || !this.engineStarted) {
-			return false;
-		}
-		return flushPendingSync(this.app, this.wasmBridge, this.currentStatus);
+	flushPendingSync(): Promise<boolean> {
+		const running = this.wasmBridge && !this.dormant && this.engineStarted ? this.wasmBridge : null;
+		return flushPendingSync(this.app, running, this.currentStatus);
 	}
 
 	/** Clears all local Sync State DB records while retaining OAuth credentials. */

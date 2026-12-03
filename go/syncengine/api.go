@@ -202,33 +202,45 @@ func (e *Engine) FlushHighPriority(ctx context.Context) (bool, error) {
 // indicator's click, and the Flush pending sync command): it flushes the local
 // hold-downs, asks for a changes.list poll and waits for that poll to finish,
 // so what it found is queued, then waits for High-priority work to drain.
-// It returns true when all of that finished within ctx.
-func (e *Engine) FlushAndPoll(ctx context.Context) (bool, error) {
+// Drained is true when all of that finished within ctx; DriveCheck says
+// whether the poll reached Drive, or was deferred behind a running Full Scan
+// (the local work is still flushed then).
+func (e *Engine) FlushAndPoll(ctx context.Context) settings.FlushResult {
 	e.FlushDebounces()
 	e.FlushPendingDeletes()
 	if e.syncBlocked() {
-		return false, nil
+		return settings.FlushResult{}
 	}
-	if !e.await(ctx, func(r chan bool) any { return msgPollAndWait{reply: r} }) {
-		return false, nil
+	check := awaitReply(e, ctx, func(r chan string) any { return msgPollAndWait{reply: r} })
+	if check == "" {
+		return settings.FlushResult{}
 	}
-	return e.await(ctx, func(r chan bool) any { return msgWaitHighDrained{reply: r} }), nil
+	return settings.FlushResult{
+		Drained:    e.await(ctx, func(r chan bool) any { return msgWaitHighDrained{reply: r} }),
+		DriveCheck: check,
+	}
 }
 
-// await sends the message mk builds around a reply channel and waits for the
-// reply, ctx or the coordinator stopping (false for both).
+// await is awaitReply for a bool reply.
 func (e *Engine) await(ctx context.Context, mk func(reply chan bool) any) bool {
-	reply := make(chan bool, 1)
+	return awaitReply(e, ctx, mk)
+}
+
+// awaitReply sends the message mk builds around a reply channel and waits for
+// the reply, ctx or the coordinator stopping (the zero value for both).
+func awaitReply[T any](e *Engine, ctx context.Context, mk func(reply chan T) any) T {
+	var zero T
+	reply := make(chan T, 1)
 	if !e.send(mk(reply)) {
-		return false
+		return zero
 	}
 	select {
-	case ok := <-reply:
-		return ok
+	case v := <-reply:
+		return v
 	case <-ctx.Done():
-		return false
+		return zero
 	case <-e.co.done:
-		return false
+		return zero
 	}
 }
 

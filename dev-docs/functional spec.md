@@ -302,7 +302,9 @@ using a three-part layout:
   on Drive still to apply, not counting Full Scan. When it shows no count and is faint, everything is synced and it is safe to close
   Obsidian. Clicking it runs **Flush pending sync**: VaultShare saves open notes, checks Drive, and sends and applies everything pending
   straight away instead of waiting for its timers. While sync is paused or you are signed out, the count still shows, and clicking
-  explains why nothing can be sent.
+  explains why nothing can be sent. A notice also says when Google Drive couldn't be reached, when changes are still waiting after the
+  flush, or when a Full Scan is running: your changes are still sent then, and Drive is checked for other devices' changes once the
+  scan finishes.
 - **Conflict badge (right, shown only when conflicts > 0)**: high-contrast count pill (e.g., `⚠ 3`) for pending manual interventions.
   Clicking opens **Reconcile conflicts**.
 

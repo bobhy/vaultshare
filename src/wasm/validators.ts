@@ -91,6 +91,7 @@ export function parseFlushResult(value: unknown): FlushResult {
 	const rec = asRecord(value, 'FlushResult');
 	return {
 		drained: expectBool(rec, 'drained', 'FlushResult'),
+		driveCheck: expectString(rec, 'driveCheck', 'FlushResult'),
 	};
 }
 

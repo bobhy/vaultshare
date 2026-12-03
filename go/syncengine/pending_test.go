@@ -3,6 +3,7 @@ package syncengine
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -70,6 +71,13 @@ func TestPendingWorkCountsEventWork(t *testing.T) {
 			c.local.debounces["a.md"] = &debounceEntry{}
 			c.queue.Enqueue("b.md", PriorityHigh, "modify", now, 0)
 		}, 2},
+		// A running folder rename holds every path it locks; still one file's work.
+		{"running folder rename", func(c *coState, _ time.Time) {
+			t := &SyncTask{Kind: TaskLocalFolderRename, OldPath: "a", Path: "b", Priority: PriorityHigh}
+			for _, p := range []string{"a", "b", "a/x.md", "b/x.md"} {
+				c.queue.inFlight[p] = t
+			}
+		}, 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -126,13 +134,17 @@ func TestPendingWorkPushRateLimited(t *testing.T) {
 		eng, _, vault, sink := virtualEngine(t, settings.DefaultSettings(), nil)
 		time.Sleep(time.Second)
 		synctest.Wait()
-		before := statusCount(sink)
+		before, runsBefore := statusCount(sink), eng.coState.countRuns.Load()
 		for i := range 20 {
 			localEdit(t, eng, vault, fmt.Sprintf("n%d.md", i), "x", "create")
 		}
 		synctest.Wait()
 		if n := statusCount(sink) - before; n > 1 {
 			t.Fatalf("%d pushes during the burst, want at most 1 before the rate limit", n)
+		}
+		// The count walks every queued path: once for the burst, not per message.
+		if n := eng.coState.countRuns.Load() - runsBefore; n > 1 {
+			t.Fatalf("count computed %d times during the burst, want at most 1", n)
 		}
 		time.Sleep(statusMinSpacing + time.Millisecond)
 		synctest.Wait()
@@ -143,16 +155,20 @@ func TestPendingWorkPushRateLimited(t *testing.T) {
 }
 
 // TestFlushAndPoll: the flush waits for a poll and for what it found, so
-// another client's new file is in the vault when it returns; paused, it does
-// nothing and reports false.
+// another client's new file is in the vault when it returns; it reports a
+// poll that failed, and does nothing when paused.
 func TestFlushAndPoll(t *testing.T) {
+	errOffline := fmt.Errorf("offline")
 	cases := []struct {
-		name   string
-		paused bool
-		want   bool
+		name      string
+		paused    bool
+		pollFails bool
+		want      settings.FlushResult
+		pulled    bool
 	}{
-		{"running: polls and pulls", false, true},
-		{"paused: nothing", true, false},
+		{"running: polls and pulls", false, false, settings.FlushResult{Drained: true, DriveCheck: settings.DriveCheckDone}, true},
+		{"poll fails: reported", false, true, settings.FlushResult{Drained: true, DriveCheck: settings.DriveCheckFailed}, false},
+		{"paused: nothing", true, false, settings.FlushResult{}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -164,21 +180,116 @@ func TestFlushAndPoll(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
+				if tc.pollFails {
+					drive.mu.Lock()
+					drive.beforeListChanges = func(string) error { return errOffline }
+					drive.mu.Unlock()
+				}
 				if _, err := drive.CreateFile(ctx, drive.rootID, "peer.md", gdrive.ContentMimeType("peer.md"),
 					time.Now().UnixMilli(), []byte("from peer"), syncstate.Stamp{Client: "peer-client"}); err != nil {
 					t.Fatal(err)
 				}
 				flushCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 				defer cancel()
-				got, err := eng.FlushAndPoll(flushCtx)
-				if err != nil || got != tc.want {
-					t.Fatalf("FlushAndPoll = %v, %v; want %v", got, err, tc.want)
+				if got := eng.FlushAndPoll(flushCtx); got != tc.want {
+					t.Fatalf("FlushAndPoll = %+v, want %+v", got, tc.want)
 				}
 				_, pulled, _ := vault.Stat(ctx, "peer.md")
-				if pulled != tc.want {
-					t.Fatalf("peer.md in the vault on return: %v, want %v", pulled, tc.want)
+				if pulled != tc.pulled {
+					t.Fatalf("peer.md in the vault on return: %v, want %v", pulled, tc.pulled)
 				}
 			})
+		})
+	}
+}
+
+// TestFlushAndPollDuringFullScan: a running Full Scan isn't waited for; the
+// flush still sends local work and reports its Drive check as deferred.
+func TestFlushAndPollDuringFullScan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		eng, drive, vault, _ := virtualEngine(t, settings.DefaultSettings(), nil)
+		time.Sleep(time.Minute) // past the session's own Full Scan
+		synctest.Wait()
+		started, release := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		drive.mu.Lock()
+		drive.onListChildren = func(string) {
+			once.Do(func() {
+				close(started)
+				<-release
+			})
+		}
+		drive.mu.Unlock()
+		eng.RequestFullScan()
+		<-started
+		localEdit(t, eng, vault, "a.md", "hello", "create")
+		flushCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		got := eng.FlushAndPoll(flushCtx)
+		close(release)
+		want := settings.FlushResult{Drained: true, DriveCheck: settings.DriveCheckDeferred}
+		if got != want {
+			t.Fatalf("FlushAndPoll = %+v, want %+v", got, want)
+		}
+		if !driveHasFile(drive, "a.md", "hello") {
+			t.Fatal("a.md not on Drive after the flush")
+		}
+	})
+}
+
+// TestFlushPollGoesAheadOfScan: with a poll and a Full Scan both due, the
+// system worker gets the poll first only when a flush waits for it.
+func TestFlushPollGoesAheadOfScan(t *testing.T) {
+	cases := []struct {
+		name       string
+		flushWaits bool
+		want       systemJobKind
+	}{
+		{"no flush waiting: scan first", false, sysFullScan},
+		{"flush waiting: poll first", true, sysPollCycle},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, _, _, _, _ := newTestEngine(t)
+			c := newCoordinatorState(eng)
+			c.h.needsLogin, c.h.paused, c.gateClosed = false, false, false
+			c.sys.scanDue, c.sys.pollDue = true, true
+			if tc.flushWaits {
+				c.pollWaiters = []chan string{make(chan string, 1)}
+			}
+			taker := make(chan systemJobKind, 1)
+			c.sys.taker = taker
+			c.dispatchSystem()
+			if got := <-taker; got != tc.want {
+				t.Fatalf("dispatched %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestCatchingUpOnlyWhileSyncCanRun: the catch-up flag is off while it can't
+// progress, so the indicator doesn't claim work is under way.
+func TestCatchingUpOnlyWhileSyncCanRun(t *testing.T) {
+	cases := []struct {
+		name string
+		set  func(h *holdState)
+		want bool
+	}{
+		{"running", func(*holdState) {}, true},
+		{"paused", func(h *holdState) { h.paused = true }, false},
+		{"signed out", func(h *holdState) { h.needsLogin = true }, false},
+		{"offline", func(h *holdState) { h.offline = true }, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, _, _, _, _ := newTestEngine(t)
+			c := newCoordinatorState(eng)
+			c.h.needsLogin, c.h.paused, c.h.loopsActive, c.gateClosed = false, false, true, true
+			tc.set(&c.h)
+			if got := c.globalStatus().CatchingUp; got != tc.want {
+				t.Fatalf("CatchingUp = %v, want %v", got, tc.want)
+			}
 		})
 	}
 }
