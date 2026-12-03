@@ -60,23 +60,29 @@ type PluginSettings struct {
 	// not "unset": a key missing from saved settings gets its default on the
 	// TypeScript side, before Go sees it.
 	OpenLockTimeoutMs int `json:"openLockTimeoutMs"`
+	// FullScanMinSpacingMin is the shortest time, in minutes, between the starts
+	// of two automatic Full Scans, across sessions too: a session started right
+	// after another waits that long for its first scan. A scan the user asks for
+	// runs at once.
+	FullScanMinSpacingMin int `json:"fullScanMinSpacingMin"`
 }
 
 // DefaultSettings returns the canonical default settings for VaultShare V2.
 func DefaultSettings() PluginSettings {
 	return PluginSettings{
-		SyncRootFolder:      "",
-		SyncResolution:      []string{ResolutionMerge, ResolutionKeepNewest, ResolutionManual},
-		DisableTextMerge:    false,
-		LocalDebounceMs:     10000,
-		LocalMaxWaitMs:      60000,
-		DrivePollActiveMs:   30000,
-		DrivePollIdleMs:     600000,
-		FullScanIntervalMin: 1440,
-		MaxPendingRequests:  3,
-		LogMinSeverity:      LogInfo,
-		LogHorizon:          500,
-		OpenLockTimeoutMs:   5000,
+		SyncRootFolder:        "",
+		SyncResolution:        []string{ResolutionMerge, ResolutionKeepNewest, ResolutionManual},
+		DisableTextMerge:      false,
+		LocalDebounceMs:       10000,
+		LocalMaxWaitMs:        60000,
+		DrivePollActiveMs:     30000,
+		DrivePollIdleMs:       600000,
+		FullScanIntervalMin:   1440,
+		MaxPendingRequests:    3,
+		LogMinSeverity:        LogInfo,
+		LogHorizon:            500,
+		OpenLockTimeoutMs:     5000,
+		FullScanMinSpacingMin: 10,
 	}
 }
 
@@ -119,6 +125,13 @@ func NormalizeSettings(cfg PluginSettings) PluginSettings {
 	case LogDebug, LogInfo, LogWarning, LogError:
 	default:
 		cfg.LogMinSeverity = def.LogMinSeverity
+	}
+
+	if cfg.FullScanMinSpacingMin <= 0 {
+		cfg.FullScanMinSpacingMin = def.FullScanMinSpacingMin
+	} else if cfg.FullScanMinSpacingMin > cfg.FullScanIntervalMin {
+		// The spacing can't exceed the periodic interval it limits.
+		cfg.FullScanMinSpacingMin = cfg.FullScanIntervalMin
 	}
 
 	if cfg.OpenLockTimeoutMs < 0 {
@@ -218,6 +231,17 @@ type FullScanStatus struct {
 	FilesPerSec float64 `json:"filesPerSec"`
 }
 
+// CatchUpStatus times the startup catch-up of a session: the local changes diff
+// plus the first changes.list drain, during which nothing else syncs.
+type CatchUpStatus struct {
+	// Running is true while the catch-up of the current session is in progress.
+	Running bool `json:"running"`
+	// LastMs is how long the most recent completed catch-up took.
+	LastMs int64 `json:"lastMs"`
+	// MaxMs is the longest catch-up this plugin session.
+	MaxMs int64 `json:"maxMs"`
+}
+
 // QueueCounts reports currently queued tasks per priority lane.
 type QueueCounts struct {
 	High int `json:"high"`
@@ -261,6 +285,7 @@ type SyncStatusSnapshot struct {
 	Queued             QueueCounts        `json:"queued"`
 	InFlight           int                `json:"inFlight"`
 	HighPriLatencyMs   LatencyStats       `json:"highPriLatencyMs"`
+	StartupCatchUp     CatchUpStatus      `json:"startupCatchUp"`
 	SessionResolutions ResolutionCounters `json:"sessionResolutions"`
 	Conflicts          ConflictCounts     `json:"conflicts"`
 }

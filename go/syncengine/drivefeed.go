@@ -18,8 +18,9 @@ import (
 
 // pollDriveChangesOnce drains Drive changes since meta["changeToken"], page by
 // page: it cascades folder updates, queues affected file paths at High priority
-// in one change batch, and commits the drain's newStartPageToken only once every
-// task of the batch has completed without error.
+// in one change batch, and commits the drain's newStartPageToken once every task
+// of the batch has finished (a failed path goes to the retry set; a task that
+// never ran, or was cancelled, keeps the token from being committed).
 func (e *Engine) pollDriveChangesOnce(ctx context.Context) error {
 	if e.syncBlocked() {
 		return nil
@@ -51,6 +52,10 @@ func (e *Engine) pollDriveChangesOnce(ctx context.Context) error {
 	// without a trash signal wait for the end of the drain, so the mass-deletion
 	// guard counts the whole drain at once.
 	heldMissing := make(map[string]bool)
+	// deferred holds file changes whose parent folder wasn't known on their page
+	// (it may come on a later one), by file ID; a later entry for the same file
+	// supersedes it.
+	deferred := make(map[string]gdrive.ChangeItem)
 	pageToken := token
 	for {
 		page, err := e.drive.ListChanges(ctx, pageToken)
@@ -62,7 +67,7 @@ func (e *Engine) pollDriveChangesOnce(ctx context.Context) error {
 			e.handleIOError(err, "ListChanges")
 			return err
 		}
-		affected, missing := e.applyChangePage(ctx, page)
+		affected, missing := e.applyChangePage(ctx, page, deferred)
 		if e.peerWroteIn(page) {
 			e.noteActivity(activityPeer)
 		}
@@ -76,6 +81,15 @@ func (e *Engine) pollDriveChangesOnce(ctx context.Context) error {
 		}
 		e.addToBatch(now)
 		if page.NextPageToken == "" {
+			// Every folder change of the drain is applied now; judge the rest.
+			affected, missing := e.applyDeferred(ctx, deferred)
+			for p := range affected {
+				if missing[p] {
+					heldMissing[p] = true
+				} else {
+					e.addToBatch([]string{p})
+				}
+			}
 			return e.finishDrain(ctx, token, page.NewStartPageToken, heldMissing)
 		}
 		pageToken = page.NextPageToken
@@ -84,10 +98,13 @@ func (e *Engine) pollDriveChangesOnce(ctx context.Context) error {
 
 // peerWroteIn reports whether a feed page holds a file last written or trashed
 // by another client (a stamp naming someone else): a peer is active.
+//
+// Only entries whose content or trash state changed from what this client last
+// recorded count: a file's stamp names its last writer, which may be long ago.
 func (e *Engine) peerWroteIn(page gdrive.ChangePage) bool {
 	me := e.cache.ClientID().ID
 	for _, ch := range page.Changes {
-		if ch.File == nil {
+		if ch.File == nil || !e.changedSinceRecorded(*ch.File) {
 			continue
 		}
 		for _, s := range []*syncstate.Stamp{ch.File.Write, ch.File.Trash} {
@@ -100,10 +117,16 @@ func (e *Engine) peerWroteIn(page gdrive.ChangePage) bool {
 }
 
 // isRejectedToken reports whether changes.list refused the stored token itself
-// (expired, or from another account), which no retry will fix.
+// (expired, or from another account), which no retry will fix: a 404, or a 400
+// whose error names the page token (400 alone is Drive's generic bad request).
 func isRejectedToken(err error) bool {
 	var apiErr *gdrive.APIError
-	return errors.As(err, &apiErr) && (apiErr.StatusCode == 400 || apiErr.StatusCode == 404)
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	msg := strings.ToLower(apiErr.Message)
+	return apiErr.StatusCode == 404 ||
+		(apiErr.StatusCode == 400 && (strings.Contains(msg, "pagetoken") || strings.Contains(msg, "page token")))
 }
 
 // replaceRejectedToken starts the feed over from a fresh token and asks for a
@@ -121,6 +144,21 @@ func (e *Engine) replaceRejectedToken(ctx context.Context, cause error) error {
 	e.RequestFullScan()
 	e.send(msgRequestPoll{}) // a drain from the fresh token reopens the gate
 	return nil
+}
+
+// changedSinceRecorded reports whether f's head revision or trash state differs
+// from what this client's record of it says (true for a file it doesn't know).
+func (e *Engine) changedSinceRecorded(f gdrive.DriveFile) bool {
+	rec, ok := e.cache.GetFileByDriveID(f.ID)
+	if !ok {
+		return true
+	}
+	for _, v := range rec.DriveVersions {
+		if v.FileID == f.ID {
+			return v.HeadRevisionID != f.HeadRevisionID || v.Trashed != f.Trashed
+		}
+	}
+	return rec.LastSynced == nil || rec.LastSynced.LastSyncedRevisionID != f.HeadRevisionID || f.Trashed
 }
 
 // addToBatch queues paths as part of the change batch of the current drain.
@@ -149,8 +187,9 @@ func (e *Engine) finishDrain(ctx context.Context, oldToken, newToken string, mis
 
 // applyChangePage applies one page of the feed: folder transitions first, then
 // files. It returns the paths to resolve and, among them, those found gone
-// without a trash signal (for the mass-deletion guard).
-func (e *Engine) applyChangePage(ctx context.Context, page gdrive.ChangePage) (affectedPaths, missing map[string]bool) {
+// without a trash signal (for the mass-deletion guard). A file change whose
+// parent folder isn't known yet goes into deferred (see applyDeferred).
+func (e *Engine) applyChangePage(ctx context.Context, page gdrive.ChangePage, deferred map[string]gdrive.ChangeItem) (affectedPaths, missing map[string]bool) {
 	rootID := e.cache.SyncRoot().RootFolderID
 	cfgDir := e.vault.ConfigDir()
 	affectedPaths = make(map[string]bool)
@@ -233,55 +272,82 @@ func (e *Engine) applyChangePage(ctx context.Context, page gdrive.ChangePage) (a
 			continue
 		}
 
-		if prevRec, known := e.cache.GetFileByDriveID(ch.FileID); known {
-			if ch.Removed || ch.File == nil || ch.File.Trashed {
-				affectedPaths[prevRec.Path] = true
-				// A trash is trusted; a removal (purge, lost access) is a missing file.
-				if (ch.File == nil || !ch.File.Trashed) && isGuardCandidate(prevRec) {
-					missing[prevRec.Path] = true
-				}
-				continue
-			}
-			parentRel, inScope := e.cache.ResolveFolderPath(ch.File.FirstParent())
-			if !inScope {
-				// Moved out of sync root: missing from the vault's point of view.
-				affectedPaths[prevRec.Path] = true
-				if isGuardCandidate(prevRec) {
-					missing[prevRec.Path] = true
-				}
-				continue
-			}
-			newPath := ch.File.Name
-			if parentRel != "" {
-				newPath = parentRel + "/" + ch.File.Name
-			}
-			if newPath != prevRec.Path && !isExcludedPath(newPath, cfgDir) {
-				// Drive-side rename/move detected.
-				if err := e.mirrorDriveRenameLocally(ctx, prevRec, *ch.File, newPath); err == nil {
-					continue
-				}
-			}
-			affectedPaths[prevRec.Path] = true
-			continue
-		}
-
-		if ch.Removed || ch.File == nil || ch.File.Trashed {
-			continue
-		}
-		parentRel, inScope := e.cache.ResolveFolderPath(ch.File.FirstParent())
-		if !inScope {
-			continue
-		}
-		relPath := ch.File.Name
-		if parentRel != "" {
-			relPath = parentRel + "/" + ch.File.Name
-		}
-		if !isExcludedPath(relPath, cfgDir) {
-			affectedPaths[relPath] = true
+		delete(deferred, ch.FileID) // this entry supersedes an earlier deferred one
+		if e.applyFileChange(ctx, ch, cfgDir, affectedPaths, missing, false) {
+			deferred[ch.FileID] = ch
 		}
 	}
 
 	return affectedPaths, missing
+}
+
+// applyDeferred judges, at the end of a drain, the file changes whose parent
+// folder wasn't known on their page: by now every folder change is applied, so a
+// file moved into a folder created later in the drain is a rename, not a loss.
+func (e *Engine) applyDeferred(ctx context.Context, deferred map[string]gdrive.ChangeItem) (affectedPaths, missing map[string]bool) {
+	affectedPaths, missing = make(map[string]bool), make(map[string]bool)
+	cfgDir := e.vault.ConfigDir()
+	for _, id := range slices.Sorted(maps.Keys(deferred)) {
+		e.applyFileChange(ctx, deferred[id], cfgDir, affectedPaths, missing, true)
+	}
+	return affectedPaths, missing
+}
+
+// applyFileChange applies one file entry of the feed, adding the paths to
+// resolve to affectedPaths and those gone without a trash signal to missing. If
+// the file's parent folder isn't known and final is false, it does nothing and
+// returns true: the caller defers the entry to the end of the drain.
+func (e *Engine) applyFileChange(ctx context.Context, ch gdrive.ChangeItem, cfgDir string, affectedPaths, missing map[string]bool, final bool) (deferIt bool) {
+	if prevRec, known := e.cache.GetFileByDriveID(ch.FileID); known {
+		if ch.Removed || ch.File == nil || ch.File.Trashed {
+			affectedPaths[prevRec.Path] = true
+			// A trash is trusted; a removal (purge, lost access) is a missing file.
+			if (ch.File == nil || !ch.File.Trashed) && isGuardCandidate(prevRec) {
+				missing[prevRec.Path] = true
+			}
+			return false
+		}
+		parentRel, inScope := e.cache.ResolveFolderPath(ch.File.FirstParent())
+		if !inScope {
+			if !final {
+				return true
+			}
+			// Moved out of sync root: missing from the vault's point of view.
+			affectedPaths[prevRec.Path] = true
+			if isGuardCandidate(prevRec) {
+				missing[prevRec.Path] = true
+			}
+			return false
+		}
+		newPath := ch.File.Name
+		if parentRel != "" {
+			newPath = parentRel + "/" + ch.File.Name
+		}
+		if newPath != prevRec.Path && !isExcludedPath(newPath, cfgDir) {
+			// Drive-side rename/move detected.
+			if err := e.mirrorDriveRenameLocally(ctx, prevRec, *ch.File, newPath); err == nil {
+				return false
+			}
+		}
+		affectedPaths[prevRec.Path] = true
+		return false
+	}
+
+	if ch.Removed || ch.File == nil || ch.File.Trashed {
+		return false
+	}
+	parentRel, inScope := e.cache.ResolveFolderPath(ch.File.FirstParent())
+	if !inScope {
+		return !final
+	}
+	relPath := ch.File.Name
+	if parentRel != "" {
+		relPath = parentRel + "/" + ch.File.Name
+	}
+	if !isExcludedPath(relPath, cfgDir) {
+		affectedPaths[relPath] = true
+	}
+	return false
 }
 
 // leaveFolderScope handles a known Drive folder that left the vault's sync scope

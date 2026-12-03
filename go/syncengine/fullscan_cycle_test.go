@@ -6,6 +6,7 @@ import (
 	"sync"
 	"testing"
 
+	"vaultshare/go/gdrive"
 	"vaultshare/go/settings"
 	"vaultshare/go/syncstate"
 )
@@ -65,13 +66,14 @@ func TestFullScanCycleResumesAndWraps(t *testing.T) {
 	first := &listedFolders{}
 	d.onListChildren = first.hook(nil)
 	d.mu.Lock()
-	d.failListChildrenID = all[2]
+	d.failListChildrenID, d.failListChildrenErr = all[2], gdrive.ErrOffline
 	d.mu.Unlock()
 	if err := eng.runFullScan(context.Background()); err == nil {
 		t.Fatalf("expected the interrupted scan to stop early")
 	}
+	eng.setOffline(false)
 	d.mu.Lock()
-	d.failListChildrenID = ""
+	d.failListChildrenID, d.failListChildrenErr = "", nil
 	d.mu.Unlock()
 	if !slices.Equal(first.ids, all[:3]) {
 		t.Fatalf("session 1 listed %v, want the first three folders in ID order %v", first.ids, all[:3])
@@ -136,5 +138,78 @@ func TestFullScanCycleFindsLocalOnlyFiles(t *testing.T) {
 		if !eng.isQueuedForTest(p) {
 			t.Fatalf("local-only %s was not queued", p)
 		}
+	}
+}
+
+// TestFullScanStepsPastAFailingFolder covers review finding 17: a folder that
+// keeps failing to list (no access, a server error) is logged and passed over,
+// the rest of the cycle still runs, and the cycle doesn't count as complete.
+func TestFullScanStepsPastAFailingFolder(t *testing.T) {
+	eng, _, d, _ := startedEngine(t, settings.DefaultSettings())
+	ids := seedCachedFolders(t, eng, d, "A", "B", "C")
+	d.mu.Lock()
+	d.failListChildrenID = ids[0] // a generic error: not offline, not auth
+	d.mu.Unlock()
+	seen := &listedFolders{}
+	d.onListChildren = seen.hook(nil)
+	if err := eng.runFullScan(context.Background()); err != nil {
+		t.Fatalf("one failing folder stopped the scan: %v", err)
+	}
+	for _, id := range ids[1:] {
+		if !slices.Contains(seen.ids, id) {
+			t.Fatalf("folder %s after the failing one wasn't scanned: %v", id, seen.ids)
+		}
+	}
+	if eng.cache.FullScan().Initialized {
+		t.Fatalf("a cycle with an unlisted folder must not count as complete")
+	}
+}
+
+// TestFullScanUsesCurrentFolderPath covers review findings 14 and 15: a folder
+// renamed since the cycle was planned is scanned under its new path, and one
+// moved out of the sync root is forgotten, not scanned.
+func TestFullScanUsesCurrentFolderPath(t *testing.T) {
+	ctx := context.Background()
+	eng, _, d, _ := startedEngine(t, settings.DefaultSettings())
+	ids := seedCachedFolders(t, eng, d, "old", "gone")
+	d.SeedFile(ids[0], "x.md", "x", 1_700_000_000_100, "")
+	// A subfolder of "gone", planned in the cycle too.
+	sub := d.SeedFolder(ids[1], "sub")
+	if err := eng.cache.PutFolders(ctx, []syncstate.FolderRecord{{DriveFolderID: sub.ID, ParentID: ids[1], Name: "sub", Path: "gone/sub"}}); err != nil {
+		t.Fatal(err)
+	}
+	d.SeedFile(sub.ID, "deep.md", "deep", 1_700_000_000_100, "")
+	// Another client renames "old" to "new" and moves "gone" out of the sync
+	// root. The cache has the new name and parent (as the feed would record),
+	// but the cycle's plan still holds the old paths.
+	outside := d.SeedFolder(d.vaultShareID, "Outside")
+	if _, err := d.MoveRenameFile(ctx, ids[0], d.rootID, d.rootID, "new"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.MoveRenameFile(ctx, ids[1], outside.ID, d.rootID, "gone"); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.cache.PutFolders(ctx, []syncstate.FolderRecord{
+		{DriveFolderID: ids[0], ParentID: d.rootID, Name: "new", Path: "old"},
+		{DriveFolderID: ids[1], ParentID: outside.ID, Name: "gone", Path: "gone"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seen := &listedFolders{}
+	d.onListChildren = seen.hook(nil)
+	if err := eng.runFullScan(ctx); err != nil {
+		t.Fatalf("runFullScan: %v", err)
+	}
+	if !eng.isQueuedForTest("new/x.md") || eng.isQueuedForTest("old/x.md") {
+		t.Fatalf("the renamed folder's file wasn't found under its new path")
+	}
+	if slices.Contains(seen.ids, ids[1]) || slices.Contains(seen.ids, sub.ID) {
+		t.Fatalf("a folder moved out of the sync root, or its subfolder, was scanned: %v", seen.ids)
+	}
+	if eng.isQueuedForTest("gone/sub/deep.md") {
+		t.Fatalf("a file under the moved-out folder was queued at its old path")
+	}
+	if _, ok := eng.cache.GetFolder(ids[1]); ok {
+		t.Fatalf("the out-of-root folder should be forgotten")
 	}
 }

@@ -97,6 +97,29 @@ func TestNormalizeSettings(t *testing.T) {
 	}
 }
 
+func TestNormalizeFullScanMinSpacing(t *testing.T) {
+	cases := []struct {
+		name     string
+		spacing  int
+		interval int
+		want     int
+	}{
+		{"default kept", 10, 1440, 10},
+		{"zero gets the default", 0, 1440, DefaultSettings().FullScanMinSpacingMin},
+		{"negative gets the default", -5, 1440, DefaultSettings().FullScanMinSpacingMin},
+		{"capped at the periodic interval", 120, 60, 60},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultSettings()
+			cfg.FullScanMinSpacingMin, cfg.FullScanIntervalMin = tc.spacing, tc.interval
+			if got := NormalizeSettings(cfg).FullScanMinSpacingMin; got != tc.want {
+				t.Fatalf("FullScanMinSpacingMin %d (interval %d) normalizes to %d, want %d", tc.spacing, tc.interval, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestNormalizeOpenLockTimeout(t *testing.T) {
 	cases := []struct {
 		name string

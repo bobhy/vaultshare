@@ -24,10 +24,8 @@ func syncedNotes(t *testing.T, eng *Engine, v *fakeVault, d *fakeDrive, n int) [
 
 // purgeDriveFiles deletes files from the fake Drive outright (Drive 404s from now on).
 func purgeDriveFiles(d *fakeDrive, files []gdrive.DriveFile) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	for _, f := range files {
-		delete(d.nodes, f.ID)
+		d.PurgeFile(f.ID)
 	}
 }
 
@@ -541,11 +539,11 @@ func TestFullScanQueuesGoneFilesWhenWalkStops(t *testing.T) {
 	delete(v.files, "Docs/gone.md")
 	v.mu.Unlock()
 	d.mu.Lock()
-	d.failListChildrenID = sub.ID
+	d.failListChildrenID, d.failListChildrenErr = sub.ID, gdrive.ErrOffline
 	d.mu.Unlock()
 
 	if err := eng.runFullScan(ctx); err == nil {
-		t.Fatalf("expected the injected walk failure")
+		t.Fatalf("expected the walk to stop when going offline")
 	}
 	if !eng.isQueuedForTest("Docs/gone.md") {
 		t.Fatalf("a file found gone before the walk stopped must still be queued")

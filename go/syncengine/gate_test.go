@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,11 +13,10 @@ import (
 	"vaultshare/go/syncstate"
 )
 
-// TestDrainGateAdmitsOnlyKnownInteractiveTasks covers rewrite plan P4.7: after
-// Resume the gate is closed until a drain is applied; meanwhile only an
-// interactive task on a file whose Drive ID is known runs. A create waits, even
-// when interactive, and so does ordinary High work.
-func TestDrainGateAdmitsOnlyKnownInteractiveTasks(t *testing.T) {
+// TestDrainGateHoldsEverythingUntilDrain covers rewrite plan P4.7 with the
+// absolute gate (decided 2026-12-02): after Resume nothing runs, not even an
+// opened file's task, until a drain has been applied; then everything does.
+func TestDrainGateHoldsEverythingUntilDrain(t *testing.T) {
 	ctx := context.Background()
 	h := newHarness(t, "B")
 	b := h.Device("B")
@@ -36,23 +37,17 @@ func TestDrainGateAdmitsOnlyKnownInteractiveTasks(t *testing.T) {
 			t.Fatalf("open %s: %v", p, err)
 		}
 	}
-
-	task := b.eng.tryTakeJob()
-	if task == nil || task.Path != "known.md" || task.Priority != PriorityInteractive {
-		t.Fatalf("gate closed: want only the known file's interactive task, got %+v", task)
+	if task := b.eng.tryTakeJob(); task != nil {
+		t.Fatalf("gate closed: %s (%v) ran before the drain", task.Path, task.Priority)
 	}
-	b.eng.finishJob(ctx, task, b.eng.executeTask(ctx, task))
-	if extra := b.eng.tryTakeJob(); extra != nil {
-		t.Fatalf("gate closed: %s (%v) ran before the drain; a create must wait", extra.Path, extra.Priority)
+	if files, _ := h.drive.LiveTree(); files["known.md"] != "v1\n" {
+		t.Fatalf("known.md was uploaded while the gate was closed")
 	}
-	if _, dup := h.drive.LiveTree(); len(dup) != 0 {
-		t.Fatalf("duplicates: %v", dup)
-	}
-	if files, _ := h.drive.LiveTree(); files["new.md"] != "" {
+	if files, _ := h.drive.LiveTree(); func() bool { _, ok := files["new.md"]; return ok }() {
 		t.Fatalf("new.md was created while the gate was closed")
 	}
 
-	h.Step(b) // the drain opens the gate; the rest runs
+	h.Step(b) // the drain opens the gate; everything runs
 	h.AssertConverged("v2", "fresh")
 }
 
@@ -63,9 +58,18 @@ func TestStartReturnsBeforeDriveCalls(t *testing.T) {
 	eng, _, d, _, _ := newTestEngine(t)
 	t.Cleanup(eng.Close)
 	release := make(chan struct{})
+	var once sync.Once
+	releaseCheck := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(releaseCheck) // never leave the startup job parked, even on failure
 	listed := make(chan struct{}, 1)
+	var listedEarly atomic.Bool
 	d.onAccountID = func() { <-release }
 	d.beforeListChanges = func(string) error {
+		select {
+		case <-release:
+		default:
+			listedEarly.Store(true) // changes.list before the account check ended
+		}
 		select {
 		case listed <- struct{}{}:
 		default:
@@ -81,19 +85,16 @@ func TestStartReturnsBeforeDriveCalls(t *testing.T) {
 			t.Fatalf("Start: %v", err)
 		}
 	case <-time.After(loopWait):
-		close(release)
 		t.Fatalf("Start waited on the Google account check")
 	}
-	select {
-	case <-listed:
-		t.Fatalf("changes.list was called before the account check finished")
-	default:
-	}
-	close(release)
+	releaseCheck()
 	select {
 	case <-listed:
 	case <-time.After(loopWait):
 		t.Fatalf("the startup job never drained the feed")
+	}
+	if listedEarly.Load() {
+		t.Fatalf("changes.list was called before the account check finished")
 	}
 }
 
@@ -129,6 +130,7 @@ func TestLoginSaveFailureKeepsEarlierHold(t *testing.T) {
 		t.Fatal(err)
 	}
 	eng, _, d, a, _ := newTestEngineWithStore(t, store)
+	t.Cleanup(eng.Close)
 	d.accountErr = errors.New("about.get: 503") // the start can't confirm the account
 	if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", false); err != nil {
 		t.Fatalf("Start: %v", err)

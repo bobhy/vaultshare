@@ -13,6 +13,7 @@ import type {
 	FullScanStatus,
 	GetConflictContentResult,
 	GlobalStatusEvent,
+	CatchUpStatus,
 	LatencyStats,
 	LogEntry,
 	QueueCounts,
@@ -109,6 +110,15 @@ function parseQueueCounts(value: unknown): QueueCounts {
 	};
 }
 
+function parseCatchUpStatus(value: unknown): CatchUpStatus {
+	const rec = asRecord(value, 'CatchUpStatus');
+	return {
+		running: expectBool(rec, 'running', 'CatchUpStatus'),
+		lastMs: expectNumber(rec, 'lastMs', 'CatchUpStatus'),
+		maxMs: expectNumber(rec, 'maxMs', 'CatchUpStatus'),
+	};
+}
+
 function parseLatencyStats(value: unknown): LatencyStats {
 	const rec = asRecord(value, 'LatencyStats');
 	return {
@@ -154,6 +164,7 @@ export function parseSyncStatusSnapshot(value: unknown): SyncStatusSnapshot {
 		queued: parseQueueCounts(rec.queued),
 		inFlight: expectNumber(rec, 'inFlight', 'SyncStatusSnapshot'),
 		highPriLatencyMs: parseLatencyStats(rec.highPriLatencyMs),
+		startupCatchUp: parseCatchUpStatus(rec.startupCatchUp),
 		sessionResolutions: parseResolutionCounters(rec.sessionResolutions),
 		conflicts: parseConflictCounts(rec.conflicts),
 	};

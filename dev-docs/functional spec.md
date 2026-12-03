@@ -253,6 +253,8 @@ Configurable timers grouped under an Advanced section in Settings:
   changes. Besides the timer, the plugin checks Drive whenever a file is opened or focused, Obsidian becomes visible, or the network
   comes back.
 - Periodic Full Scan audit timer.
+- Minimum time between automatic Full Scans (default 10 minutes), counted across sessions, so quitting and reopening Obsidian doesn't
+  start a new scan straight away. A scan you start yourself isn't held back.
 - Open file wait limit (proposed): the longest a newly opened file stays locked while a known Drive change for it is fetched
   (default 5 seconds; 0 means never wait).
 
@@ -331,6 +333,10 @@ The overlay is removed as soon as the file is up to date.
 The wait is limited by the **Open file wait limit** setting. If the new version has not arrived in that time (slow network, offline),
 the overlay is removed and the user can edit the version they have; when the Drive version does arrive, it is reconciled with their
 edits in the usual way. If the plugin does not yet know about a pending change, the file opens normally.
+
+Right after Obsidian starts, the plugin first catches up: it checks local changes made while it was closed and reads what changed in
+Google Drive, and nothing syncs until that is done (the Sync status view shows how long it took). A file opened during a long catch-up
+therefore waits for it; if the wait limit runs out first, the overlay goes away and the newer version is reconciled when it arrives.
 
 ## Multiple devices (proposed, not implemented yet)
 

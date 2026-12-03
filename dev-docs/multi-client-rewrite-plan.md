@@ -241,7 +241,8 @@ conflict.
   tests. The Go side exists (`Engine.RequestPoll`, `SetOpenPaths`, `SetVisible`; 4b).
 - [ ] **P7.2** `src/main.ts`: register visible/hidden (`setVisible`), `online` and `active-leaf-change` triggers and `layout-change` → `setOpenPaths`, all
   through `this.register*`.
-- [ ] **P7.3** Settings: **Open file wait limit** under Advanced, in both the declarative definitions and the `display()` fallback.
+- [ ] **P7.3** Settings: **Open file wait limit** and **Minimum time between Full Scans** (`fullScanMinSpacingMin`) under Advanced,
+  in both the declarative definitions and the `display()` fallback.
 - [ ] **P7.4** For the conflict kinds and choices P5.8 adds: `ConflictItem`, `ReconcileView` and the status counts.
 
 **Exit**: `npm test`, `npm run build`, `npm run lint` green.
@@ -282,3 +283,16 @@ Review findings and ideas outside the current phase's scope.
 - **For Phase 7 (UI)**, added 2026-12-02: toolbar status icons. One shows a Full Scan is in progress (its round-robin cycle hasn't
   come back to where this session started). Another shows the start-up catch-up is still running: the local changes diff and the
   `changes.list` drain (the drain gate is closed). Go needs to report both states, for example as fields of `GlobalStatusEvent`.
+- **4b review round done (2026-12-02)**. Decided: absolute drain gate (no interactive exception); every loop start is a session start
+  (startup job, drain, then scan); closing the gate abandons the current batch; first Full Scan only after the first drain; automatic
+  scans at least `FullScanMinSpacingMin` apart (new setting, default 10, across sessions; **Scan now** doesn't wait); startup catch-up
+  duration on the Sync status page. Fixed: findings 4–11, 13–17 and the nits (regression tests in `review4b_test.go`,
+  `scanspacing_test.go`, `drivefeed_test.go`, `fullscan_cycle_test.go`). Not tested directly: finding 11 (a cancelled retry is
+  re-armed). The design, spec and bridge docs are updated.
+- **Revisit later (added 2026-12-02)**: let an opened file bypass the drain gate again. The gate is absolute for now, so a file opened
+  during a long first drain waits for it (and, past the **Open file wait limit**, the user edits the stale version and the change is
+  merged later). The dropped exception let an interactive task on a known Drive ID run while the gate was closed. If it comes back,
+  it needs the three guards discussed on 2026-12-02: only after the startup job has confirmed the account; not while a queued rename
+  or folder action touches the path; and "known" means the DB record (or the feed entry) has the Drive ID, not a Full Scan entry. It
+  also needs the open file resolved by Drive ID rather than by path, so a folder rename later in the same drain can't make it look
+  missing. Decide after the Phase 8 two-device check shows how long first drains really take.

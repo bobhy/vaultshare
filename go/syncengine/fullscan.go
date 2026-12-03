@@ -2,7 +2,9 @@ package syncengine
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -91,19 +93,17 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 	e.metrics.UpdateFullScan(scanned, totalEstimate, e.now())
 
 	order, queue := e.scanCycle(rootID, meta.NextFolderID, cfgDir)
-	inQueue := make(map[string]bool, len(queue))
-	for _, it := range queue {
-		inQueue[it.folderID] = true
+	inOrder := make(map[string]bool, len(order))
+	for _, id := range order {
+		inOrder[id] = true
 	}
-	// foldersAt counts the folders at each path still to visit this session, so a
-	// directory's local-only check runs once all its (duplicate) folders were seen.
-	foldersAt := make(map[string]int)
-	for _, it := range queue {
-		foldersAt[it.relDir]++
-	}
+	inQueue := maps.Clone(inOrder)
 
 	seenDrivePaths := make(map[string]bool, len(localPaths))
-	var localOnly []string
+	// complete stays true only if every folder of the cycle was listed; the
+	// local-only and orphan checks need that, since they compare against the
+	// whole Drive tree.
+	complete := true
 	// Synced files found gone locally are held back until the cycle ends so the
 	// mass-deletion guard can count them. If the cycle stops early, they're queued
 	// anyway (individually; each resolves as a trusted trash or a missing file).
@@ -128,13 +128,31 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 		cur := queue[0]
 		queue = queue[1:]
 
+		// The cached path may have changed since the cycle was planned (an earlier
+		// listing this session, or the feed), and a folder moved out of the sync
+		// root is no longer the vault's: take both from the cache now.
+		if relDir, inScope := e.currentScanPath(cur.folderID, rootID, cfgDir, inOrder[cur.folderID]); !inScope {
+			if f, ok := e.cache.GetFolder(cur.folderID); ok {
+				e.forgetFolderSubtree(ctx, f)
+			}
+			e.advanceScanCursor(ctx, order, inOrder, cur.folderID)
+			continue
+		} else if relDir != "" || cur.folderID == rootID {
+			cur.relDir = relDir
+		}
+
 		childFolders, childFiles, err := e.drive.ListChildren(ctx, cur.folderID)
 		switch {
 		case gdrive.IsNotFound(err):
 			_ = e.cache.DeleteFolder(ctx, cur.folderID) // gone from Drive: forget it
-		case err != nil:
+		case err != nil && (ctx.Err() != nil || gdrive.IsAuthError(err) || errors.Is(err, gdrive.ErrOffline)):
 			e.handleIOError(err, "FullScan ListChildren "+cur.relDir)
 			return err // the cycle resumes at this folder next time
+		case err != nil:
+			// One folder that keeps failing (no access, a server error) must not
+			// stop every scan: step past it, and count this cycle as incomplete.
+			e.log(settings.LogWarning, "Full Scan skipped a folder it couldn't list", cur.relDir+": "+err.Error())
+			complete = false
 		default:
 			found, err := e.processScanFolders(ctx, cur, childFolders, cfgDir)
 			if err != nil {
@@ -143,29 +161,26 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 			for _, it := range found {
 				if !inQueue[it.folderID] {
 					inQueue[it.folderID] = true
-					foldersAt[it.relDir]++
 					queue = append(queue, it)
 				}
 			}
 			e.processScanFiles(ctx, cur, childFiles, cfgDir, localPaths, seenDrivePaths, &goneLocally, &scanned, &totalEstimate)
 		}
-
-		if foldersAt[cur.relDir]--; foldersAt[cur.relDir] == 0 {
-			localOnly = append(localOnly, e.localOnlyIn(cur.relDir, localByDir, seenDrivePaths)...)
-		}
-		meta = e.cache.FullScan()
-		meta.NextFolderID = nextInCycle(order, cur.folderID)
-		_ = e.cache.PutFullScan(ctx, meta)
+		e.advanceScanCursor(ctx, order, inOrder, cur.folderID)
 		e.metrics.UpdateFullScan(scanned, totalEstimate, e.now())
 	}
 
-	// Local files in directories with no Drive folder at all were in no listing.
-	for dir, paths := range localByDir {
-		if dir != "" && len(e.cache.GetFoldersByPath(dir)) == 0 {
-			localOnly = append(localOnly, paths...)
+	// Local files no Drive listing showed. Only a complete cycle saw every folder
+	// (duplicates included), so only then is "not seen" meaningful.
+	var localOnly []string
+	if complete {
+		for p := range localPaths {
+			if !seenDrivePaths[p] {
+				localOnly = append(localOnly, p)
+			}
 		}
+		slices.Sort(localOnly)
 	}
-	slices.Sort(localOnly)
 
 	// Synced files gone on either side go past the mass-deletion guard before any
 	// is dispatched.
@@ -203,6 +218,11 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 		}
 		e.enqueue(relPath, PriorityBulk, "fullscan", 0)
 		e.metrics.UpdateFullScan(scanned, max(totalEstimate, scanned), e.now())
+	}
+
+	if !complete {
+		e.log(settings.LogInfo, "Full Scan finished an incomplete cycle; some folders couldn't be listed", fmt.Sprintf("scanned=%d", scanned))
+		return nil
 	}
 
 	// Records found neither on Drive nor locally (the cycle saw every folder).
@@ -267,16 +287,42 @@ func nextInCycle(order []string, id string) string {
 	return order[i]
 }
 
-// localOnlyIn returns the local files directly in dir that no Drive listing of
-// dir showed.
-func (e *Engine) localOnlyIn(dir string, localByDir map[string][]string, seen map[string]bool) []string {
-	var out []string
-	for _, p := range localByDir[dir] {
-		if !seen[p] {
-			out = append(out, p)
-		}
+// currentScanPath returns folderID's vault path as the cache knows it now, and
+// whether the folder is still inside the sync root. A folder found during this
+// cycle (not planned) may be missing from the cache and keeps the path it was
+// queued with: relDir is "". A planned folder missing from the cache has been
+// forgotten since (its parent left the sync root, or it is gone): out of scope.
+func (e *Engine) currentScanPath(folderID, rootID, cfgDir string, planned bool) (relDir string, inScope bool) {
+	if folderID == rootID {
+		return "", true
 	}
-	return out
+	f, ok := e.cache.GetFolder(folderID)
+	if !ok {
+		return "", !planned
+	}
+	parentRel, inScope := e.cache.ResolveFolderPath(f.ParentID)
+	if !inScope {
+		return "", false
+	}
+	relDir = f.Name
+	if parentRel != "" {
+		relDir = parentRel + "/" + f.Name
+	}
+	return relDir, !isExcludedPath(relDir, cfgDir)
+}
+
+// advanceScanCursor records that the cycle finished folderID: the next session
+// resumes at the following ID. Folders found during this cycle aren't in the
+// cycle's order and leave the cursor where it is.
+func (e *Engine) advanceScanCursor(ctx context.Context, order []string, inOrder map[string]bool, folderID string) {
+	if !inOrder[folderID] {
+		return
+	}
+	meta := e.cache.FullScan()
+	meta.NextFolderID = nextInCycle(order, folderID)
+	if err := e.cache.PutFullScan(ctx, meta); err != nil && ctx.Err() == nil {
+		e.log(settings.LogWarning, "Full Scan couldn't save its progress", err.Error())
+	}
 }
 
 // processScanFolders records the subfolders of cur (the canonical one of each

@@ -212,8 +212,12 @@ type EventSink interface {
   active file is popped first. The lane is small by construction (open tabs only), so it cannot starve `PriorityHigh`.
 - **Nothing here delays plugin load**: `onload` starts no sync work; `start` returns once the DB is loaded and the local stat diff is
   queued (offline renames it finds are queued as actions, not mirrored inside `start`). Its Drive work (account check, sync root, first
-  token) runs as the startup system job, followed by a drain and one Full Scan per start. The feed drain, Full Scan and all tasks run afterwards in the coordinator and workers. The only thing that ever
-  holds the user is the open-file lock, and only for one file at a time.
+  token) runs as the startup system job. **Every loop start is a session start** (`Start`, and the restart after a scope reset): the
+  startup job, then a drain behind the closed gate, then, once the gate opens, a Full Scan if `FullScanMinSpacingMin` (default 10
+  minutes) has passed since the last scan started, across sessions; otherwise the scan waits until it has. A **Scan now** from the
+  user doesn't wait. The duration of the startup catch-up (local diff plus first drain) is on the Sync status page
+  (`SyncStatusSnapshot.StartupCatchUp`). The only thing that ever holds the user is the open-file lock, and only for one file at a
+  time.
 - **Queue deduplication & per-path execution lock**:
   - `queued map[string]*Task` indexes items currently waiting in either lane (`High` or `Bulk`).
   - `inFlight map[string]bool` tracks paths currently executing in a worker; tasks are removed from `queued` upon worker pickup.
@@ -379,9 +383,11 @@ and which wait for the user is decided per entry in §8; the rules below are the
 
 ## 5. Full Scan Walker
 
-- **Triggers**: Startup (after fast local stat diff), periodic audit timer (Advanced settings), mobile wake, and manual `Full Scan` command.
-- **Pause coupling**: Checks `engine.IsPaused()` before each directory/chunk step and parks on a resume signal while paused (zero Drive API calls
-  while paused).
+- **Triggers**: each session start, once its first drain has opened the gate; the periodic audit timer (`FullScanIntervalMin`); and the
+  manual `Full Scan` command. Automatic scans start at least `FullScanMinSpacingMin` apart, across sessions too.
+- **Pause coupling**: checks the holds before each folder; when sync is paused (or otherwise held) the scan stops, keeping its cycle
+  position, and the next scan continues the cycle (zero Drive API calls while paused). (Earlier wording said it parked on a resume
+  signal; the code returns, and the round-robin cursor makes that equivalent.)
 - **Round-robin cycle** (decided 2026-12-02, replacing a randomized order): a scan is one cycle over every known Drive folder ID (the
   sync root and the cached `FolderRecord`s) sorted by ID. It starts at `meta["fullScan"].NextFolderID`, records the next ID after each
   folder it finishes, wraps from the end of the list to the start, and stops back at the folder this session started from. Folders done
@@ -431,9 +437,10 @@ and which wait for the user is decided per entry in §8; the rules below are the
   `OpenLockTimeoutMs` with the file untouched, and the late write then merges edits typed after the release; `0` never locks early; an
   open with no known change never locks before its write.
 - Interactive lane, gate and start (`interactive_test.go`, `gate_test.go`, `drivefeed_test.go`, `cadence_test.go`): `PriorityInteractive`
-  preempts `PriorityHigh`, active file first; an interactive task on a known Drive ID runs while the drain gate is closed and a create
-  does not; `pendingRemote` is filled per page and by Full Scan, and cleared on task completion; `start` returns before the first
-  `changes.list` call; the poll cadence on a virtual clock; a failing path doesn't hold back the token.
+  preempts `PriorityHigh`, active file first; nothing runs while the drain gate is closed; `pendingRemote` is filled per page and by
+  Full Scan, and cleared on a task's success; `start` returns before the first `changes.list` call; the poll cadence on a virtual clock;
+  a failing path doesn't hold back the token; the first scan waits for the drain and scans are spaced (`scanspacing_test.go`); the
+  review-round regressions (`review4b_test.go`).
 - N-version resolution: duplicate Drive files folded by `Merge`, skipped by `Keep Drive` to fall through to `Manual resolution`.
 - Modify-vs-delete and missing-without-trash → `Conflict{Kind: "missing"}`; a Drive `404` flags `missing`, never a local trash; a path
   already flagged `missing` is never deleted automatically.
@@ -476,12 +483,15 @@ Written in the same request as the change they describe. Keys are short because 
 
 ### Pull Before Push (Client Was Offline, or Just Started)
 
-- **Drain gate**: at start, login, **Resume sync** and after going offline, workers stay parked until one full `changes.list` drain
-  from the persisted token has been ingested (implemented in rewrite plan 4b; closing it asks for a poll). Reason: folder renames, moves and trashes made by other clients must reach the `folders`
-  cache before any path-based task runs, or a queued upload would re-create a file at its old path.
-  - **Exception**: a `PriorityInteractive` task for a file whose Drive ID is known (from its record or its feed entry) runs while the
-    gate is closed. It reads and writes that file by ID, so it cannot re-create anything at a stale path. A task that would *create* a
-    Drive file waits for the gate like every other.
+- **Drain gate**: at every session start, login, **Resume sync** and after going offline, workers stay parked until one full
+  `changes.list` drain from the persisted token has been ingested. Reason: folder renames, moves and trashes made by other clients must
+  reach the `folders` cache before any path-based task runs, or a queued upload would re-create a file at its old path.
+  - **The gate is absolute** (decided 2026-12-02): no task runs while it is closed, not even the opened file's. An earlier design let an
+    interactive task on a file with a known Drive ID through; that exception caused several races (a task during the startup account
+    check, overtaking a queued rename) and was dropped. The cost: during a long first drain an opened file waits for the drain.
+  - Lifting a hold (Resume, login) closes the gate in the same coordinator step, so no queued upload runs before the drain. Closing the
+    gate abandons the current change batch (its token is never committed; the next drain re-reads from the saved token). Going offline
+    closes it without asking for a poll; the next successful poll reopens it.
 - **Per-task fresh state**: each task then gathers both sides anew (§4, Phase 1) and compares the Drive head with its baseline. If the
   head is still the baseline revision, the local change uploads. Otherwise it is a content conflict (C1, C2), resolved before upload.
 - **Last check**: `GetFileMeta` immediately before `UpdateFile` (existing), now also reading the stamps.
@@ -511,8 +521,9 @@ file the engine already knows is out of date:
 - **Only when already known**: if the file's change has not been ingested yet, the file opens unlocked. The open task's own fresh
   check of that file (§4, Phase 1) still finds the change and locks late. Tabs restored at startup are in this case until the drain
   reaches their entries.
-- **Priority while waiting**: the task is in `PriorityInteractive` and passes the drain gate (exception above), so the file the user is
-  waiting on is resolved ahead of the rest of the catch-up.
+- **Priority while waiting**: the task is in `PriorityInteractive`, so it is the first to run once the drain gate opens. During a long
+  first drain that can be after the **Open file wait limit**: the overlay is then removed with the file unchanged, and the Drive version,
+  when it arrives, is reconciled with any edits as usual (C1).
 
 ### Lost-Write Detection (No Conditional Write)
 

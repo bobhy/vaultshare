@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"vaultshare/go/gdrive"
 	"vaultshare/go/syncstate"
 )
 
@@ -121,8 +122,14 @@ func TestFeedMassMissingGuardCountsWholeDrain(t *testing.T) {
 	for i := range n {
 		h.drive.PurgeFile(h.drive.fileNamed(t, fmt.Sprintf("m%02d.md", i)).ID)
 	}
+	pages := 0
+	h.drive.beforeListChanges = func(string) error { pages++; return nil }
 	if err := a.eng.pollDriveChangesOnce(ctx); err != nil {
 		t.Fatalf("poll: %v", err)
+	}
+	h.drive.beforeListChanges = nil
+	if pages < 3 {
+		t.Fatalf("the drain took %d pages; the test needs the missing files spread over several", pages)
 	}
 	if !a.eng.IsPaused() {
 		t.Fatalf("the guard did not trip for %d missing files spread over pages of 10", n)
@@ -149,5 +156,62 @@ func TestRejectedTokenStartsOver(t *testing.T) {
 	}
 	if err := a.eng.pollDriveChangesOnce(ctx); err != nil {
 		t.Fatalf("poll after recovery: %v", err)
+	}
+}
+
+// TestFeedMoveIntoFolderFromLaterPage covers review finding 13: a file moved
+// into a folder whose own feed entry comes on a later page is mirrored as a
+// rename once the drain ends, not taken for a file that left the vault.
+func TestFeedMoveIntoFolderFromLaterPage(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, "A", "B")
+	a, b := h.Device("A"), h.Device("B")
+	h.Edit(a, "note.md", "hello\n")
+	h.Settle()
+
+	// Another client: create folder X, move the note into it, then rename X, so
+	// X's latest entry comes after the note's.
+	x := h.drive.SeedFolder(h.drive.rootID, "X")
+	note := h.drive.fileNamed(t, "note.md")
+	if _, err := h.drive.MoveRenameFile(ctx, note.ID, x.ID, h.drive.rootID, "note.md"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.drive.MoveRenameFile(ctx, x.ID, h.drive.rootID, h.drive.rootID, "Y"); err != nil {
+		t.Fatal(err)
+	}
+	h.drive.feedPageSize = 1
+
+	if err := b.eng.pollDriveChangesOnce(ctx); err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+	h.drain(b)
+	if got, ok := b.vault.GetText("Y/note.md"); !ok || got != "hello\n" {
+		t.Fatalf("the move wasn't mirrored as a rename into Y/: ok=%v %q", ok, got)
+	}
+	if conflicts := b.eng.ListConflicts(); len(conflicts) != 0 {
+		t.Fatalf("the moved note was flagged: %+v", conflicts)
+	}
+	h.drive.feedPageSize = 0
+	h.AssertConverged("hello")
+}
+
+func TestIsRejectedToken(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"404", &gdrive.APIError{StatusCode: 404, Message: "Drive API error (404): not found"}, true},
+		{"400 naming the page token", &gdrive.APIError{StatusCode: 400, Message: `Drive API error (400): {"location":"pageToken"}`}, true},
+		{"400 for something else", &gdrive.APIError{StatusCode: 400, Message: "Drive API error (400): invalid fields"}, false},
+		{"500", &gdrive.APIError{StatusCode: 500, Message: "pageToken"}, false},
+		{"not an API error", errors.New("pageToken"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isRejectedToken(tc.err); got != tc.want {
+				t.Fatalf("isRejectedToken = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

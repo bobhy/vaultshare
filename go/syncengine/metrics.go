@@ -110,6 +110,44 @@ type metricsTracker struct {
 	fullScan           settings.FullScanStatus
 	fullScanStartedAt  time.Time
 	sessionResolutions settings.ResolutionCounters
+	catchUp            settings.CatchUpStatus
+	catchUpStartedAt   time.Time
+}
+
+// StartCatchUp starts timing a session's startup catch-up (local diff, then the
+// first drain).
+func (m *metricsTracker) StartCatchUp(now time.Time) {
+	m.mu.Lock()
+	m.catchUp.Running = true
+	m.catchUpStartedAt = now
+	m.mu.Unlock()
+}
+
+// FinishCatchUp records the catch-up's duration; it does nothing when no
+// catch-up is being timed (a later reopening of the drain gate).
+func (m *metricsTracker) FinishCatchUp(now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.catchUp.Running {
+		return
+	}
+	m.catchUp.Running = false
+	m.catchUp.LastMs = now.Sub(m.catchUpStartedAt).Milliseconds()
+	m.catchUp.MaxMs = max(m.catchUp.MaxMs, m.catchUp.LastMs)
+}
+
+// CancelCatchUp stops timing a catch-up that won't finish (a failed Start).
+func (m *metricsTracker) CancelCatchUp() {
+	m.mu.Lock()
+	m.catchUp.Running = false
+	m.mu.Unlock()
+}
+
+// CatchUp returns the catch-up timing.
+func (m *metricsTracker) CatchUp() settings.CatchUpStatus {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.catchUp
 }
 
 func (m *metricsTracker) RecordHighPriLatency(d time.Duration) {

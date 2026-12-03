@@ -213,27 +213,9 @@ func (q *workQueue) popActionLocked() (*SyncTask, bool) {
 	return head, true
 }
 
-// PopInteractiveWhere pops the first runnable interactive task whose path ok
-// accepts, the active file first, ignoring the action lane's FIFO barrier. The
-// drain gate uses it to let through only interactive tasks on a known Drive ID.
-func (q *workQueue) PopInteractiveWhere(ok func(path string) bool) (*SyncTask, bool) {
-	if q.active != "" && slices.Contains(q.interactiveLane, q.active) && !q.unavailable(q.active) && ok(q.active) {
-		q.interactiveLane = removePath(q.interactiveLane, q.active)
-		task := q.queued[q.active]
-		delete(q.queued, q.active)
-		q.inFlight[q.active] = task
-		return task, true
-	}
-	return q.popFromLaneWhere(&q.interactiveLane, ok)
-}
-
 func (q *workQueue) popFromLaneLocked(lane *[]string) (*SyncTask, bool) {
-	return q.popFromLaneWhere(lane, func(string) bool { return true })
-}
-
-func (q *workQueue) popFromLaneWhere(lane *[]string, ok func(path string) bool) (*SyncTask, bool) {
 	for i, p := range *lane {
-		if q.unavailable(p) || !ok(p) {
+		if q.unavailable(p) {
 			continue
 		}
 		task := q.queued[p]

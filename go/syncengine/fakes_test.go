@@ -227,16 +227,19 @@ type fakeDrive struct {
 	failDownloadID string
 	// failListChildrenID makes ListChildren fail for that folder.
 	failListChildrenID string
-	failTrashID        string
-	accountID          string
-	accountErr         error
-	onAccountID        func()
-	onFindInParents    func()
-	beforeCreateHook   func()
-	beforeUpdateHook   func(fileID string)
-	onListChildren     func(folderID string)
-	onDownloadFile     func(fileID string)
-	onGetFileMeta      func(fileID string)
+	// failListChildrenErr, when set, is the error that listing returns (default:
+	// a generic one, which Full Scan steps past).
+	failListChildrenErr error
+	failTrashID         string
+	accountID           string
+	accountErr          error
+	onAccountID         func()
+	onFindInParents     func()
+	beforeCreateHook    func()
+	beforeUpdateHook    func(fileID string)
+	onListChildren      func(folderID string)
+	onDownloadFile      func(fileID string)
+	onGetFileMeta       func(fileID string)
 
 	// recordFeed turns on the automatic change feed: every mutation appends an
 	// entry, and GetStartPageToken / ListChanges follow page tokens the way Drive
@@ -372,6 +375,9 @@ func (d *fakeDrive) ListChildren(_ context.Context, folderID string) ([]gdrive.D
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.failListChildrenID != "" && d.failListChildrenID == folderID {
+		if d.failListChildrenErr != nil {
+			return nil, nil, d.failListChildrenErr
+		}
 		return nil, nil, errors.New("injected ListChildren error")
 	}
 	var folders, files []gdrive.DriveFile
@@ -655,8 +661,11 @@ func (d *fakeDrive) GetStartPageToken(_ context.Context) (string, error) {
 // each file at most once, at its latest position, with its current state; a file
 // that no longer exists is reported as removed.
 func (d *fakeDrive) ListChanges(_ context.Context, pageToken string) (gdrive.ChangePage, error) {
-	if d.beforeListChanges != nil {
-		if err := d.beforeListChanges(pageToken); err != nil {
+	d.mu.Lock()
+	hook := d.beforeListChanges
+	d.mu.Unlock()
+	if hook != nil {
+		if err := hook(pageToken); err != nil {
 			return gdrive.ChangePage{}, err
 		}
 	}
@@ -679,20 +688,25 @@ func (d *fakeDrive) ListChanges(_ context.Context, pageToken string) (gdrive.Cha
 	d.changes = nil
 	// A token is never moved backwards: past the visible end there is nothing yet.
 	end := max(d.visibleFeedEndLocked(), from)
-	next := ""
-	if d.feedPageSize > 0 && end-from > d.feedPageSize {
-		end = from + d.feedPageSize
-		next = feedTokenPrefix + strconv.Itoa(end)
-	}
+	// Like Drive, each file appears once in the range read, at its latest change;
+	// pages are then cut from that list.
 	last := make(map[string]int, end-from)
 	for i := from; i < end; i++ {
 		last[d.feed[i].fileID] = i
 	}
+	var picks []int
 	for i := from; i < end; i++ {
-		e := d.feed[i]
-		if last[e.fileID] != i {
-			continue
+		if last[d.feed[i].fileID] == i {
+			picks = append(picks, i)
 		}
+	}
+	next := ""
+	if d.feedPageSize > 0 && len(picks) > d.feedPageSize {
+		picks = picks[:d.feedPageSize]
+		next = feedTokenPrefix + strconv.Itoa(picks[len(picks)-1]+1)
+	}
+	for _, i := range picks {
+		e := d.feed[i]
 		n, ok := d.nodes[e.fileID]
 		if !ok {
 			out = append(out, gdrive.ChangeItem{FileID: e.fileID, Removed: true})
@@ -910,6 +924,11 @@ func newTestEngineWithStore(t *testing.T, store syncstate.Store) (*Engine, *fake
 }
 
 // Test access to coordinator state, by message like any other caller.
+
+// gateClosedForTest reports whether the drain gate is closed.
+func (e *Engine) gateClosedForTest() bool {
+	return call(e, func(r chan bool) any { return msgGateClosedForTest{reply: r} })
+}
 
 // takeJobIgnoringHoldsForTest takes the next queued task even while sync is held,
 // or nil when none is runnable.

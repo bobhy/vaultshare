@@ -44,8 +44,9 @@ type pendingCreateEntry struct {
 type changeBatch struct {
 	id            uint64
 	newStartToken string
-	pending       map[string]bool
-	aborted       bool
+	// pending counts, per path, the batch's tasks still to finish.
+	pending map[string]int
+	aborted bool
 	// drained is set when the drain that feeds this batch has read its last page.
 	drained bool
 }

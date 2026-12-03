@@ -224,6 +224,7 @@ func (e *Engine) GetStatusSnapshot() settings.SyncStatusSnapshot {
 		},
 		InFlight:           inFlight,
 		HighPriLatencyMs:   lat,
+		StartupCatchUp:     e.metrics.CatchUp(),
 		SessionResolutions: res,
 		Conflicts:          e.cache.ConflictCounts(),
 	}
@@ -390,7 +391,7 @@ func (e *Engine) ClearAllState(ctx context.Context) error {
 		}
 		e.setPaused(false)
 		return nil
-	}, false)
+	})
 	if err != nil {
 		return err
 	}

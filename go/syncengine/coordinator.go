@@ -92,6 +92,12 @@ type coState struct {
 	// before push): until a full changes.list drain has been applied, only an
 	// interactive task on a file whose Drive ID is known may run.
 	gateClosed bool
+	// scanAfterDrain asks for the session's first Full Scan once the first drain
+	// has opened the gate; scanTimer delays an automatic scan until
+	// minAutoScanSpacing has passed since the last one started.
+	scanAfterDrain bool
+	scanTimer      *time.Timer
+
 	// gateEnabled turns the drain gate on (Start with loops, or a test that opts
 	// in). While off, closing it does nothing: step-driven tests poll themselves.
 	gateEnabled bool
@@ -210,12 +216,16 @@ func (c *coState) run() {
 	heartbeat := time.NewTicker(statusHeartbeatPeriod)
 	defer heartbeat.Stop()
 	for {
-		var pollC <-chan time.Time
+		var pollC, scanC <-chan time.Time
 		if c.sys.pollTimer != nil {
 			pollC = c.sys.pollTimer.C
 		}
+		if c.scanTimer != nil {
+			scanC = c.scanTimer.C
+		}
 		select {
 		case <-c.co.quit:
+			c.stopScanTimer()
 			c.sys.stopTimer()
 			c.local.stopAllTimers()
 			c.stopRetries()
@@ -226,6 +236,9 @@ func (c *coState) run() {
 			c.sys.pollTimer = nil
 			c.sys.pollDue = true
 			c.dispatchSystem()
+		case <-scanC:
+			c.scanTimer = nil
+			c.requestAutoScan()
 		case <-heartbeat.C:
 			if c.h.loopsActive {
 				c.sys.accountCheckDue = true
@@ -251,19 +264,26 @@ func (c *coState) handle(m any) {
 		c.publish()
 		m.reply <- prev
 	case msgSetPaused:
+		resumed := c.h.paused && !m.v
 		c.h.paused = m.v
 		c.publish()
+		if resumed {
+			// Pull before push: no queued upload runs before the drain. The hold is
+			// cleared first, so the drain poll this asks for isn't skipped as held.
+			c.closeGate()
+		}
 		c.afterHoldsChanged()
 		m.reply <- ack{}
 	case msgSetNeedsLogin:
 		c.setNeedsLogin(m.v)
 		m.reply <- ack{}
 	case msgSetOffline:
-		if m.v && !c.h.offline {
-			c.closeGate() // a drain is needed again once back online
-		}
+		wasOffline := c.h.offline
 		c.h.offline = m.v
 		c.publish()
+		if m.v && !wasOffline {
+			c.closeGate() // a drain is needed again once back online; no poll now
+		}
 		m.reply <- ack{}
 	case msgCloseGate:
 		if m.enable {
@@ -274,8 +294,14 @@ func (c *coState) handle(m any) {
 	case msgOpenGate:
 		c.openGate()
 		m.reply <- ack{}
+	case msgGateClosedForTest:
+		m.reply <- c.gateClosed
 	case msgSetLoginPending:
+		confirmed := c.h.loginPending && !m.v
 		c.h.loginPending = m.v
+		if confirmed {
+			c.closeGate() // after clearing the hold, so the drain poll runs
+		}
 		c.publish()
 		c.afterHoldsChanged()
 		m.reply <- ack{}
@@ -305,7 +331,7 @@ func (c *coState) handle(m any) {
 
 	// System jobs: poll, Full Scan, account check (this file).
 	case msgSetLoops:
-		c.setLoops(m.active, m.initialScan)
+		c.setLoops(m.active)
 		m.reply <- ack{}
 	case msgWakePoll:
 		c.sys.pollDue = true
@@ -314,10 +340,10 @@ func (c *coState) handle(m any) {
 		c.requestPoll()
 	case msgSetVisible:
 		c.hidden = !m.visible
+		c.armPollTimer()
 		if m.visible {
 			c.requestPoll()
 		}
-		c.armPollTimer()
 		m.reply <- ack{}
 	case msgActivity:
 		wasActive := c.cadenceActive()
@@ -333,7 +359,10 @@ func (c *coState) handle(m any) {
 			}
 		}
 		if !wasActive && c.cadenceActive() {
-			c.armPollTimer() // switch to the active cadence now
+			// Switch to the active cadence now, unless a poll is already due sooner.
+			if d := c.pollInterval(); c.sys.pollTimer == nil || c.now().Add(d).Before(c.pollTimerDue) {
+				c.armPollTimer()
+			}
 		}
 	case msgRequestFullScan:
 		c.sys.scanDue = true
@@ -407,7 +436,9 @@ type (
 		reply  chan ack
 	}
 	msgOpenGate struct{ reply chan ack }
-	msgNotice   struct {
+	// msgGateClosedForTest reports whether the drain gate is closed (tests).
+	msgGateClosedForTest struct{ reply chan bool }
+	msgNotice            struct {
 		text  string
 		reply chan ack
 	}
@@ -425,19 +456,65 @@ func (c *coState) notice(text string) {
 
 // closeGate closes the drain gate and asks for a poll, whose completed drain
 // opens it again.
+//
+// The gate is absolute: nothing is dispatched while it is closed. Closing it
+// abandons the current change batch, whose token is then never committed: the
+// next drain reads again from the saved token, and its paths merge with those
+// already queued. While offline no poll is asked for; the next successful one
+// opens the gate.
 func (c *coState) closeGate() {
 	if !c.gateEnabled {
 		return
 	}
 	c.gateClosed = true
-	c.sys.pollDue = true
+	c.batch = nil
+	if !c.h.offline {
+		c.sys.pollDue = true
+		c.dispatchSystem()
+	}
+}
+
+// openGate opens the drain gate after a completed drain. The first opening of a
+// session ends the startup catch-up and asks for the session's Full Scan.
+func (c *coState) openGate() {
+	if !c.gateClosed {
+		return
+	}
+	c.gateClosed = false
+	c.metrics.FinishCatchUp(c.now())
+	if c.scanAfterDrain {
+		c.scanAfterDrain = false
+		c.requestAutoScan()
+	}
+	c.dispatch()
 	c.dispatchSystem()
 }
 
-func (c *coState) openGate() {
-	if c.gateClosed {
-		c.gateClosed = false
-		c.dispatch()
+// requestAutoScan asks for an automatic Full Scan, now if the last one started
+// at least FullScanMinSpacingMin ago (across sessions too), otherwise when that
+// time comes. A scan the user asks for (msgRequestFullScan) doesn't wait.
+func (c *coState) requestAutoScan() {
+	spacing := time.Duration(c.h.cfg.FullScanMinSpacingMin) * time.Minute
+	last := c.cache.FullScan().LastStartedAtMs
+	wait := time.Duration(0)
+	if last > 0 {
+		wait = spacing - c.now().Sub(time.UnixMilli(last))
+	}
+	if wait <= 0 {
+		c.stopScanTimer()
+		c.sys.scanDue = true
+		c.dispatchSystem()
+		return
+	}
+	if c.scanTimer == nil {
+		c.scanTimer = time.NewTimer(wait)
+	}
+}
+
+func (c *coState) stopScanTimer() {
+	if c.scanTimer != nil {
+		c.scanTimer.Stop()
+		c.scanTimer = nil
 	}
 }
 
@@ -451,6 +528,9 @@ func (c *coState) afterHoldsChanged() {
 func (c *coState) setNeedsLogin(v bool) {
 	was := c.h.needsLogin
 	c.h.needsLogin = v
+	if was && !v {
+		c.closeGate() // a new login drains before anything else syncs
+	}
 	notify := v && !c.loginNotified
 	if notify {
 		c.loginNotified = true
@@ -533,11 +613,11 @@ func (s *systemSchedule) stopTimer() {
 
 // Messages for system jobs.
 type (
-	// msgSetLoops records that workers started or stopped; startup schedules the
-	// startup system job.
+	// msgSetLoops records that workers started or stopped. A start is a session
+	// start (see setLoops).
 	msgSetLoops struct {
-		active, initialScan bool
-		reply               chan ack
+		active bool
+		reply  chan ack
 	}
 	msgWakePoll struct{}
 	// msgRequestPoll asks for a poll soon (a trigger: focus, visible, online).
@@ -560,7 +640,7 @@ type (
 
 // setLoops records that workers started or stopped. Starting arms the poll timer
 // and, if asked, an initial Full Scan; stopping drops any waiting system worker.
-func (c *coState) setLoops(active, initialScan bool) {
+func (c *coState) setLoops(active bool) {
 	c.h.loopsActive = active
 	c.publish()
 	if c.sys.taker != nil {
@@ -570,6 +650,7 @@ func (c *coState) setLoops(active, initialScan bool) {
 	// running is left as it is: only the matching msgSystemJobDone clears it, so a
 	// job still finishing from before can't overlap one dispatched after a restart.
 	c.sys.stopTimer()
+	c.stopScanTimer()
 	if !active {
 		for _, t := range c.fileTakers {
 			t <- nil
@@ -577,7 +658,12 @@ func (c *coState) setLoops(active, initialScan bool) {
 		c.fileTakers = nil
 		return
 	}
-	c.sys.startupDue = initialScan
+	// Every loop start is a session start: the startup job, then a drain behind
+	// the closed gate, then (spacing allowing) a Full Scan.
+	c.gateEnabled = true
+	c.sys.startupDue = true
+	c.scanAfterDrain = true
+	c.closeGate()
 	c.armPollTimer()
 }
 
@@ -617,12 +703,18 @@ func (c *coState) pollInterval() time.Duration {
 
 // armPollTimer schedules the next timer poll; none while the window is hidden.
 func (c *coState) armPollTimer() {
+	c.sys.stopTimer()
+	if c.hidden {
+		return
+	}
 	c.armPollTimerIn(c.pollInterval())
 }
 
+// armPollTimerIn arms the poll timer to fire after d. Unlike the cadence, a
+// triggered poll is armed even while the window is hidden.
 func (c *coState) armPollTimerIn(d time.Duration) {
 	c.sys.stopTimer()
-	if !c.h.loopsActive || c.hidden {
+	if !c.h.loopsActive {
 		return
 	}
 	c.pollTimerDue = c.now().Add(d)
@@ -656,7 +748,7 @@ func (c *coState) dispatchSystem() {
 	switch {
 	case c.sys.startupDue:
 		kind, c.sys.startupDue = sysStartup, false
-	case c.sys.scanDue && !c.h.blocked():
+	case c.sys.scanDue && !c.h.blocked() && !c.gateClosed:
 		kind, c.sys.scanDue = sysFullScan, false
 	case c.sys.pollDue:
 		kind, c.sys.pollDue = sysPollCycle, false
@@ -678,10 +770,15 @@ func (c *coState) systemJobDone(kind systemJobKind) {
 	switch kind {
 	case sysPollCycle:
 		c.armPollTimer()
+		// The periodic scan: due when no cycle has completed yet, or the last one
+		// completed FullScanIntervalMin ago. Never before the session's first drain.
+		meta := c.cache.FullScan()
+		interval := time.Duration(c.h.cfg.FullScanIntervalMin) * time.Minute
+		if !c.gateClosed && (!meta.Initialized || c.now().Sub(time.UnixMilli(meta.LastCompletedAtMs)) >= interval) {
+			c.requestAutoScan()
+		}
 	case sysStartup:
-		// Pull before push, then one Full Scan per start.
-		c.sys.pollDue = true
-		c.sys.scanDue = true
+		c.sys.pollDue = true // pull before push
 	}
 	c.emitStatus()
 	c.dispatchSystem()

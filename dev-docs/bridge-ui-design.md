@@ -130,8 +130,12 @@ Path A (`minAppVersion: "1.13.0"`): implement `getSettingDefinitions()` only (no
   `maxPendingRequests` (1–10 slider), `logMinSeverity`, `logHorizon`.
   - **(multi-client)** `openLockTimeoutMs` (**Open file wait limit**; default 5000, `0` = never make the user wait, max 60000): the
     longest the **Synchronizing...** overlay holds a newly opened file while a known Drive change is fetched.
+  - **(multi-client)** `fullScanMinSpacingMin` (**Minimum time between Full Scans**; default 10 minutes, capped at
+    `fullScanIntervalMin`): automatic Full Scans start at least this far apart, across sessions too; **Scan now** isn't held back.
   - **(multi-client)** No other new setting: `drivePollActiveMs` also applies while another device was recently seen writing, and
     `drivePollIdleMs` otherwise. Event-triggered polls are not configurable.
+- **Sync status view**: also shows the startup catch-up (local diff plus first drain): its last and longest duration, or that it is
+  running (`SyncStatusSnapshot.startupCatchUp`; done 2026-12-02).
 - Mutating settings calls `saveSettings()` + `bridge.updateSettings(settings)`.
 
 ## 7. Testing (`npm test` via Vitest + `npm run build && npm run lint`)

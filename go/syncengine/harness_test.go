@@ -154,6 +154,9 @@ func (h *harness) AddDevice(name string) *device {
 	}
 	h.t.Cleanup(dev.eng.Stop)
 	h.Step(dev) // the first drain opens the gate
+	if dev.eng.gateClosedForTest() {
+		h.t.Fatalf("%s: the first poll didn't open the drain gate", name)
+	}
 	if err := dev.eng.runFullScan(h.ctx); err != nil {
 		h.t.Fatalf("%s: initial Full Scan: %v", name, err)
 	}

@@ -127,8 +127,9 @@ func (e *Engine) recreateSyncRootIfMissing(ctx context.Context) error {
 		return err
 	}
 	// The reset only logs a failure to create the folder; check it worked before
-	// reporting success and unpausing.
-	if e.cache.SyncRoot().RootFolderID == "" || !e.holds().syncRootVerified {
+	// reporting success and unpausing. (The reset cleared the cached ID, so an ID
+	// here is the new folder's.)
+	if e.cache.SyncRoot().RootFolderID == "" {
 		e.setSyncRootMissing(true, false)
 		return errors.New("couldn't create the VaultShare folder in Google Drive; sync stays paused, try Resume sync again")
 	}
@@ -173,7 +174,7 @@ func (e *Engine) syncDriveAccount(ctx context.Context, reset func() error) error
 // logged in, re-resolves the Drive root, captures a fresh change cursor, and
 // re-diffs the vault before loops restart.
 func (e *Engine) resetSyncScopeLive(ctx context.Context) error {
-	return e.resetEpoch(func() error { return e.resetSyncScopeAndRelink(ctx) }, !e.NeedsLogin())
+	return e.resetEpoch(func() error { return e.resetSyncScopeAndRelink(ctx) })
 }
 
 // resetSyncScopeAndRelink is resetSyncScopeLive without the epoch barrier. Call

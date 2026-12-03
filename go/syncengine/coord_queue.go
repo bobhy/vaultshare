@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -315,10 +316,14 @@ func (c *coState) handleQueue(m any) bool {
 	case msgBatchAdd:
 		if c.batch == nil {
 			c.nextBatchID++
-			c.batch = &changeBatch{id: c.nextBatchID, pending: make(map[string]bool)}
+			c.batch = &changeBatch{id: c.nextBatchID, pending: make(map[string]int)}
 		}
 		for _, p := range m.paths {
-			c.batch.pending[p] = true
+			// A path already queued in this batch merges into that task; one in
+			// flight (or queued outside the batch) gets a task of its own to wait for.
+			if t, queued := c.queue.queued[p]; !queued || !slices.Contains(t.BatchIDs, c.batch.id) {
+				c.batch.pending[p]++
+			}
 			c.queueRemote(p, PriorityHigh, "drive-change", m.at, c.batch.id)
 		}
 		c.dispatch()
@@ -343,7 +348,11 @@ func (c *coState) handleQueue(m any) bool {
 	case msgRetryDue:
 		if r, ok := c.retries[m.path]; ok && r.gen == m.gen {
 			r.timer = nil
-			c.queue.Enqueue(m.path, PriorityHigh, "retry", c.now(), 0)
+			pri := PriorityHigh
+			if c.openPaths[m.path] {
+				pri = PriorityInteractive
+			}
+			c.queue.Enqueue(m.path, pri, "retry", c.now(), 0)
 			c.dispatch()
 		}
 	case msgSetOpenPaths:
@@ -394,17 +403,6 @@ func (c *coState) queueRemote(path string, pri Priority, source string, at time.
 	c.queue.Enqueue(path, pri, source, at, batchID)
 }
 
-// driveIDKnown reports whether the engine knows path's Drive file ID, from its
-// record or from a feed entry, so a task on it works by ID and can't re-create a
-// file at a stale path (the drain gate's exception).
-func (c *coState) driveIDKnown(path string) bool {
-	if c.pendingRemote[path] {
-		return true
-	}
-	rec, ok := c.cache.GetFile(path)
-	return ok && len(rec.DriveFileIDs) > 0
-}
-
 // pathUnavailable is the queue's busy check: a path is not dispatched while a
 // lease holds it or a waiting lease request asks for it.
 func (c *coState) pathUnavailable(path string) bool {
@@ -436,7 +434,7 @@ func (c *coState) popJob(ignoreHolds bool) *SyncTask {
 	case c.h.blocked() && !ignoreHolds:
 		return nil
 	case c.gateClosed && !ignoreHolds:
-		task, ok = c.queue.PopInteractiveWhere(c.driveIDKnown)
+		return nil // pull before push: nothing runs until the drain
 	default:
 		task, ok = c.queue.PopNext(false)
 	}
@@ -469,8 +467,12 @@ func (c *coState) jobDone(task *SyncTask, taskErr error) string {
 	}
 	c.queue.FinishTask(task)
 	c.lease.release(task.lease)
-	for _, p := range task.lockPaths() {
-		delete(c.pendingRemote, p)
+	if taskErr == nil {
+		for _, p := range task.lockPaths() {
+			if _, again := c.queue.queued[p]; !again {
+				delete(c.pendingRemote, p)
+			}
+		}
 	}
 	c.noteOutcome(task, taskErr)
 	token := c.settleBatch(task, taskErr)
@@ -479,8 +481,10 @@ func (c *coState) jobDone(task *SyncTask, taskErr error) string {
 	return token
 }
 
-// settleBatch records task's outcome in the active change batch. A failed task
-// aborts the batch, so its token is never committed and the feed replays it.
+// settleBatch records task's outcome in the active change batch and returns the
+// token to commit when that completed a drained batch. A failed task settles
+// (its path is retried by the retry set); a handed-back or cancelled one aborts
+// the batch, so its token is never committed and the feed replays it.
 func (c *coState) settleBatch(task *SyncTask, taskErr error) string {
 	b := c.batch
 	if b == nil || len(task.BatchIDs) == 0 {
@@ -495,7 +499,14 @@ func (c *coState) settleBatch(task *SyncTask, taskErr error) string {
 	}
 	// A failed path doesn't abort the batch: it goes to the retry set (see
 	// noteOutcome), so one persistently failing path can't hold the cursor back.
-	delete(b.pending, task.Path)
+	// A task that never ran (handed back) or was cancelled does abort it: its
+	// change must be replayed from the feed.
+	if errors.Is(taskErr, errJobReturned) || errors.Is(taskErr, context.Canceled) {
+		b.aborted = true
+	}
+	if b.pending[task.Path]--; b.pending[task.Path] <= 0 {
+		delete(b.pending, task.Path)
+	}
 	if !b.drained || len(b.pending) > 0 {
 		return ""
 	}
@@ -539,7 +550,12 @@ func (c *coState) noteOutcome(task *SyncTask, taskErr error) {
 		return
 	}
 	if errors.Is(taskErr, context.Canceled) || errors.Is(taskErr, errJobReturned) {
-		return // stopped, not failed: the task is queued again elsewhere
+		// Stopped, not failed. A retry whose timer already fired would otherwise
+		// never run again: arm it once more at the same delay.
+		if r := c.retries[path]; r != nil && r.timer == nil {
+			c.armRetry(path, r)
+		}
+		return
 	}
 	r := c.retries[path]
 	if r == nil {
@@ -547,18 +563,24 @@ func (c *coState) noteOutcome(task *SyncTask, taskErr error) {
 		c.retries[path] = r
 	}
 	r.attempts++
+	delay := c.armRetry(path, r)
+	if r.attempts >= retryWarnAfter {
+		c.log(settings.LogWarning, fmt.Sprintf("Sync keeps failing for %s (attempt %d); retrying in %s", path, r.attempts, delay), taskErr.Error())
+	}
+}
+
+// armRetry (re)arms path's retry timer at the backoff for its attempts so far
+// and returns the delay.
+func (c *coState) armRetry(path string, r *retryEntry) time.Duration {
 	if r.timer != nil {
 		r.timer.Stop()
 	}
-	delay := retryBaseDelay << min(r.attempts-1, 10)
-	delay = min(delay, retryMaxDelay)
+	delay := min(retryBaseDelay<<min(max(r.attempts-1, 0), 10), retryMaxDelay)
 	c.local.timerGen++
 	r.gen = c.local.timerGen
 	co, gen := c.co, r.gen
 	r.timer = time.AfterFunc(delay, func() { sendTo(co, msgRetryDue{path: path, gen: gen}) })
-	if r.attempts >= retryWarnAfter {
-		c.log(settings.LogWarning, fmt.Sprintf("Sync keeps failing for %s (attempt %d); retrying in %s", path, r.attempts, delay), taskErr.Error())
-	}
+	return delay
 }
 
 func (c *coState) stopRetries() {

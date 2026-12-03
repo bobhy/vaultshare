@@ -195,6 +195,17 @@ export class SyncStatusView extends ItemView {
 			'title',
 			`Last: ${snap.highPriLatencyMs.last.toFixed(1)} ms • Max: ${snap.highPriLatencyMs.max.toFixed(1)} ms`,
 		);
+		// Startup catch-up: local changes diff plus the first Drive changes drain,
+		// during which nothing else syncs.
+		const cu = snap.startupCatchUp;
+		queueCard.createDiv({
+			cls: 'vaultshare-muted',
+			text: cu.running
+				? 'Startup catch-up: running…'
+				: cu.maxMs === 0
+					? 'Startup catch-up: not run yet'
+					: `Startup catch-up: ${(cu.lastMs / 1000).toFixed(1)} s (longest ${(cu.maxMs / 1000).toFixed(1)} s)`,
+		});
 
 		// Conflicts.
 		const confCard = this.bodyEl.createDiv({ cls: 'vaultshare-card' });

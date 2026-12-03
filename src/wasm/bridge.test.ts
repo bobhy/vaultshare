@@ -37,6 +37,7 @@ describe('Wasm JSON validators', () => {
 			queued: { high: 1, bulk: 4 },
 			inFlight: 2,
 			highPriLatencyMs: { ewma: 15.2, last: 12.0, max: 40.0 },
+			startupCatchUp: { running: false, lastMs: 1250, maxMs: 4000 },
 			sessionResolutions: {
 				merged: 1,
 				keptNewer: 2,
@@ -53,6 +54,7 @@ describe('Wasm JSON validators', () => {
 		});
 		expect(snap.fullScan.filesPerSec).toBe(8.5);
 		expect(snap.conflicts.total).toBe(3);
+		expect(snap.startupCatchUp).toEqual({ running: false, lastMs: 1250, maxMs: 4000 });
 	});
 
 	it('normalizes null slices to empty arrays for logs and conflicts', () => {

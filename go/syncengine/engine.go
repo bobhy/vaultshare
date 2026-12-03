@@ -134,8 +134,10 @@ func NewEngine(deps EngineDeps) *Engine {
 	return e
 }
 
-// Start loads persisted state and OAuth secrets, handles syncRootFolder changes,
-// captures an initial Drive change cursor when authenticated, and launches workers.
+// Start loads persisted state and OAuth secrets, handles a syncRootFolder change,
+// queues the startup local diff and, with runLoops, starts the workers and
+// returns. Its Drive work (account check, sync root, first change token) runs
+// after it returns, as the startup system job; without runLoops it runs inline.
 func (e *Engine) Start(ctx context.Context, cfg settings.PluginSettings, vaultName string, runLoops bool) error {
 	cfg = settings.NormalizeSettings(cfg)
 	if e.transport != nil {
@@ -143,6 +145,18 @@ func (e *Engine) Start(ctx context.Context, cfg settings.PluginSettings, vaultNa
 	}
 	e.logs.Configure(cfg.LogMinSeverity, cfg.LogHorizon)
 
+	// The startup catch-up (local diff, then the first drain) is timed for the
+	// Sync status view; the coordinator stops the clock when the gate opens. Only
+	// a session that will open the gate is timed, and a failed Start isn't.
+	if runLoops || e.drainGateInTests {
+		e.metrics.StartCatchUp(e.now())
+	}
+	startOK := false
+	defer func() {
+		if !startOK {
+			e.metrics.CancelCatchUp()
+		}
+	}()
 	if err := e.cache.LoadAll(ctx); err != nil {
 		return err
 	}
@@ -205,9 +219,10 @@ func (e *Engine) Start(ctx context.Context, cfg settings.PluginSettings, vaultNa
 	e.stopped = false
 	if runLoops {
 		// Start returns now; the startup job does the Drive work on the system
-		// worker, followed by a drain and a Full Scan.
-		e.startLoopsLocked(true)
+		// worker, followed by a drain and, spacing allowing, a Full Scan.
+		e.startLoopsLocked()
 	}
+	startOK = true
 	return nil
 }
 
@@ -220,11 +235,22 @@ func (e *Engine) startupSync(ctx context.Context) {
 	}
 	pending := e.holds().loginPending
 	// Check the Google account before anything syncs, so a switched account never
-	// acts on the previous account's baselines.
+	// acts on the previous account's baselines. Nothing runs meanwhile (the drain
+	// gate is closed), so a reset here clears the queue and transient state,
+	// resets the scope and diffs the vault again, without the epoch barrier.
 	e.setSyncRootVerified(false)
+	rediff := false
 	err := e.withAccountCheck(ctx, func() error {
-		return e.syncDriveAccount(ctx, func() error { return e.cache.ResetSyncScope(ctx) })
+		return e.syncDriveAccount(ctx, func() error {
+			call(e, func(r chan ack) any { return msgClearQueue{reply: r} })
+			call(e, func(r chan ack) any { return msgResetLocal{reply: r} })
+			rediff = true
+			return e.cache.ResetSyncScope(ctx)
+		})
 	})
+	if ctx.Err() != nil {
+		return // loops stopping: the next session runs the startup job again
+	}
 	if err != nil {
 		// Otherwise a lookup failure (say, offline) is only logged: the stored token
 		// passed this check at login, so its account can't have changed since (a
@@ -232,6 +258,8 @@ func (e *Engine) startupSync(ctx context.Context) {
 		// A detected mismatch whose reset failed must not sync, so it needs login.
 		e.handleIOError(err, "Drive account check")
 		switch {
+		case e.NeedsLogin():
+			return // the token was rejected; the login Notice says what to do
 		case errors.Is(err, errAccountResetFailed):
 			e.log(settings.LogError, "Different Google account detected but its sync state couldn't be reset; sign in again", err.Error())
 			e.setNeedsLogin(true)
@@ -247,6 +275,9 @@ func (e *Engine) startupSync(ctx context.Context) {
 	if _, err := e.ensureSyncRootID(ctx); err != nil {
 		e.handleIOError(err, "EnsureSyncRoot")
 		return
+	}
+	if rediff {
+		_ = e.StartupLocalDiff(ctx)
 	}
 	if e.cache.ChangeToken().StartPageToken == "" {
 		tok, err := e.drive.GetStartPageToken(ctx)
@@ -286,15 +317,16 @@ func (e *Engine) Stop() {
 	e.stopLoopsLocked()
 }
 
-// startLoopsLocked starts the file workers and the system worker. The caller
-// holds the epoch lease.
-func (e *Engine) startLoopsLocked(runInitialFullScan bool) {
+// startLoopsLocked starts the file workers and the system worker. Each start is
+// a session start: the startup job, then a drain behind the closed gate. The
+// caller holds the epoch lease.
+func (e *Engine) startLoopsLocked() {
 	if e.loopCancel != nil {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e.loopCancel = cancel
-	call(e, func(r chan ack) any { return msgSetLoops{active: true, initialScan: runInitialFullScan, reply: r} })
+	call(e, func(r chan ack) any { return msgSetLoops{active: true, reply: r} })
 	for range e.workerCount {
 		e.loopWG.Go(func() { e.fileWorker(ctx) })
 	}
@@ -316,8 +348,9 @@ func (e *Engine) stopLoopsLocked() {
 }
 
 // resetEpoch stops the workers, clears queues, timers and transient state, runs
-// fn with no worker writing to the DB, and restarts the workers when loops are on.
-func (e *Engine) resetEpoch(fn func() error, runInitialScan bool) error {
+// fn with no worker writing to the DB, and restarts the workers (a new session)
+// when loops are on.
+func (e *Engine) resetEpoch(fn func() error) error {
 	release, err := e.acquireLease(context.Background(), []string{epochLeaseKey})
 	if err != nil {
 		return err
@@ -327,17 +360,15 @@ func (e *Engine) resetEpoch(fn func() error, runInitialScan bool) error {
 	e.stopLoopsLocked()
 	call(e, func(r chan ack) any { return msgClearQueue{reply: r} })
 	call(e, func(r chan ack) any { return msgResetLocal{reply: r} })
-
-	if err := fn(); err != nil {
-		if e.runLoops && !e.stopped {
-			e.startLoopsLocked(false)
-		}
-		return err
-	}
 	if e.runLoops && !e.stopped {
-		e.startLoopsLocked(runInitialScan)
+		e.metrics.StartCatchUp(e.now()) // the restart is a session start
 	}
-	return nil
+
+	err = fn()
+	if e.runLoops && !e.stopped {
+		e.startLoopsLocked()
+	}
+	return err
 }
 
 // fileWorker runs dispatched sync tasks until its loop is cancelled.
@@ -415,18 +446,14 @@ func (e *Engine) systemWorker(ctx context.Context) {
 	}
 }
 
+// runPollCycle is one poll; the coordinator decides afterwards whether a
+// periodic Full Scan is due.
 func (e *Engine) runPollCycle(ctx context.Context) {
 	if e.syncBlocked() {
 		return
 	}
 	if err := e.pollDriveChangesOnce(ctx); err == nil {
 		e.setOffline(false)
-	}
-	cfg := e.getSettings()
-	fsMeta := e.cache.FullScan()
-	interval := time.Duration(cfg.FullScanIntervalMin) * time.Minute
-	if !fsMeta.Initialized || e.now().Sub(time.UnixMilli(fsMeta.LastCompletedAtMs)) >= interval {
-		_ = e.runFullScan(ctx)
 	}
 }
 
@@ -478,7 +505,7 @@ func (e *Engine) returnJob(task *SyncTask) {
 }
 
 // errJobReturned marks a task that was handed back unrun; it aborts the task's
-// change batch so the token isn't committed past it.
+// change batch so the token isn't committed past it (see settleBatch).
 var errJobReturned = errors.New("syncengine: task returned unrun")
 
 // Queue and lease wrappers.
