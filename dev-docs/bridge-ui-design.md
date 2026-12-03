@@ -80,7 +80,9 @@ numeric bounds `NormalizeSettings` enforces, used as the settings controls' min/
      (`pointer-events: all`, spinner + label) on every matching leaf's `containerEl`, **then** call `await view.save()` on each so Obsidian's
      2 s `requestSave` buffer flushes before Go reads (keystrokes during the lock are blocked, not buffered).
 3. Suppress local `modify` echoes during the lock, run `await fn()` (`WriteText`/`WriteBytes`), then empty the lock compartment
-   (`lockEditorEffect(false)`) and remove overlays in `finally`.
+   (`lockEditorEffect(false)`) and remove overlays in `finally`. A locked editor can't hold focus (the browser drops it to the page
+   body), so the last release puts focus back into the editor when its view is the active one and focus is on the body or still
+   inside the view; focus the user moved elsewhere is left alone.
 4. **Early lock**: step 1 has one exception. When the user opens a file whose Drive copy changed, Go calls `withOpenFileLock`
    *before* the download completes, and `fn` waits for the sync or for `openLockTimeoutMs` (`sync-engine-design.md` §7). The
    timeout lives in Go, so `fn` always returns and the overlay is always removed. Go's usual late lock then runs *inside* the early

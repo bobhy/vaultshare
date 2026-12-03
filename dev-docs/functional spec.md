@@ -365,8 +365,20 @@ changes back by merging. For files that cannot be merged (images, video, PDF), t
 ### Conflicts between devices
 The situations the plugin recognizes are listed in `sync-engine-design.md` §8: the same note edited in two places, the same new note or
 folder created in two places, a note edited on one device and deleted on another, a note renamed differently on two devices, a note
-written into a folder another device deleted, and names that differ only by letter case. Which of these are resolved automatically (by
-setting) and which wait for the user is still to be decided.
+written into a folder another device deleted, and names that differ only by letter case. Which of these are resolved automatically and
+which wait for the user is decided in the **Handling** column of that table (decision D2, 2026-12-01).
+
+#### The same new note created on two devices
+If two devices each create a note with the same name before either has seen the other's, Drive briefly holds two files with that name.
+VaultShare combines them into one note on every device. The versions have no common history, so where they differ the note shows both
+versions between conflict markers, and the note is listed under **Reconcile conflicts** until you remove the markers. Nothing is lost,
+and the extra Drive file is moved to the Drive trash.
+
+#### A note renamed onto a name another device is already using
+If one device renames a note to a name where another device already has a different note of its own, the second device keeps its own
+note under that name instead of following the rename. The two notes are combined into one, with conflict markers where they differ, as
+above. The renamed note's old name stays on the second device as a **missing** conflict in **Reconcile conflicts**: its Drive copy has
+moved away, so you choose whether to keep the local file (upload it again) or delete it.
 
 ### Changes made outside the plugin
 If a synced file is edited, renamed, moved or trashed through the Drive web site or another application, the plugin accepts the change

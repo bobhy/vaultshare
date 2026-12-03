@@ -138,7 +138,26 @@ export class OpenFileLocker {
 		for (const handle of lock.handles) {
 			handle.overlayEl.remove();
 			handle.cm?.dispatch({ effects: lockEditorEffect(false) });
+			this.restoreFocus(handle);
 		}
+	}
+
+	/**
+	 * Puts keyboard focus back into an unlocked editor: a locked editor can't
+	 * hold focus, so the browser drops it (to the page body) and typing after
+	 * the lock would go nowhere. Only for the active view, and only when nothing
+	 * else took focus meanwhile (focus is on the body or still inside the view).
+	 */
+	private restoreFocus(handle: LockedLeafHandle): void {
+		if (!handle.cm || this.app.workspace.getActiveViewOfType(TextFileView) !== handle.view) {
+			return;
+		}
+		const container = handle.view.containerEl;
+		const focused = container.ownerDocument.activeElement;
+		if (focused && focused !== container.ownerDocument.body && !container.contains(focused)) {
+			return;
+		}
+		handle.cm.focus();
 	}
 }
 

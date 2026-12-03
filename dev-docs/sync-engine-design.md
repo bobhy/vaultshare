@@ -556,7 +556,7 @@ replaced detects it, because it still holds that content locally:
   - Baseline not authored here → this client only missed intermediate revisions. Ordinary remote change; the authors of those
     revisions check their own.
   - No `vsw` on `H` → external write (C14). Its interim handling (§8) is an ordinary remote change plus a log message, so it is not
-    tested as a lost write (Phase 5 implementation choice, pending review: an unstamped head says nothing about its base).
+    tested as a lost write: an unstamped head says nothing about its base (decided 2026-12-03, user accepted the Phase 5 choice).
   - Baseline authored here and `vsb` ≠ baseline revision → either the write was lost, or other clients made ordinary edits on top of
     it (B edits twice: `H`'s base is B's first edit). Two tests tell them apart (decided 2026-12-02, after the Phase 5 review):
     - **Same base**: `H`'s `vsb` equals the `vsb` of this client's write. `H` was written from the same revision, so it can't contain

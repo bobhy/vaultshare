@@ -15,12 +15,19 @@ interface FakeLeaf {
 	view: TextFileView;
 	overlays: { removed: boolean }[];
 	dispatch: ReturnType<typeof vi.fn>;
+	focus: ReturnType<typeof vi.fn>;
 	saves: number;
+	/** What the view's document reports as focused: body, inside the view, or elsewhere. */
+	focusedAt: 'body' | 'inside' | 'elsewhere';
 }
 
 function makeLeaf(path: string, save: () => Promise<void> = () => Promise.resolve()): FakeLeaf {
 	const overlays: { removed: boolean }[] = [];
 	const dispatch = vi.fn();
+	const focus = vi.fn();
+	const body = { tag: 'body' };
+	const inside = { tag: 'inside' };
+	const elsewhere = { tag: 'elsewhere' };
 	const overlayEl = (): HTMLElement => {
 		const state = { removed: false };
 		overlays.push(state);
@@ -33,22 +40,36 @@ function makeLeaf(path: string, save: () => Promise<void> = () => Promise.resolv
 		};
 		return el as unknown as HTMLElement;
 	};
-	const leaf: FakeLeaf = { view: undefined as unknown as TextFileView, overlays, dispatch, saves: 0 };
+	const leaf: FakeLeaf = {
+		view: undefined as unknown as TextFileView,
+		overlays,
+		dispatch,
+		focus,
+		saves: 0,
+		focusedAt: 'body',
+	};
+	const ownerDocument = {
+		body,
+		get activeElement() {
+			return { body, inside, elsewhere }[leaf.focusedAt];
+		},
+	};
 	leaf.view = Object.assign(Object.create(TextFileView.prototype) as TextFileView, {
 		file: { path },
-		containerEl: { createDiv: overlayEl },
+		containerEl: { createDiv: overlayEl, ownerDocument, contains: (el: unknown) => el === inside },
 		save: () => {
 			leaf.saves++;
 			return save();
 		},
-		editor: { cm: { dispatch } },
+		editor: { cm: { dispatch, focus } },
 	});
 	return leaf;
 }
 
-function makeApp(leaves: FakeLeaf[]): App {
+function makeApp(leaves: FakeLeaf[], active: () => FakeLeaf | null = () => null): App {
 	return {
 		workspace: {
+			getActiveViewOfType: () => active()?.view ?? null,
 			iterateAllLeaves: (cb: (leaf: { view: TextFileView }) => void) => {
 				for (const leaf of leaves) {
 					cb({ view: leaf.view });
@@ -137,6 +158,35 @@ describe('OpenFileLocker', () => {
 		await Promise.all([outer, inner]);
 		expect(order.sort()).toEqual(['inner', 'outer']);
 		expect(leaf.saves).toBe(1);
+	});
+});
+
+describe('focus after the lock', () => {
+	it.each([
+		{ name: 'active view, focus dropped to the body', active: true, focusedAt: 'body' as const, refocused: true },
+		{ name: 'active view, focus still inside it', active: true, focusedAt: 'inside' as const, refocused: true },
+		{ name: 'active view, user focused something else', active: true, focusedAt: 'elsewhere' as const, refocused: false },
+		{ name: 'another view is active', active: false, focusedAt: 'body' as const, refocused: false },
+	])('$name', async ({ active, focusedAt, refocused }) => {
+		const leaf = makeLeaf('n.md');
+		const locker = new OpenFileLocker(makeApp([leaf], () => (active ? leaf : null)));
+		await locker.withLock('n.md', () => {
+			leaf.focusedAt = focusedAt;
+			return Promise.resolve();
+		});
+		expect(leaf.focus).toHaveBeenCalledTimes(refocused ? 1 : 0);
+	});
+
+	it('restores focus only when the last holder releases', async () => {
+		const leaf = makeLeaf('n.md');
+		const locker = new OpenFileLocker(makeApp([leaf], () => leaf));
+		let focusAfterInner = -1;
+		await locker.withLock('n.md', async () => {
+			await locker.withLock('n.md', () => Promise.resolve());
+			focusAfterInner = leaf.focus.mock.calls.length;
+		});
+		expect(focusAfterInner).toBe(0);
+		expect(leaf.focus).toHaveBeenCalledTimes(1);
 	});
 });
 
