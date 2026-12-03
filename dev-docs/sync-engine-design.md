@@ -213,10 +213,47 @@ type EventSink interface {
     it naturally enqueues once in `queued` without a separate `rerun` flag.
   - Dispatcher skips queued items whose `path` is currently `inFlight` until that worker finishes.
 - **Concurrency & Parallel I/O**:
-  - Worker pool of `N` goroutines (default 4; outbound Drive HTTP concurrency bounded by `MaxPendingRequests`).
+  - Worker pool of `N` goroutines (default 3; outbound Drive HTTP concurrency bounded by `MaxPendingRequests`).
   - Inside each task, Vault `Stat`/`Read` and Drive metadata/download requests run concurrently in child goroutines via `syscall/js` `Await`.
-  - **Deadlock invariant**: Never hold any Go `sync.Mutex` (`queueMu`, `cacheMu`, etc.) across `awaitPromise`, `VaultPort`, `DrivePort`,
-    `syncstate.Store`, or `EventSink` calls, so JS→Go re-entry cannot deadlock waiting goroutines.
+
+### Coordinator and Workers (rewrite plan Phase 4)
+
+One goroutine, the **coordinator**, owns all scheduling state; workers do the I/O. Decided 2026-12-01 (plan D1); the message style
+(typed messages, not closures) and the 4a/4b split were decided 2026-12-02.
+
+- **Goroutines**, all started by the engine:
+  - **Coordinator** (one, for the engine's lifetime): a `select` loop over its inbox channel and its timers (poll cadence, heartbeat).
+    It owns the lanes and the `queued` / `inFlight` maps, path leases, debounce entries, pending deletes and creates, the echo maps,
+    in-session delete marks, deferred folder-trash checks, the active change batch, Full Scan and poll scheduling, settings, and every
+    hold (paused, `NeedsLogin`, login pending, offline, sync root trashed or missing, mass-missing guard). Nothing else touches them, so
+    they need no mutex.
+  - **File workers** (`WorkerCount`, default 3): each loops on a job channel fed by the coordinator and reports `JobDone`.
+  - **System worker** (one): runs poll and Full Scan jobs, so a long scan never takes every file worker, a poll never waits behind a
+    slow upload, and a poll and a Full Scan never run at once.
+  - Workers are restarted per **epoch** (clear all, sync-root change, account reset): the old ones are stopped and drained before the
+    reset runs. The coordinator keeps running.
+  - **Timers** (per-path debounce, delete correlation) are `time.AfterFunc` whose callback only sends a message, such as
+    `DebounceFired{path, gen}`; the generation lets the coordinator ignore a timer that fired after it was cancelled.
+  - **RPC callers** (bridge calls from TypeScript) and the TS event stream send a message and wait for the reply.
+- **Typed messages**: one Go type per operation (`VaultEvent`, `DebounceFired`, `Job`, `JobDone`, `Enqueue`, `RecordDriveEcho`,
+  `ConsumeDriveEcho`, `ClearDeleteMarkBefore`, `SetHold`, `AcquireLease`, ...), handled by one `switch` in the coordinator. A message
+  that needs an answer carries a reply channel; the rest are one-way. The inbox is FIFO, so one-way messages from one sender are
+  applied in the order sent, and a message sent before an action is applied before anything that action causes (for example
+  `RecordDriveEcho` before the upload can appear in the feed).
+- **Deadlock rule**: the coordinator never waits on a worker or on network, Vault or Drive I/O; it only sends one-way messages and
+  replies. A worker or RPC waits on the coordinator only for a short reply. Exceptions, decided 2026-12-02: the coordinator may write
+  log messages (the log ring and the metrics counters keep their own small mutexes; they take no part in scheduling), and it may push
+  notices and status to TypeScript (`EmitNotice`, `EmitGlobalStatus`), the same kind of quick synchronous call into JS. It does not
+  write `Cache`: the worker that finishes a change batch's last task gets the token in its reply and commits it. **Any other I/O on
+  the coordinator is proposed to the user first**, with the benefit it brings.
+- **Path leases** replace both the old `pathLocker` and the queue's `inFlight` check: the coordinator grants a lease when it dispatches a
+  job, and manual-resolution RPCs and the mass-missing guard ask for the same lease by message. A job never holds two leases except a
+  rename's old and new paths, granted together.
+- **`syncstate.Cache`** is the one object shared between goroutines; workers call it directly and it keeps its own synchronization.
+- **Tests**: with `runLoops=false` the coordinator still runs but no workers do; the test harness executes dispatched jobs on the test
+  goroutine, so multi-device tests stay deterministic.
+- Behavior is preserved first (4a: P4.1–P4.3), then the new scheduling is added (4b: P4.4–P4.8).
+
 - **Pause / Resume**:
   - `Pause()` sets and persists `meta["engineState"].Paused = true`; active workers finish cleanly, no new tasks dequeue, and **Full Scan pauses**.
   - On startup, if `engineState.Paused == true`, keep workers paused and call `EventSink.EmitNotice(...)` (persistent Notice, `duration = 0`).

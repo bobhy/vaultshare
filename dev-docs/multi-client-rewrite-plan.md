@@ -129,7 +129,10 @@ lines; all existing tests green.
 
 ## Phase 4: Engine Core as Coordinator and Workers (`go/syncengine`)
 
-Behavior-preserving first (P4.1–P4.3), then the new scheduling (P4.4–P4.8).
+Split into two review-and-commit steps (decided 2026-12-02): **4a** is behavior-preserving (P4.1–P4.3), **4b** adds the new
+scheduling (P4.4–P4.8). The design is `sync-engine-design.md` §3, Coordinator and Workers: typed messages, one coordinator goroutine,
+file workers plus one system worker for poll and Full Scan. The log ring and metrics keep their own mutexes, and the coordinator may
+write logs; **ask the user before giving the coordinator any other I/O**, naming the benefit.
 
 - [ ] **P4.1** One coordinator goroutine owns: the lanes and `queued` / `inFlight` maps, debounce timers, pending deletes and creates,
   echo maps, the `folders` view used for feed scoping, poll and Full Scan scheduling, and every hold (paused, `NeedsLogin`, login
@@ -147,7 +150,7 @@ Behavior-preserving first (P4.1–P4.3), then the new scheduling (P4.4–P4.8).
 - [ ] **P4.7** Drain gate at start, login, resume and reconnect, with the exception for interactive tasks on a known Drive ID.
 - [ ] **P4.8** `start` returns before the first `changes.list` call.
 
-**Exit**: `go test -race` clean with no engine mutex outside `Cache`; the Phase 4 lines of the test list in `sync-engine-design.md` §6;
+**Exit (4a after P4.3, 4b after P4.8)**: `go test -race` clean with no engine mutex outside `Cache`, the log ring and metrics; the Phase 4 lines of the test list in `sync-engine-design.md` §6;
 remediation items B2.1, B2.7, B2.10, B2.13 and B2.14 each closed by a test or marked obsolete.
 
 ## Phase 5: Stamps in the Resolver, Conflict Detection (`go/syncengine`)
