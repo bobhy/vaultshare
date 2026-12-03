@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -118,42 +117,14 @@ func TestCreateFileIdempotent409(t *testing.T) {
 	}
 }
 
-func TestResumableUploadAndChangesPaging(t *testing.T) {
+// TestChangesPaging: changes.list pages follow NextPageToken until
+// NewStartPageToken. (Resumable uploads: upload_test.go.)
+func TestChangesPaging(t *testing.T) {
 	ctx := context.Background()
-	payload := bytes.Repeat([]byte("A"), 1024)
-	var received []byte
-	var chunkCalls atomic.Int32
-
-	var srvURL string
-	client, srv := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+	client, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/google/token/refresh":
 			writeTokenRefresh(w)
-		case r.URL.Path == "/upload/drive/v3/files/f-big" && r.Method == http.MethodPatch:
-			w.Header().Set("Location", srvURL+"/upload-session/s1")
-			w.WriteHeader(http.StatusOK)
-		case r.URL.Path == "/upload-session/s1" && r.Method == http.MethodPut:
-			if auth := r.Header.Get("Authorization"); auth != "" {
-				t.Errorf("unexpected Authorization header on resumable chunk PUT: %q", auth)
-			}
-			n := chunkCalls.Add(1)
-			if n == 2 {
-				http.Error(w, "transient 503", http.StatusServiceUnavailable)
-				return
-			}
-			cr := r.Header.Get("Content-Range")
-			if strings.HasPrefix(cr, "bytes 0-") {
-				received = append(received[:0], make([]byte, 512)...)
-				_, _ = r.Body.Read(received[:512])
-				w.Header().Set("Range", "bytes=0-511")
-				w.WriteHeader(http.StatusPermanentRedirect)
-				return
-			}
-			rest := make([]byte, 512)
-			_, _ = r.Body.Read(rest)
-			received = append(received, rest...)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"id":"f-big","name":"big.bin","size":"1024","headRevisionId":"r-2"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/drive/v3/changes/startPageToken":
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(startPageTokenResp{StartPageToken: "start-42"})
@@ -175,14 +146,6 @@ func TestResumableUploadAndChangesPaging(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	})
-	srvURL = srv.URL
-	client.chunkSize = 512
-
-	// Force resumable path by lowering threshold via direct uploadResumable test call.
-	status, body, err := client.uploadResumable(ctx, http.MethodPatch, srv.URL+"/upload/drive/v3/files/f-big?uploadType=resumable", map[string]any{}, "application/octet-stream", payload)
-	if err != nil || status != http.StatusOK || !bytes.Equal(received, payload) {
-		t.Fatalf("uploadResumable = (status=%d, err=%v, len=%d, body=%s)", status, err, len(received), string(body))
-	}
 
 	tok, err := client.GetStartPageToken(ctx)
 	if err != nil || tok != "start-42" {

@@ -8,6 +8,8 @@ Items tagged `IR-*` come from the independent second-opinion review in `dev-docs
 
 **Update (2026-12-01):** the design review produced the multi-client design. Batch 2's open items are carried forward by `multi-client-rewrite-plan.md` (see its mapping table); Batches 3–5 remain tracked here.
 
+**Update (2026-12-03): Batch 2 closed** (rewrite plan P8.3). Every open point was fixed, found done by a rewrite phase, or moved to the rewrite plan's backlog; each item below says which.
+
 - Sub-batch 1a: done and committed.
 - Sub-batch 2a (B2.6, B2.9, B2.11, B2.12): implemented through three review-and-fix rounds; staged, not committed. The fourth review's 11 findings are open as B2.14.
 - Every other batch and sub-batch is on hold until we've reviewed how the engine's deletion, sync-folder and account state fits together.
@@ -76,18 +78,18 @@ Items tagged `IR-*` come from the independent second-opinion review in `dev-docs
   - Keep a persistent poll timer across `heartbeat.C` ticks so intervals > 60 s (such as `DrivePollIdleMs` when offline) are never reset by the 1-minute heartbeat. Structurally fixed in rewrite plan 4a (2026-12-02): the coordinator's poll timer is separate from the heartbeat. Done (2026-12-02, rewrite plan 4b): `cadence_test.go` runs 31 virtual minutes under `testing/synctest` (default cadence, a 90 s interval, recovery after offline, hidden window) and fails when the heartbeat resets the timer.
   - Add a forced `emitGlobalStatus()` for the 1-minute heartbeat so the global status indicator refreshes as specified.
   - **Added (IR-H1), reproduced:** `offline` is cleared only by a successful poll or `SetRefreshToken`, so after one offline blip polling (and periodic Full Scan) stops for good, and any active interval ≥ 60 s never polls. Add `testing/synctest` regression tests first (over 31 virtual minutes, the reproduction gave 0 polls offline, 0 with a 90 s active interval, 51 with defaults): recovery after going offline, a 90 s active interval fires, default cadence unchanged.
-- [ ] **B2.2 (`C11`) Fix resumable upload protocol bugs (`go/gdrive/upload.go`):**
+- [x] **B2.2 (`C11`) Fix resumable upload protocol bugs (`go/gdrive/upload.go`):** Done 2026-12-03 (rewrite plan P8.3), per Google's resumable-upload guide; `TestResumableUpload`.
   - Query server offset via `queryResumableOffset` before retrying failed chunk PUTs (including after 5xx/429).
   - Handle `200 OK` / `201 Created` returned by `queryResumableOffset` when the upload already completed on the server.
   - On `308 Resume Incomplete` without a `Range` header, keep `offset` at 0 bytes persisted (with a progress guard against infinite loops) instead of skipping to `end`; bound-check `nextOffset <= total`; allow recovery when `nextOffset == 0`.
-- [ ] **B2.3 (`C12`) Preserve & reconcile duplicate Drive folders in Full Scan (`fullscan.go`, `client.go`):**
+- [x] **B2.3 (`C12`) Preserve & reconcile duplicate Drive folders in Full Scan (`fullscan.go`, `client.go`):** Done by rewrite plan P2.5 (smallest-ID rule) and P5.5 (consolidation).
   - Use consistent canonical folder ordering: smallest `ID` only, no timestamp (decided 2026-12-01; see `sync-engine-design.md` §7, Convergence).
   - Persist all non-trashed duplicate `FolderRecord`s in `Cache` so `GetFoldersByPath` and `ResolveFolderPath` find files and subfolders inside every duplicate folder.
   - **Added (IR-M2):** use one canonical-folder rule shared by `fullscan.go` and `gdrive.pickCanonicalFolder` (today Full Scan keeps the smallest ID while `EnsureFolderPath` writes into the oldest). The shared rule is smallest ID only; `pickPrimaryDriveFile` (`resolver.go`) takes the same rule for duplicate files. Consolidate duplicates during Full Scan, as `sync-engine-design.md` describes: move children into the canonical folder, then trash the empty duplicates.
-- [ ] **B2.4 (`H1`) Discover preexisting Drive subfolders before Full Scan & recover on `ErrAlreadyExists` (`resolver.go`):**
+- [x] **B2.4 (`H1`) Discover preexisting Drive subfolders before Full Scan & recover on `ErrAlreadyExists` (`resolver.go`):** Re-homed 2026-12-03 to the rewrite plan's backlog (C4 repairs the duplicate meanwhile).
   - When `cache.GetFoldersByPath(dir)` is empty in `findDriveFilesAtPath`, resolve non-trashed folder segments on Drive without creating folders (caching discovered `FolderRecord`s) so opening/creating a note in a subfolder before Full Scan merges with any preexisting Drive file.
   - If `CreateFile` returns `gdrive.ErrAlreadyExists`, re-enqueue the path for reconciliation instead of failing the task.
-- [ ] **B2.5 (`H2`) Preserve edits across Drive rename+edit and local edit+rename (`events.go`):**
+- [x] **B2.5 (`H2`) Preserve edits across Drive rename+edit and local edit+rename (`events.go`):** Drive rename + edit done in Phase 5; local edit + rename done 2026-12-03 (P8.3, `TestEditThenRenameUploadsTheEdit`); the folder-rename point re-homed to the rewrite plan's backlog.
   - After `mirrorDriveRenameLocally` succeeds, check if `ch.File` also differs from `LastSynced` (`headRevisionId` / `md5Checksum`) and add `newPath` to `affectedPaths`; if `mirrorDriveRenameLocally` fails, add both `prevRec.Path` and `newPath` to `affectedPaths`.
   - On local rename `oldPath -> newPath`, after `handleLocalFileRenameLocked` migrates the record, enqueue `newPath` (or check if local content diverged from `LastSynced`) so pending debounced edits made right before rename are uploaded.
   - **Added (IR-M4):** a local folder rename moves each descendant file separately (`events.go:659`) and leaves the old Drive folder behind. Do one `MoveRenameFile` on the Drive folder plus a subtree path rewrite in `PutFolders` instead.
@@ -104,7 +106,7 @@ Items tagged `IR-*` come from the independent second-opinion review in `dev-docs
 - [x] **B2.7 (`H5`) Queue startup offline renames on `actionLane` (`engine.go`, `events.go`):**
   - In `StartupLocalDiff`, enqueue `TaskLocalRename` onto `queue.EnqueueAction` instead of making synchronous Drive HTTP calls before `ensureSyncRootID`. Done (2026-12-02, rewrite plan 4b); `TestStartupOfflineRenameIsQueued`.
   - Dropped after verification (2026-11-20): the `H6` half, "resume an interrupted Full Scan on `Resume()`", is not needed. An interrupted scan never updates `LastCompletedAtMs`, so it reruns on the next poll after `Resume()` (`engine.go:437`); it only looked stuck because of B2.1.
-- [ ] **B2.8 (`H7`, `H8`, `M1`–`M6`) Fix `TokenManager` races, Drive client edge cases, settings bounds, and echo map pruning (`go/gdrive/`, `go/settings/`, `go/syncengine/`):**
+- [x] **B2.8 (`H7`, `H8`, `M1`–`M6`) Fix `TokenManager` races, Drive client edge cases, settings bounds, and echo map pruning (`go/gdrive/`, `go/settings/`, `go/syncengine/`):** Token race done 2026-12-03 (P8.3, `TestRefreshReplacedByLoginMidway`); 401 retry and the 409 check were already in place; the other points re-homed to the rewrite plan's backlog.
   - In `TokenManager.AccessToken`, verify `tm.refreshToken == rt` before persisting rotated refresh tokens or stamping `authFailedAt`, and loop if `refreshToken` changed mid-refresh.
   - In `initResumableSession`, track `invalidatedOnce` for `401` retry; in `CreateFile`, check MD5 on `409` and check `GetFileMeta(generatedID)` on final-attempt error; in `createFolder`, pre-generate folder ID via `generateFileID`; validate `splitFolderPath` (no `.`/`..`, no whitespace stripping) and non-empty `fileID` / `syncRootFolder`; fix `MoveRenameFile` when `oldParentID == ""`; implement full jitter in `backoffDelay` and safe integer/clamped `parseRetryAfter`; map all mergeable text extensions in `ContentMimeType`.
   - Enforce minimum timer bounds in `settings.NormalizeSettings`, prune expired entries in `recentLocalWrites`/`recentDriveWrites`/`inSessionDeletes`, and add unit tests across `go/gdrive/` and `go/syncengine/`.
@@ -155,15 +157,15 @@ Items tagged `IR-*` come from the independent second-opinion review in `dev-docs
   - Important:
     - [x] A failed token save in `SetRefreshToken` clears an account-check hold that existed before the call (`loginPending` and the persisted `CheckPending`), so sync resumes on an unconfirmed token (`engine.go`). Done (2026-12-02, rewrite plan 4b); `TestLoginSaveFailureKeepsEarlierHold`.
     - [x] The heartbeat's `retryAccountCheck` can run during a login: it can lift the hold before the new token's account is checked, or reset concurrently and end the login in `NeedsLogin`. Account checks need serializing (`engine.go`). Done (2026-12-02, rewrite plan 4b): login, start and the heartbeat retry share an account-check lease.
-    - [ ] The mass-deletion guard counts files that are live at their path, for example under a surviving same-named twin folder or missed by a lagging Full Scan listing; `wouldBeMissing` should treat a Drive copy live at the path as not missing (`deleteguard.go`). Re-homed (2026-12-02, rewrite plan 4b) to rewrite plan Phase 5 (guard logic, not scheduling).
+    - [x] The mass-deletion guard counts files that are live at their path, for example under a surviving same-named twin folder or missed by a lagging Full Scan listing; `wouldBeMissing` should treat a Drive copy live at the path as not missing (`deleteguard.go`). Re-homed (2026-12-02, rewrite plan 4b) to rewrite plan Phase 5 (guard logic, not scheduling). Done in rewrite plan P5.9a.
   - Nits:
     - [x] **Resume** can announce "created a new folder" when `EnsureSyncRoot` failed; check that the root exists before unpausing (`recreateSyncRootIfMissing`). Done (2026-12-02, rewrite plan 4b); `TestResumeReportsFailedRecreate`.
     - [x] Choosing another sync folder (or **Clear all**) leaves `syncRootMissing` / `syncRootTrashed` stale and sync paused; clear them on a sync-scope reset and make the Notice say to run **Resume sync** afterwards. Flags cleared on every sync-scope reset (2026-12-02, rewrite plan 4b); the Notice wording is left to B4.4 with the other status text.
     - [x] A pending account check blocks sync while the status UI looks healthy. Show a Notice now; the status field belongs with B4.4. Notice added (2026-12-02, rewrite plan 4b).
     - [x] `withPathLocks` no longer releases in a `defer`, so a recovered panic leaves the path locked forever. Fixed in rewrite plan 4a (2026-12-02): the path lease is released in a `defer`.
-    - [ ] The guard can hold a file that recovered between its count and its hold; re-check "still missing" under the lock (`holdMissingLocked`). Re-homed (2026-12-02, rewrite plan 4b) to rewrite plan Phase 5.
+    - [x] The guard can hold a file that recovered between its count and its hold; re-check "still missing" under the lock (`holdMissingLocked`). Re-homed (2026-12-02, rewrite plan 4b) to rewrite plan Phase 5. Done in rewrite plan P5.9a.
     - [x] Every stale-record cleanup queues its own empty-folder check; duplicates in the FIFO action lane stall High and Bulk work. Deduplicate per folder. Done (2026-12-02, rewrite plan 4b); `TestQueueDedupesEmptyFolderChecks`.
-    - [ ] While the sync folder is trashed, each new note logs a "Sync task failed" error and fails its change batch; treat it as an expected hold (log once, no batch failure). The batch no longer fails (2026-12-02, rewrite plan 4b) (B2.10); logging once is re-homed to rewrite plan Phase 5.
+    - [x] While the sync folder is trashed, each new note logs a "Sync task failed" error and fails its change batch; treat it as an expected hold (log once, no batch failure). The batch no longer fails (2026-12-02, rewrite plan 4b) (B2.10); logging once is re-homed to rewrite plan Phase 5. Done in rewrite plan P5.9a.
     - [ ] The README's deletion section describes the `fileManager.trashFile` behavior that B3.4 will introduce; the vault port still uses `vault.trash(file, false)`. Make it true with B3.4.
 
 ---

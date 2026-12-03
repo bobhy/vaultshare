@@ -106,13 +106,13 @@ type ConflictState struct {
   - `DriveFileIDs` must be recomputed before every write as the sorted unique union of `LastSynced.DriveFileID` (if non-empty) and every
     `DriveVersions[i].FileID`.
   - `DriveVersions` slice natively captures 0, 1, or N duplicate-named Drive files at `path` for N-way merge and Reconcile UI listing.
-  - **(multi-client)** `LastSynced.Write` is always the write stamp of `LastSyncedRevisionID`, copied from the Drive head in the same
+  - `LastSynced.Write` is always the write stamp of `LastSyncedRevisionID`, copied from the Drive head in the same
     `PutFile` that advances the baseline, whether this client uploaded that revision or pulled it. There is no separate flag to keep in
     step: "authored here" is derived, `Write != nil && Write.Client == meta["clientId"].ID` (`SyncedBaseline.AuthoredBy(clientID)`).
     This is what lets a client find out later that its own upload was replaced (`sync-engine-design.md` §7, Lost-write detection).
   - `MigrateFilePath` carries `Write` unchanged, like `LastSyncedRevisionID`.
-  - **(multi-client)** `ConflictState.Kind` stays `"markers" | "versions" | "missing"` for now. Whether the new conflicts in
-    `sync-engine-design.md` §8 need kinds of their own is decided together with their resolution policy.
+  - `ConflictState.Kind` is `"markers" | "versions" | "missing"`. The conflicts of `sync-engine-design.md` §8 that wait for the user
+    are recorded as one of these three (decision D2, 2026-12-01); none needed a kind of its own.
 
 ### Store 2: `folders`
 - **Primary key**: `driveFolderId`.
@@ -157,9 +157,10 @@ type FolderRecord struct {
    starving future polls). If killed mid-batch, next startup replays that delta idempotently.
 2. **Local edits on startup**: Immediately after `LoadAll(ctx)`, diff Obsidian's in-memory `vault.getFiles()` (`stat.mtime` + `stat.size`, zero file
    content reads) against `filesByPath` and enqueue changed/created/deleted local files at High priority (also catches edits made while closed).
-3. **(multi-client) Crash between an upload and its baseline write**: Drive holds a head stamped with this client's ID that the DB does
+3. **Crash between an upload and its baseline write**: Drive holds a head stamped with this client's ID that the DB does
    not know. On the next resolve the head's MD5 equals the local file's, so the task re-baselines without transfer and copies the
-   head's write stamp into `LastSynced.Write`. Because that stamp names this client, the baseline counts as authored here again.
+   head's write stamp into `LastSynced.Write`. Because that stamp names this client, the baseline counts as authored here again
+   (`TestCrashAfterUploadRebaselines`).
 4. **Schema**: the new fields are optional, so `DB_VERSION` stays 1 and no rebuild is needed. A record written before
    them reads as `Write == nil`, the same as a baseline whose revision was unstamped: not authored here, so no lost-write check until
    the baseline next advances. A rebuild would cost more than it saves: it drops every merge base and every record of an offline

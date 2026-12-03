@@ -281,7 +281,7 @@ conflict.
 
 ## Phase 8: Two-Device Check and Close-Out
 
-- [ ] **P8.1** With the `obsidian-dev-loop` skill, run two test vaults against one Drive folder and walk the functional spec's
+- [x] **P8.1** With the `obsidian-dev-loop` skill, run two test vaults against one Drive folder and walk the functional spec's
   **Multiple devices** scenarios, including one device offline and the open-file wait.
   - Run 2026-12-03 (`test1` = A, `test2` = B, both on `VaultShare/test1`): basic sync, picking up a note B just edited (A showed
     B's version under the overlay within 1 s), coming back online (pause standing in for offline: A pulled before pushing), and the
@@ -322,9 +322,22 @@ conflict.
     under 0.4%. `activityPeer` became `activityFeedWork` (paths to sync or another client's stamp); `adaptPollStep` on each poll cycle.
     Tests on the virtual clock: `TestAdaptivePollBacksOff` (5, 10, 20 … 320 s, then idle), `…StaysFastWhileAPeerWrites`,
     `…IgnoresOwnUploads`; each mutation-checked. `cadenceRun` now wraps `cadenceRecord`, whose fake Drive records a real change feed.
-- [ ] **P8.2** Remove remaining **(multi-client)** tags and the status note in `sync-engine-design.md`; godoc and TSDoc complete for
+- [x] **P8.2** Remove remaining **(multi-client)** tags and the status note in `sync-engine-design.md`; godoc and TSDoc complete for
   every new exported symbol.
-- [ ] **P8.3** Close or re-home what is left of remediation Batch 2; update that plan's status.
+  - Done 2026-12-03: tags and status notes removed from `sync-engine-design.md`, `db-design.md`, `drive-api-design.md` and the
+    functional spec (**Multiple devices** no longer "proposed"; its open-file scenario now names the overlay and wait limit). Each
+    tagged item was checked against the code first; the one without a test, crash between an upload and its baseline write, got
+    `TestCrashAfterUploadRebaselines` (mutation-checked). P8.1 ticked: every scenario run except C14, skipped by the user.
+    Docs: every exported Go symbol and package documented (checked with a `go/ast` scan; added `AuthError.Error` and
+    `APIError.Error`), every `src/` module, export and public interface member has TSDoc (TypeScript compiler API scan; 26
+    interface members documented).
+- [x] **P8.3** Close or re-home what is left of remediation Batch 2; update that plan's status.
+  - Done 2026-12-03. Each open Batch 2 point was checked against the code: several mapped to Phases 2 and 5 had never been picked up.
+    Fixed now (user decision: the risky ones), each with a test that fails on the old code: B2.2 resumable upload follows Google's
+    documented protocol (`upload_test.go`); B2.8 a refresh made with a token a login replaced is dropped (`persistMu`,
+    `TestRefreshReplacedByLoginMidway`); B2.5 an edit made just before a local rename is uploaded at once
+    (`TestEditThenRenameUploadsTheEdit`). Already done elsewhere: B2.3 (P2.5, P5.5), B2.5's Drive rename + edit, B2.14's engine items
+    (P5.9a). The rest moved to the backlog below; B2.14's README item stays with remediation B3.4.
 
 ## Decisions and Prerequisites
 
@@ -349,6 +362,17 @@ Review findings and ideas outside the current phase's scope.
     next touched (`coord_local.go`).
   - `finishJob` ignores a failed change-token commit; changes are then reprocessed with nothing logged. Log it (`engine.go`).
   - `GetConflictContent` previews a `.md` file with invalid UTF-8 as garbled text instead of treating it as binary (`api.go`).
+- Re-homed from remediation Batch 2 (P8.3, 2026-12-03):
+  - B2.4: before the first Full Scan has listed a subfolder, a note created there doesn't find an existing Drive copy and creates a
+    duplicate (C4 repairs it later); resolve the folder path on Drive without creating folders (`findDriveFilesAtPath`). Handle
+    `gdrive.ErrAlreadyExists` from a create by re-queueing the path.
+  - B2.5: a local folder rename moves each file separately and leaves the old Drive folder behind; do one `MoveRenameFile` on the folder
+    plus a subtree path rewrite (`handleLocalFolderRename`).
+  - B2.8, Drive client: pre-generate folder IDs so a retried folder create can't make a duplicate (`createFolder`); validate
+    `splitFolderPath` (no `.`/`..`, no whitespace trimming) and non-empty IDs; full jitter in `backoffDelay`; clamp a huge `Retry-After`
+    before converting it (`parseRetryAfter`); map every mergeable text extension in `ContentMimeType`.
+  - B2.8, settings and engine: minimum and maximum bounds for the timer settings in `NormalizeSettings` (also remediation B5's emitted
+    constants); sweep expired entries from `recentLocalWrites` / `recentDriveWrites` (today dropped only when looked up).
 - Full Scan performance (re-homed from remediation B2.13, 2026-12-02): skip the marker audit for text files unchanged since the last
   sync; make `Cache.PutFolders` update the path index incrementally instead of rebuilding it on every call.
 - **For Phase 7 (UI)**, added 2026-12-02: toolbar status icon showing a Full Scan is in progress (its round-robin cycle hasn't come

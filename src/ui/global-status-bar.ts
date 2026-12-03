@@ -13,8 +13,11 @@ import type { GlobalStatusEvent } from '../settings.generated';
 
 /** Navigation callbacks triggered when clicking the global status indicator parts. */
 export interface GlobalIndicatorCallbacks {
+	/** Opens or focuses the Sync status view (engine icon, normally). */
 	onOpenStatus: () => void;
+	/** Opens the plugin settings to sign in (engine icon while signed out). */
 	onOpenSettings: () => void;
+	/** Opens Reconcile conflicts (conflict badge). */
 	onOpenReconcile: () => void;
 	/** Runs "Flush pending sync" (the pending-work part). */
 	onFlush: () => void;

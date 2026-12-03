@@ -24,8 +24,11 @@ import type { PollReason } from './wasm/bridge';
 
 /** The engine calls the triggers make. */
 export interface SyncTriggerTarget {
+	/** Sends pending local changes now (the window is being hidden). */
 	flushHighPriority(): Promise<unknown>;
+	/** Tells the engine whether the Obsidian window is visible. */
 	setVisible(visible: boolean): Promise<void>;
+	/** Asks for a Drive poll soon (`visible` also restarts the poll timer). */
 	requestPoll(reason: PollReason): Promise<void>;
 }
 

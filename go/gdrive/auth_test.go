@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -98,4 +99,96 @@ func TestTokenManagerCooldownOnAuthRejection(t *testing.T) {
 	if _, err := tm.AccessToken(ctx); !IsAuthError(err) || calls.Load() != 1 {
 		t.Fatalf("expected cooldown to suppress second relay call; calls=%d err=%v", calls.Load(), err)
 	}
+}
+
+// TestRefreshReplacedByLoginMidway (remediation B2.8): a login while a refresh
+// with the old token is in flight wins. The old refresh's rotated token isn't
+// saved over the new one, its auth failure doesn't put the new login in the
+// cooldown, and the caller gets an access token for the new login.
+func TestRefreshReplacedByLoginMidway(t *testing.T) {
+	cases := []struct {
+		name string
+		// old answers the refresh made with the old token.
+		old func(w http.ResponseWriter)
+	}{
+		{"old refresh rotates its token", func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(tokenRefreshResponse{AccessToken: "acc-old", ExpiresIn: 3600, RefreshToken: "rt-old-rotated"})
+		}},
+		{"old refresh is rejected", func(w http.ResponseWriter) {
+			http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			started, release := make(chan struct{}), make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req tokenRefreshRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				if req.RefreshToken == "rt-old" {
+					close(started)
+					<-release
+					tc.old(w)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(tokenRefreshResponse{AccessToken: "acc-" + req.RefreshToken, ExpiresIn: 3600})
+			}))
+			defer srv.Close()
+
+			secrets := &lockedSecrets{token: "rt-old"}
+			tm := NewTokenManager(srv.Client(), secrets, srv.URL)
+			if _, err := tm.LoadFromSecrets(ctx); err != nil {
+				t.Fatal(err)
+			}
+			type result struct {
+				tok string
+				err error
+			}
+			done := make(chan result, 1)
+			go func() {
+				tok, err := tm.AccessToken(ctx)
+				done <- result{tok, err}
+			}()
+			<-started
+			if err := tm.SetRefreshToken(ctx, "rt-new"); err != nil {
+				t.Fatal(err)
+			}
+			close(release)
+			got := <-done
+
+			if got.err != nil || got.tok != "acc-rt-new" {
+				t.Fatalf("AccessToken = (%q, %v), want the new login's token", got.tok, got.err)
+			}
+			if saved := secrets.get(); saved != "rt-new" {
+				t.Fatalf("saved refresh token %q, want the new login's rt-new", saved)
+			}
+			if tok, err := tm.AccessToken(ctx); err != nil || tok != "acc-rt-new" {
+				t.Fatalf("next AccessToken = (%q, %v): the new login is in the failure cooldown", tok, err)
+			}
+		})
+	}
+}
+
+// lockedSecrets is memorySecrets safe for the concurrent saves of a login and
+// a refresh.
+type lockedSecrets struct {
+	mu    sync.Mutex
+	token string
+}
+
+func (s *lockedSecrets) LoadRefreshToken(_ context.Context) (string, error) { return s.get(), nil }
+
+func (s *lockedSecrets) SaveRefreshToken(_ context.Context, tok string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.token = tok
+	return nil
+}
+
+func (s *lockedSecrets) get() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.token
 }

@@ -18,6 +18,7 @@ import { DRIVE_CHECK, type FlushResult, type GlobalStatusEvent } from '../settin
 
 /** The engine call the action makes. */
 export interface FlushTarget {
+	/** Sends pending work, checks Drive and waits (`GoWasmBridge.flushAndPoll`). */
 	flushAndPoll(): Promise<FlushResult>;
 }
 

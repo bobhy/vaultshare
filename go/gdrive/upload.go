@@ -278,15 +278,19 @@ func (c *Client) initResumableSession(
 	return "", 0, nil, errors.New("gdrive: resumable init failed after retries")
 }
 
+// streamResumableChunks sends data to an open resumable session, following
+// Drive's resumable-upload protocol (developers.google.com/workspace/drive/api/
+// guides/manage-uploads): each 308 reply's Range header says how much Drive
+// holds (no Range: nothing, start again at 0); after an interrupted request or a
+// retryable error (5xx, 429, rate-limit 403) the client asks Drive for its
+// offset and resumes from there, and a 200/201 to that query means the upload
+// already completed. It gives up after c.retry.MaxAttempts requests in a row
+// that make no progress.
 func (c *Client) streamResumableChunks(ctx context.Context, sessionURI string, data []byte, chunkSize int) (int, []byte, error) {
 	total := len(data)
-	offset := 0
+	offset, stalls := 0, 0
 	for {
-		end := offset + chunkSize
-		if end > total {
-			end = total
-		}
-		chunk := data[offset:end]
+		end := min(offset+chunkSize, total)
 		hdrs := map[string]string{
 			"Content-Range": fmt.Sprintf("bytes %d-%d/%d", offset, end-1, total),
 		}
@@ -295,112 +299,122 @@ func (c *Client) streamResumableChunks(ctx context.Context, sessionURI string, d
 		}
 
 		// Pre-authorized session URI: omit Authorization header on chunk PUTs.
-		status, body, respHdrs, err := c.doPutWithHeaders(ctx, sessionURI, hdrs, chunk)
-		if err != nil {
-			nextOffset, ok, qErr := c.queryResumableOffset(ctx, sessionURI, total)
-			if errors.Is(qErr, errSessionExpired) {
-				return 0, nil, errSessionExpired
-			}
-			if ok && nextOffset > offset {
-				offset = nextOffset
-				continue
-			}
-			return 0, nil, err
+		status, body, respHdrs, err := c.putOnce(ctx, sessionURI, hdrs, data[offset:end])
+		if ctx.Err() != nil {
+			return 0, nil, ctx.Err()
 		}
-		if status == http.StatusNotFound || status == http.StatusGone {
+		next := offset
+		switch {
+		case err == nil && (status == http.StatusNotFound || status == http.StatusGone):
 			return 0, nil, errSessionExpired
-		}
-		if status == http.StatusPermanentRedirect {
-			if nextOffset, ok := parseRangeNextOffset(respHdrs.Get("Range")); ok {
-				offset = nextOffset
-			} else {
-				offset = end
+		case err == nil && status == http.StatusPermanentRedirect:
+			if next, err = rangeNextOffset(respHdrs.Get("Range"), total); err != nil {
+				return 0, nil, err
 			}
-			continue
-		}
-		if status >= 200 && status < 300 {
+		case err == nil && status >= 200 && status < 300:
 			return status, body, nil
+		case err == nil && !isRetryableResponse(status, body):
+			return status, body, nil
+		default:
+			// Interrupted, or a retryable error: back off, then ask Drive how much
+			// it holds rather than assume either way.
+			if err == nil {
+				err = &APIError{StatusCode: status, Message: fmt.Sprintf("Drive upload transient error (%d)", status)}
+			}
+			if stalls+1 >= c.retry.MaxAttempts {
+				return 0, nil, err
+			}
+			if sleepErr := c.retry.Sleep(ctx, c.backoffDelay(stalls+1, respHdrs)); sleepErr != nil {
+				return 0, nil, sleepErr
+			}
+			qStatus, qBody, qNext, qErr := c.queryResumableOffset(ctx, sessionURI, total)
+			switch {
+			case errors.Is(qErr, errSessionExpired):
+				return 0, nil, errSessionExpired
+			case qErr != nil:
+				// Unknown how much Drive holds: resend the same chunk; Drive
+				// accepts bytes it already has.
+			case qStatus == http.StatusOK || qStatus == http.StatusCreated:
+				return qStatus, qBody, nil
+			default:
+				next = qNext
+			}
 		}
-		return status, body, nil
+		if next > offset {
+			stalls = 0
+		} else {
+			stalls++
+			if stalls >= c.retry.MaxAttempts {
+				return 0, nil, fmt.Errorf("gdrive: resumable upload made no progress at byte %d of %d", offset, total)
+			}
+		}
+		offset = next
 	}
 }
 
-func (c *Client) doPutWithHeaders(
+// putOnce sends one chunk PUT without retrying: a failed chunk is resumed from
+// the offset Drive reports, not resent blindly.
+func (c *Client) putOnce(
 	ctx context.Context,
 	reqURL string,
 	headers map[string]string,
 	body []byte,
 ) (int, []byte, http.Header, error) {
-	var lastErr error
-	for attempt := 1; attempt <= c.retry.MaxAttempts; attempt++ {
-		if ctx.Err() != nil {
-			return 0, nil, nil, ctx.Err()
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPut, reqURL, bytes.NewReader(body))
-		if err != nil {
-			return 0, nil, nil, err
-		}
-		for k, v := range headers {
-			req.Header.Set(k, v)
-		}
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			lastErr = err
-			if ctx.Err() != nil || attempt >= c.retry.MaxAttempts {
-				return 0, nil, nil, lastErr
-			}
-			if sleepErr := c.retry.Sleep(ctx, c.backoffDelay(attempt, nil)); sleepErr != nil {
-				return 0, nil, nil, sleepErr
-			}
-			continue
-		}
-		respBody, _ := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-
-		if isRetryableResponse(resp.StatusCode, respBody) && attempt < c.retry.MaxAttempts {
-			lastErr = &APIError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("Drive upload transient error (%d)", resp.StatusCode)}
-			if sleepErr := c.retry.Sleep(ctx, c.backoffDelay(attempt, resp.Header)); sleepErr != nil {
-				return 0, nil, nil, sleepErr
-			}
-			continue
-		}
-		return resp.StatusCode, respBody, resp.Header, nil
-	}
-	return 0, nil, nil, lastErr
-}
-
-func (c *Client) queryResumableOffset(ctx context.Context, sessionURI string, total int) (int, bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, sessionURI, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, reqURL, bytes.NewReader(body))
 	if err != nil {
-		return 0, false, err
+		return 0, nil, nil, err
 	}
-	req.Header.Set("Content-Range", fmt.Sprintf("bytes */%d", total))
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return 0, false, err
+		return 0, nil, nil, err
 	}
+	respBody, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
-		return 0, false, errSessionExpired
-	}
-	if resp.StatusCode == http.StatusPermanentRedirect {
-		next, ok := parseRangeNextOffset(resp.Header.Get("Range"))
-		return next, ok, nil
-	}
-	return 0, false, nil
+	return resp.StatusCode, respBody, resp.Header, nil
 }
 
-func parseRangeNextOffset(rangeHeader string) (int, bool) {
-	// Drive returns e.g. "bytes=0-1023".
+// queryResumableOffset asks Drive for the session's status with an empty PUT.
+// A 200/201 means the upload completed (body: the file's metadata); a 308's
+// Range gives the next offset (no Range: 0); 404/410 means the session expired.
+func (c *Client) queryResumableOffset(ctx context.Context, sessionURI string, total int) (status int, body []byte, next int, err error) {
+	status, body, hdrs, err := c.putOnce(ctx, sessionURI, map[string]string{
+		"Content-Range": fmt.Sprintf("bytes */%d", total),
+	}, nil)
+	if err != nil {
+		return 0, nil, 0, err
+	}
+	switch status {
+	case http.StatusOK, http.StatusCreated:
+		return status, body, total, nil
+	case http.StatusNotFound, http.StatusGone:
+		return status, nil, 0, errSessionExpired
+	case http.StatusPermanentRedirect:
+		next, err = rangeNextOffset(hdrs.Get("Range"), total)
+		return status, nil, next, err
+	default:
+		return status, nil, 0, &APIError{StatusCode: status, Message: fmt.Sprintf("Drive upload status query failed (%d)", status)}
+	}
+}
+
+// rangeNextOffset is the byte after the last one a 308's Range header (e.g.
+// "bytes=0-1023") says Drive holds: 0 when the header is absent (nothing
+// received). An offset past total or a malformed header is an error.
+func rangeNextOffset(rangeHeader string, total int) (int, error) {
+	if strings.TrimSpace(rangeHeader) == "" {
+		return 0, nil
+	}
 	idx := strings.LastIndexByte(rangeHeader, '-')
 	if idx < 0 {
-		return 0, false
+		return 0, fmt.Errorf("gdrive: malformed upload Range %q", rangeHeader)
 	}
 	end, err := strconv.Atoi(strings.TrimSpace(rangeHeader[idx+1:]))
-	if err != nil || end < 0 {
-		return 0, false
+	if err != nil || end < 0 || end+1 > total {
+		return 0, fmt.Errorf("gdrive: upload Range %q outside a %d-byte file", rangeHeader, total)
 	}
-	return end + 1, true
+	return end + 1, nil
 }
 
 func buildMultipartRelated(meta map[string]any, data []byte, mimeType string) ([]byte, string, error) {

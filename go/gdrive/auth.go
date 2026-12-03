@@ -27,6 +27,7 @@ type AuthError struct {
 	Message    string
 }
 
+// Error returns the error message, implementing the error interface.
 func (e *AuthError) Error() string {
 	return e.Message
 }
@@ -60,6 +61,10 @@ type TokenManager struct {
 	secrets      SecretPort
 	relayBaseURL string
 	now          func() time.Time
+
+	// persistMu orders every refresh-token save (login, logout, rotation)
+	// with the check that the token is still the current one; taken before mu.
+	persistMu sync.Mutex
 
 	mu           sync.Mutex
 	refreshToken string
@@ -119,6 +124,8 @@ func (tm *TokenManager) HasRefreshToken() bool {
 // clears cached access tokens and error cooldowns.
 func (tm *TokenManager) SetRefreshToken(ctx context.Context, refreshToken string) error {
 	trimmed := strings.TrimSpace(refreshToken)
+	tm.persistMu.Lock()
+	defer tm.persistMu.Unlock()
 	if tm.secrets != nil {
 		if err := tm.secrets.SaveRefreshToken(ctx, trimmed); err != nil {
 			return fmt.Errorf("persist refresh token: %w", err)
@@ -186,42 +193,68 @@ func (tm *TokenManager) AccessToken(ctx context.Context) (string, error) {
 		tm.mu.Unlock()
 
 		parsed, err := tm.requestRefresh(ctx, rt)
-		var rotated string
-		if err == nil {
-			rotated = strings.TrimSpace(parsed.RefreshToken)
-			if rotated != "" && rotated != rt && tm.secrets != nil {
+		tok, replaced, err := tm.finishRefresh(ctx, rt, parsed, err)
+
+		tm.mu.Lock()
+		close(ch)
+		tm.refreshWait = nil
+		tm.mu.Unlock()
+
+		if replaced {
+			continue // a login or logout replaced rt meanwhile: use the current token
+		}
+		if err != nil {
+			return "", err
+		}
+		return tok, nil
+	}
+}
+
+// finishRefresh applies the result of a refresh made with rt: the new access
+// token, a rotated refresh token (saved first), or an auth failure. If a login
+// or logout replaced rt meanwhile, the result belongs to the old token and is
+// dropped (replaced): nothing is saved and no failure is recorded, so it can't
+// overwrite the new login or put it in the failure cooldown.
+func (tm *TokenManager) finishRefresh(
+	ctx context.Context,
+	rt string,
+	parsed tokenRefreshResponse,
+	err error,
+) (tok string, replaced bool, _ error) {
+	tm.persistMu.Lock()
+	defer tm.persistMu.Unlock()
+	tm.mu.Lock()
+	current := tm.refreshToken == rt
+	tm.mu.Unlock()
+	if !current {
+		return "", true, nil
+	}
+	rotated := ""
+	if err == nil {
+		if r := strings.TrimSpace(parsed.RefreshToken); r != "" && r != rt {
+			rotated = r
+			if tm.secrets != nil {
 				if saveErr := tm.secrets.SaveRefreshToken(ctx, rotated); saveErr != nil {
 					err = fmt.Errorf("persist rotated refresh token: %w", saveErr)
 				}
 			}
 		}
-
-		tm.mu.Lock()
-		if err != nil {
-			if IsAuthError(err) {
-				tm.authFailedAt = tm.now()
-			}
-		} else if tm.refreshToken == rt {
-			tm.accessToken = parsed.AccessToken
-			tm.expiresAt = tm.now().Add(time.Duration(parsed.ExpiresIn) * time.Second)
-			tm.authFailedAt = time.Time{}
-			if rotated != "" && rotated != rt {
-				tm.refreshToken = rotated
-			}
-		}
-		tok := tm.accessToken
-		close(ch)
-		tm.refreshWait = nil
-		tm.mu.Unlock()
-
-		if err != nil {
-			return "", err
-		}
-		if tok == "" {
-			return "", &AuthError{Message: "refresh token cleared during refresh"}
-		}
-		return tok, nil
 	}
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	if err != nil {
+		if IsAuthError(err) {
+			tm.authFailedAt = tm.now()
+		}
+		return "", false, err
+	}
+	tm.accessToken = parsed.AccessToken
+	tm.expiresAt = tm.now().Add(time.Duration(parsed.ExpiresIn) * time.Second)
+	tm.authFailedAt = time.Time{}
+	if rotated != "" {
+		tm.refreshToken = rotated
+	}
+	return tm.accessToken, false, nil
 }
 
 func (tm *TokenManager) requestRefresh(ctx context.Context, refreshToken string) (tokenRefreshResponse, error) {

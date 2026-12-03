@@ -65,6 +65,7 @@ type APIError struct {
 	Message    string
 }
 
+// Error returns the error message, implementing the error interface.
 func (e *APIError) Error() string {
 	return e.Message
 }

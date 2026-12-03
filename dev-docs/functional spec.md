@@ -351,7 +351,7 @@ Google Drive, and nothing else syncs until that is done (the Sync status view sh
 the catch-up is synced at once anyway, if the plugin has synced it before and it is still in the same place in Drive. Otherwise (a new
 file, or one renamed or moved in Drive meanwhile) it waits for the catch-up.
 
-## Multiple devices (proposed, not implemented yet)
+## Multiple devices
 
 The user runs VaultShare on several devices, all logged in to the same Google account and using the same sync root folder. All of them
 may be active at once. Sharing a folder between different Google accounts is not supported.
@@ -363,7 +363,9 @@ Drive, and only then sends its own changes. A never overwrites a change it has n
 
 ### Picking up a note another device was editing
 The user edits a note on device B, then opens it on device A. A checks Drive when the note is opened and shows B's version before the
-user types. If the user does start typing before B's version has arrived, both sets of edits are kept and reconciled; neither is dropped.
+user types, with the "Synchronizing..." overlay in the meantime (see [Opening a file that is out of date](#opening-a-file-that-is-out-of-date)).
+If B's version arrives only after the user started typing (B hadn't sent it yet, or the **Open file wait limit** ran out), both sets of
+edits are kept and reconciled; neither is dropped.
 
 ### Both devices change the same note at the same moment
 Google Drive cannot reject a save that is based on an out-of-date version, so one device's save can replace the other's. The plugin

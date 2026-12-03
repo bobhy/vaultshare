@@ -5,8 +5,7 @@ Human-readable docs live in package godoc (`go/gdrive/`) and module TSDoc (`src/
 Prior art to port: `../test-gdoc/go/gdrive/{auth,transport,client}.go`, `../test-gdoc/src/auth/oauth.ts`,
 and `../test-gdoc/go/cmd/plugin/roundtripper.go`.
 
-The multi-client items here (stamps, `explicitlyTrashed`, the canonical-folder rule) are implemented (rewrite plan Phase 2). They
-support several devices of one Google account syncing at the same time; the protocol and the reason for each Drive feature are in
+The multi-client items here (stamps, `explicitlyTrashed`, the canonical-folder rule) support several devices of one Google account syncing at the same time; the protocol and the reason for each Drive feature are in
 `sync-engine-design.md` §0 and §7.
 
 ## 1. Decisions (Settled)
@@ -44,7 +43,9 @@ Port `TokenManager` from test-gdoc unchanged in behavior:
 - Access token cached in memory only; proactive refresh 60 s before expiry via `POST ${RELAY_BASE_URL}/google/token/refresh`.
 - Single-flight refresh under mutex; refresh requests bypass the Drive concurrency semaphore (unthrottled transport).
 - `400`/`401` from relay → `*AuthError`, records failure time, 60 s cooldown before retry.
-- Rotated refresh tokens replace the stored one.
+- Rotated refresh tokens replace the stored one, unless a login or logout replaced the token the refresh was made with: that refresh's
+  result (rotated token, access token or auth failure) is then dropped and the caller refreshes with the current token. A `persistMu`
+  orders every refresh-token save with that check, so an old refresh can't overwrite a new login or put it in the failure cooldown.
 - **Persistence (changed from test-gdoc)**: Go owns the refresh token in `app.secretStorage` via the injected `app` handle (Pattern 1):
   key `vaultshare-<vaultSlug>-refresh-token` (slug: lowercase `[a-z0-9-]`, `"default"` fallback). Loaded at bridge init; written on login and on
   rotation; cleared (`""`) on logout. Access tokens and expiry are never persisted.
@@ -124,7 +125,12 @@ it, stamps arrive with the metadata the engine already fetches, at no extra requ
 - **`keepRevisionForever`**: not sent, and not needed. Live test V1 (`sync-engine-design.md` §0, 2026-12-02) downloaded a revision
   that was neither head nor Keep Forever.
 - **Uploads**: `multipart` when size ≤ 5 MiB; otherwise `resumable` session with chunks that are multiples of 256 KiB (default 4 MiB),
-  omitting `Authorization` on chunk `PUT`s (pre-authorized session URI), resuming from server `Range` on failure, and restarting on `404`/`410`.
+  omitting `Authorization` on chunk `PUT`s (pre-authorized session URI), and restarting the session on `404`/`410`. The protocol follows
+  Google's "Upload file data" guide (resumable section): a `308`'s `Range` says how much Drive holds, and no `Range` means nothing (start
+  again at byte 0); a chunk `PUT` is sent once, and after an interruption or a retryable error (`5xx`, `429`, rate-limit `403`) the client
+  backs off, queries the offset with an empty `PUT` (`Content-Range: bytes */<total>`) and resumes there; a `200`/`201` to that query means
+  the upload completed (its body is the file's metadata). A `Range` past the file's end is an error, and `RetryOptions.MaxAttempts`
+  requests in a row without progress give up.
 - **Duplicate prevention**:
   - Call `files.generateIds` (`space=drive`, `type=files`) **once before** the retry loop; a retried create reuses that ID and treats
     `409 Conflict` → `files.get` verification (exists, non-trashed, matching size/md5) as idempotent success.
@@ -158,7 +164,10 @@ it, stamps arrive with the metadata the engine already fetches, at no extra requ
 - Semaphore cap honored under concurrent calls; refresh bypasses the semaphore.
 - `changes.list` paging and `newStartPageToken` handoff; `includeRemoved` / `trashed` mapping.
 - `CreateFile` idempotency: simulated timeout then retry with the same generated ID yields one file.
-- Resumable upload resumes from server `Range` after a failed chunk.
+- Resumable upload through each interruption, against a fake session following the documented protocol (`upload_test.go`): resume from
+  the queried offset after a `5xx`, restart at 0 after a `308` without `Range`, completion reported by the status query, a `Range` past
+  the end, and no progress.
+- A login while a refresh with the old token is in flight: the new token is kept and not put in the cooldown (`auth_test.go`).
 - `DownloadRevision` `404` → not-found (no error).
 - Stamps: write, trash and untrash requests carry exactly the `appProperties` in the table above, in the same
   request as content or `trashed` (multipart metadata part; resumable initiating request); stamps parse back from `files.get`,

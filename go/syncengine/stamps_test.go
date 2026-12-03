@@ -111,3 +111,63 @@ func TestWritesCarryThisClientsStamp(t *testing.T) {
 		t.Fatalf("trash changed the write stamp: %+v, want %+v", trashed.Write, merged.Write)
 	}
 }
+
+// TestCrashAfterUploadRebaselines covers db-design.md §3 (crash between an
+// upload and its baseline write): Drive's head is this client's upload, the
+// DB never recorded it, and the local file matches. The next resolve
+// re-baselines without a transfer and takes the head's stamp, so the baseline
+// counts as written here again.
+func TestCrashAfterUploadRebaselines(t *testing.T) {
+	cases := []struct {
+		name string
+		// upload puts this client's write on Drive as if the crash came right
+		// after it; it returns the Drive file.
+		upload func(t *testing.T, eng *Engine, v *fakeVault, d *fakeDrive, stamp syncstate.Stamp) gdrive.DriveFile
+	}{
+		{"new file", func(t *testing.T, _ *Engine, v *fakeVault, d *fakeDrive, stamp syncstate.Stamp) gdrive.DriveFile {
+			v.SetFile("n.md", "mine\n", 1_700_000_001_000)
+			df, err := d.CreateFile(context.Background(), d.rootID, "n.md", gdrive.ContentMimeType("n.md"),
+				1_700_000_001_000, []byte("mine\n"), stamp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return df
+		}},
+		{"edit of a synced file", func(t *testing.T, eng *Engine, v *fakeVault, d *fakeDrive, stamp syncstate.Stamp) gdrive.DriveFile {
+			old := syncedNote(t, eng, v, d, d.rootID, "n.md", "old\n")
+			v.SetFile("n.md", "mine\n", 1_700_000_001_000)
+			stamp.Base = old.HeadRevisionID
+			df, err := d.UpdateFile(context.Background(), old.ID, gdrive.ContentMimeType("n.md"),
+				1_700_000_001_000, []byte("mine\n"), stamp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return df
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, v, d, _ := startedEngine(t, settings.DefaultSettings())
+			own := eng.cache.ClientID().ID
+			head := tc.upload(t, eng, v, d, syncstate.Stamp{Client: own})
+			transfers := 0
+			d.beforeCreateHook = func() { transfers++ }
+			d.beforeUpdateHook = func(string) { transfers++ }
+			d.onDownloadFile = func(string) { transfers++ }
+
+			if err := eng.resolvePath(context.Background(), "n.md"); err != nil {
+				t.Fatalf("resolvePath: %v", err)
+			}
+			if transfers != 0 {
+				t.Fatalf("%d transfers, want a re-baseline without one", transfers)
+			}
+			rec, ok := eng.cache.GetFile("n.md")
+			if !ok || rec.LastSynced == nil || rec.LastSynced.LastSyncedRevisionID != head.HeadRevisionID {
+				t.Fatalf("baseline %+v, want the head revision %q", rec.LastSynced, head.HeadRevisionID)
+			}
+			if !rec.LastSynced.AuthoredBy(own) {
+				t.Fatalf("baseline stamp %+v: not authored here", rec.LastSynced.Write)
+			}
+		})
+	}
+}

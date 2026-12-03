@@ -25,21 +25,29 @@ export const SEGMENT_PLAIN_RE = /^===== (.+)$/;
 
 /** One labelled segment of a conflict region: `base` or an alternative `A<n>`. */
 export interface ConflictSegment {
+	/** `base` or `A<n>`, as written after the segment header. */
 	label: string;
+	/** The segment's content lines, without the header. */
 	lines: string[];
 }
 
 /** A parsed conflict region spanning `startLine..endLine` inclusive. */
 export interface ConflictBlock {
+	/** 0-based line of the opening marker. */
 	startLine: number;
+	/** 0-based line of the closing marker. */
 	endLine: number;
+	/** The region's segments in file order. */
 	segments: ConflictSegment[];
 }
 
 /** Callbacks the resolution panel invokes when its buttons are activated. */
 export interface ConflictBannerCallbacks {
+	/** Replaces the region with `lines`, the chosen segment's content. */
 	onResolve(lines: string[]): void;
+	/** Moves to the next or previous conflict region. */
 	onNavigate(direction: 'forward' | 'backward'): void;
+	/** Closes the panel without changing the note. */
 	onClose(): void;
 }
 

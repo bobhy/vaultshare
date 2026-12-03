@@ -318,6 +318,10 @@ func (e *Engine) handleLocalFileRenameLocked(ctx context.Context, oldPath, newPa
 	}
 	e.metrics.IncResolution(func(c *settings.ResolutionCounters) { c.Renamed++ })
 	e.log(settings.LogInfo, "Mirrored local rename to Drive", oldPath+" -> "+newPath)
+	// The rename cancelled any hold-down for oldPath, so an edit made just before
+	// it would wait for a Full Scan: resolve the new path now (nothing to do
+	// when the content is unchanged).
+	e.enqueue(newPath, PriorityHigh, "rename-content", 0)
 	return nil
 }
 

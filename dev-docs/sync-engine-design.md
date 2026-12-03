@@ -6,10 +6,6 @@ Human-readable design docs live in package/symbol godoc under `go/syncengine/` a
 **Multi-client scope**: one Google account, one OAuth client, one Drive sync folder, several devices active at the same time. Sharing
 between different Google accounts is out of scope (`drive.file` visibility and owner-only trash make it a different design).
 
-> **Status (2026-12-01)**: §0, §7 and §8, and every item tagged **(multi-client)**, are target design and are not implemented yet.
-> The matching parts of `drive-api-design.md` (stamps, file projection), `db-design.md` (`SyncedBaseline`, `DriveVersionState`),
-> `bridge-ui-design.md` (`requestPoll`) and `functional spec.md` (Multiple devices) carry the same tag.
-
 ## 0. Drive API Features Relied Upon
 
 Drive v3 has **no conditional write**: `files.update` takes no `If-Match` or other precondition, and the v3 `File` has no `etag`. A client
@@ -141,7 +137,8 @@ type EventSink interface {
   coordinator keeps the list as `openPaths`, so "is this file open?" costs no call into JS; a change of active file asks for a poll.
 - **`OnLocalRename(oldPath, newPath)`** (`vault.on('rename')`): authoritative in-Obsidian rename (for `TFolder`, walks all tracked descendant paths
   in `Cache`). Suppresses follow-up echo, mirrors via `DrivePort.MoveRenameFile` + `Cache.MigrateFilePath` (preserving `LastSyncedRevisionID`),
-  or falls back to conflict check if missing on Drive. Remote renames mirror locally via `VaultPort.Rename` (`vault.rename`, no link rewrites).
+  then queues the new path at High: the rename cancels the old path's hold-down, so an edit made just before it is uploaded now instead
+  of at the next Full Scan (a no-op when the content is unchanged). Falls back to conflict check if missing on Drive. Remote renames mirror locally via `VaultPort.Rename` (`vault.rename`, no link rewrites).
 - **`OnLocalModify(path)` / `OnLocalCreate(path)`**:
   1. Check `recentLocalWrites` / `LastSynced` checksum+mtime to ignore self-echoes.
   2. For `Create`, check `pendingDeletes` first (size + hash match → symmetric rename correlation).
@@ -325,7 +322,7 @@ Every task ignores stale trigger payloads and evaluates fresh state in two phase
 
 ### Phase 2: Classify & Execute
 
-**(multi-client)** Classification first runs the stamp checks of §7 on each Drive version: a lost write (C3) or a stale trash (C6) turns
+Classification first runs the stamp checks of §7 on each Drive version: a lost write (C3) or a stale trash (C6) turns
 an apparent single-sided change into a conflict. Every upload and trash below carries a stamp. Which conflicts are resolved automatically
 and which wait for the user is decided per entry in §8; the rules below are the current behavior.
 
@@ -477,10 +474,11 @@ and which wait for the user is decided per entry in §8; the rules below are the
 - Full Scan pausing cleanly when conflict resolution pauses; the round-robin cycle resuming after an interruption, wrapping to revisit
   earlier folders, scanning folders found during the cycle, and finding local-only files (`fullscan_cycle_test.go`).
 - `changeToken` persisted only after all tasks in a `changes.list` batch finish (remains unadvanced if paused/canceled mid-batch).
-- **(multi-client)** Two engines sharing one fake Drive (which allows duplicate names, has no conditional write, and delivers the feed
+- Two engines sharing one fake Drive (which allows duplicate names, has no conditional write, and delivers the feed
   with a controllable delay), one parameterized case per §8 entry: both engines reach the same final state, no content is lost, and
   neither uploads again once they agree. Plus: drain gate holds uploads until the feed is applied; poll triggers coalesce; own echo and
-  crash-after-upload re-baseline without transfer; unstamped writes are reported as external.
+  crash-after-upload re-baseline without transfer; unstamped writes are reported as external (`conflicts_test.go` runs the §8
+  catalogue; `gate_test.go`, `cadence_test.go`, `stamps_test.go`).
 
 ## 7. Multi-Client Protocol
 
