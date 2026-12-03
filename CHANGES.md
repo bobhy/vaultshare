@@ -5,14 +5,60 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [unreleased]
+## [unreleased]ng dependency on Google Drive API V3 to optimize performance (described below).  This means VaultShare will not likely be supporting other cloud file stores in the near future.
 
-Intended to become vault-share 2.0, currently in development as "vaultshare" to allow side-by-side install.
+### Added
+- **Pending-work indicator** in the status bar (a ribbon icon on mobile): counts down the number of currently pending sync operations.  
+If you click on it, it saved any open notes and checks Drive for any new changes and adds all of that to the pending operation count.
+So when the indicator is zero, local client has finished applying all recent changes it could find and now is a good time to exit Obsidian.
+If you exit Obsidian while the indicator is not zero, no data is lost, but remote clients won't find out about the pending sync operations till you restart this Obsidian session.
+- **Reconcile conflicts** tab: now includes all vault files with unresolved conflict markers files needing manual intervention, 
+so it's one stop shopping for reconciling all sync conflicts.
+- **Conflict resolution strategies:** added ability to prefer the local or vault version of a conflicting file, in addition to newer.  
+Allows you to specify whether text merge should be tried for text files. And always falls through to manual intervention if all else fails.
+If you want the a resolution like the V1 "Keep Both", you would omit the Keep options and rely on manual intervention.
+
+### Changed
+- **Remote changes are detected via change polling rather than full drive scan** 
+Polls Google Drive with `changes.list` on an adaptive polling cycle to keep up to date with changes to remote files made by other clients. 
+This API lists just the files with changes, so it's more efficient than scanning metadata on all drive files.  
+Plugin cannot use Google Drive's full change notification event because the plugin can't host a webhook sink URL within Obsidian.
+The full drive scan is retained running in the background as a double check.
+- **Renames and moves** are mirrored as renames on Drive, including folders and renames made outside Obsidian, instead of as a
+  delete plus an upload.
+- **Conflicts no longer create renamed copies.** Conflicting versions are flagged for manual intervention instead and the files are never renamed.
+- **Merges use Google Drive's revision history** as their common base instead of each client keeping a copy.  
+This means new clients or a freshly-reset local vault can access them, as well as saving space.
+If the revision has been pruned by Drive, text diff falls back to a two-way merge.
+- **Deletes go to a trash on both sides** (the Obsidian trash and the Google Drive trash) and can be restored. 
+However, you must manually enable Obsidian to use Obsidian trash (in Settings -> Files and Links -> Deleted files), this is not its default.
+- **Mass-deletion safeguard:** instead of asking you to confirm when a share would change more than 10% of files, VaultShare trusts
+  deletions it can see in a trash, and pauses sync only when more than 20 synced files have vanished without a trace.
+- **Full scans resume where they stopped,** so many short sessions (typical on mobile) eventually cover the whole vault. 
+- **Drive folder layout:** each vault syncs to `My Drive/VaultShare/<vault name>`.
+- **Settings** use Obsidian's built-in settings layout (needs Obsidian 1.13 or later).
+- **Exclude rules and statistics reset are gone.** The **Sync status** window shows this session's counts instead.
+- **Under the hood:** the sync engine is rewritten in Go, compiled to WebAssembly, behind a thin TypeScript user interface.
+
+### Fixed
+- Remote changes to files not currently are synced with less delay than in V1.
+- Duplicate files with the same name in Google Drive are detected and reconciled the same way on every device, and there should be fewer duplicate Drive files and folders.
+- A file being updated while you have it open is briefly locked with a **Synchronizing…** overlay, intended to prevent sync from overwriting what
+  you are typing.
 
 ## [0.0.2]
 
 ### Added
 - `CHANGES.md` following the Keep a Changelog format.
+- Forked from `obsidian-sample-plugin`.
 
 ### Changed
 - Updated toolchain and `devDependencies` for Node 26 LTS, bumped `minAppVersion` to `1.13.0` for declarative settings, and updated `LICENSE` copyright with `obsidian-sample-plugin` attribution.
+
+## Installation
+
+(rethink coexistance.  Can't coexist in same local vault, can't share same drive folder as v1.  I doubt user could go back to v1 in local vault once v2 had been running for a while.
+Might need a point release in v1 to detect and avoid problems with v2.  Is all that worth the effort?
+Might be easier to do a flat one-time migration.)
+VaultShare 2.x is currently released with a distinct plugin name (`vaultshare`), so it can be installed alongside rather than over Vault Share 1.x (`vault-share`). 
+But this is not supported and does not work smoothly.  We recommend you disable or remove Vault Share V1.x before enabling VaultShare V2.x, and the latter checks for this before running.
