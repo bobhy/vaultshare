@@ -158,7 +158,7 @@ type EventSink interface {
 
 ### Google Drive Poller (`changes.list`)
 - Capture `GetStartPageToken()` **before** startup `Full Scan` begins. Poll on active/idle cadence (Advanced settings); skip while `Paused`.
-- **(multi-client) Poll triggers**, in addition to the timer. All coalesce into one pending poll in the `coordinatorLoop`, with a short
+- **(multi-client) Poll triggers**, in addition to the timer. All coalesce into one pending poll in the coordinator, with a short
   minimum spacing so a burst of triggers costs one call:
   - `file-open` and active-leaf change (the user is about to edit; see §7, Fresh on focus).
   - Window or app becoming visible, and network coming back online.
@@ -246,6 +246,12 @@ One goroutine, the **coordinator**, owns all scheduling state; workers do the I/
   notices and status to TypeScript (`EmitNotice`, `EmitGlobalStatus`), the same kind of quick synchronous call into JS. It does not
   write `Cache`: the worker that finishes a change batch's last task gets the token in its reply and commits it. **Any other I/O on
   the coordinator is proposed to the user first**, with the benefit it brings.
+- **Published holds**: settings and holds (paused, `NeedsLogin`, login pending, offline, sync-root flags) are read far more often
+  than they change, so after each change the coordinator publishes an immutable copy through one `atomic.Pointer`. Any goroutine
+  reads it without a message; every change is still a message, answered after the new copy is published, so a caller that changes a
+  hold sees it at once.
+- **Lifetime**: the coordinator and the vault-event goroutine run from `NewEngine` until `Close`; `Stop` ends only the workers
+  (the queue keeps its tasks, and `Start` resumes them). A worker told to stop hands back a task it was given but never ran.
 - **Path leases** replace both the old `pathLocker` and the queue's `inFlight` check: the coordinator grants a lease when it dispatches a
   job, and manual-resolution RPCs and the mass-missing guard ask for the same lease by message. A job never holds two leases except a
   rename's old and new paths, granted together.
@@ -371,14 +377,14 @@ and which wait for the user is decided per entry in §8; the rules below are the
 - **Mobile-safe randomized restart**: On wake/start, always starts from the beginning (never skips folders based on stale checkpoints) and picks a
   randomized starting index / shuffled directory traversal order per run so partial sessions balance coverage across the vault.
 - **Audit & duplicate detection**:
-  - Runs inside the single `coordinatorLoop` serialized with `pollDriveChangesOnce` (manual `RequestFullScan` signals `scanTriggerCh`; never
-    spawns an untracked concurrent goroutine) so `folders` updates never race.
+  - Runs as a job on the system worker, which runs one poll or Full Scan at a time (`RequestFullScan` asks the coordinator for one), so
+    `folders` updates never race.
   - Pure discovery pass: refreshes `FolderRecord`s and enqueues diverged/unknown non-busy paths at `PriorityBulk` without emitting unlocked
     per-file discrepancy warnings; `resolvePath` (holding the exclusive per-path lock with fresh Vault, Drive, and Cache state) is the sole
     authority that logs `WARN` discrepancies (e.g., disk file older than DB record) and duplicate Drive files.
 - **Concurrency & transactional safety**:
-  - `OnVaultEvent` routes through a single FIFO `eventRouterLoop` and enqueues rename/empty-folder-delete actions onto `workQueue.actionLane`
-    (zero Drive I/O in event ingestion; `IsPaused()`/`NeedsLogin()` apply uniformly).
+  - `OnVaultEvent` routes through the vault-event goroutine (`eventRouterLoop`, FIFO, for the engine's life), which enqueues
+    rename/empty-folder-delete actions onto the action lane by message (zero Drive I/O in event ingestion; holds apply uniformly).
   - `ResetSyncScope` and `ClearAllState` execute under an epoch barrier (`resetEpoch`) that cancels and joins active loops, clears queues/timers,
     resets DB, and restarts cleanly.
   - `pullDriveFile` re-verifies local content inside `WithOpenFileLock` after editor save-flush (aborting to `pull-retry` merge on concurrent edit),

@@ -55,7 +55,7 @@ func (e *Engine) retryIfLocalChanged(relPath, source string, err error) error {
 		return err
 	}
 	e.log(settings.LogInfo, "Local file changed during sync; retrying", relPath)
-	e.queue.Enqueue(relPath, PriorityHigh, source, e.now(), 0)
+	e.enqueue(relPath, PriorityHigh, source, 0)
 	return nil
 }
 
@@ -445,7 +445,7 @@ func (e *Engine) pushExistingLocalFile(
 		}
 		if !found || meta.Trashed || (meta.HeadRevisionID != "" && meta.HeadRevisionID != expectedHeadRev) {
 			e.log(settings.LogInfo, "Drive file changed before upload; retrying sync", relPath)
-			e.queue.Enqueue(relPath, PriorityHigh, "push-retry", e.now(), 0)
+			e.enqueue(relPath, PriorityHigh, "push-retry", 0)
 			return false, nil
 		}
 	}
@@ -690,7 +690,7 @@ func (e *Engine) tryMergeConflict(
 		return false, metaErr
 	}
 	if !found || latestMeta.Trashed || latestMeta.HeadRevisionID != primary.HeadRevisionID {
-		e.queue.Enqueue(relPath, PriorityHigh, "merge-retry", e.now(), 0)
+		e.enqueue(relPath, PriorityHigh, "merge-retry", 0)
 		return true, nil
 	}
 

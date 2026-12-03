@@ -76,7 +76,7 @@ func (s *syncService) shutdown() {
 	s.mu.Unlock()
 
 	if eng != nil {
-		eng.Stop()
+		eng.Close()
 	}
 	if st != nil {
 		_ = st.Close()

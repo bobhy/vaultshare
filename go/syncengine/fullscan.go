@@ -19,7 +19,7 @@ type scanFolderItem struct {
 }
 
 // runFullScan walks the entire Drive sync root and local vault paths in randomized
-// order inside coordinatorLoop (serialized with pollDriveChangesOnce), refreshes
+// order on the system worker (so never concurrently with a poll), refreshes
 // FolderRecords, and enqueues diverged or unknown paths at PriorityBulk.
 //
 // Full Scan is strictly a discovery pass: it never emits unlocked per-file state
@@ -30,24 +30,18 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 		return nil
 	}
 
-	e.fullScanMu.Lock()
-	if e.fullScanRunning {
-		e.fullScanMu.Unlock()
-		return nil
+	if !call(e, func(r chan bool) any { return msgFullScanBegin{reply: r} }) {
+		return nil // already running
 	}
-	e.fullScanRunning = true
-	e.fullScanMu.Unlock()
 	defer func() {
-		e.fullScanMu.Lock()
-		e.fullScanRunning = false
-		e.fullScanMu.Unlock()
+		call(e, func(r chan ack) any { return msgFullScanEnd{reply: r} })
 		e.metrics.FinishFullScan(e.now())
 		e.emitGlobalStatusIfChanged()
 	}()
 
 	// Re-check the sync-root folder with Drive on every scan (one call): a trashed or
 	// missing root may not have produced a change entry of its own.
-	e.syncRootVerified.Store(false)
+	e.setSyncRootVerified(false)
 	rootID, err := e.ensureSyncRootID(ctx)
 	if err != nil {
 		e.handleIOError(err, "EnsureSyncRoot")
@@ -96,7 +90,7 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 	defer func() {
 		if !goneLocallyQueued {
 			for _, relPath := range goneLocally {
-				e.queue.Enqueue(relPath, PriorityBulk, "fullscan", e.now(), 0)
+				e.enqueue(relPath, PriorityBulk, "fullscan", 0)
 			}
 		}
 	}()
@@ -157,7 +151,7 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 		enqueueNow = gone
 	}
 	for _, relPath := range enqueueNow {
-		e.queue.Enqueue(relPath, PriorityBulk, "fullscan", e.now(), 0)
+		e.enqueue(relPath, PriorityBulk, "fullscan", 0)
 	}
 	goneLocallyQueued = true
 
@@ -176,13 +170,13 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 		if _, liveFound, statErr := e.vault.Stat(ctx, relPath); statErr != nil || !liveFound {
 			continue
 		}
-		e.queue.Enqueue(relPath, PriorityBulk, "fullscan", e.now(), 0)
+		e.enqueue(relPath, PriorityBulk, "fullscan", 0)
 		e.metrics.UpdateFullScan(scanned, max(totalEstimate, scanned), e.now())
 	}
 
 	for _, rec := range e.cache.ListFiles() {
 		if !seenDrivePaths[rec.Path] && !localPaths[rec.Path] && !e.isPathBusy(rec.Path) {
-			e.queue.Enqueue(rec.Path, PriorityBulk, "fullscan", e.now(), 0)
+			e.enqueue(rec.Path, PriorityBulk, "fullscan", 0)
 		}
 	}
 
@@ -329,7 +323,7 @@ func (e *Engine) processScanFiles(
 			}
 		}
 
-		e.queue.Enqueue(relPath, PriorityBulk, "fullscan", e.now(), 0)
+		e.enqueue(relPath, PriorityBulk, "fullscan", 0)
 	}
 }
 

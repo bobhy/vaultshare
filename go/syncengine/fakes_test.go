@@ -870,3 +870,20 @@ func newTestEngineWithStore(t *testing.T, store syncstate.Store) (*Engine, *fake
 	})
 	return eng, v, d, a, s
 }
+
+// Test access to coordinator state, by message like any other caller.
+
+// takeJobIgnoringHoldsForTest takes the next queued task even while sync is held,
+// or nil when none is runnable.
+func (e *Engine) takeJobIgnoringHoldsForTest() *SyncTask {
+	return call(e, func(r chan *SyncTask) any { return msgTakeJob{ignoreHolds: true, reply: r} })
+}
+
+func (e *Engine) queueCountsForTest() (high, bulk, inFlight int) {
+	c := call(e, func(r chan [3]int) any { return msgQueueCounts{reply: r} })
+	return c[0], c[1], c[2]
+}
+
+func (e *Engine) isQueuedForTest(path string) bool {
+	return call(e, func(r chan bool) any { return msgIsQueued{path: path, reply: r} })
+}

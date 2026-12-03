@@ -1,0 +1,381 @@
+package syncengine
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"path"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"vaultshare/go/gdrive"
+	"vaultshare/go/merge"
+	"vaultshare/go/settings"
+	"vaultshare/go/syncstate"
+)
+
+// RPCs called from TypeScript through the plugin bridge. Each runs on the
+// caller's goroutine and reaches scheduling state only through messages.
+
+// UpdateSettings applies normalized settings dynamically and handles syncRootFolder
+// changes with a clean epoch barrier so no old-scope worker can write stale state.
+func (e *Engine) UpdateSettings(ctx context.Context, cfg settings.PluginSettings) error {
+	cfg = settings.NormalizeSettings(cfg)
+
+	vaultName := e.holds().vaultName
+	prevCfg := call(e, func(r chan settings.PluginSettings) any { return msgSetConfig{cfg: cfg, reply: r} })
+	prevRoot := settings.ResolveSyncRootFolder(vaultName, prevCfg.SyncRootFolder)
+	nextRoot := settings.ResolveSyncRootFolder(vaultName, cfg.SyncRootFolder)
+
+	if e.transport != nil {
+		e.transport.SetMaxPending(cfg.MaxPendingRequests)
+	}
+	e.logs.Configure(cfg.LogMinSeverity, cfg.LogHorizon)
+
+	if prevRoot != nextRoot && nextRoot != e.cache.SyncRoot().RootFolderName {
+		e.log(settings.LogInfo, "Sync root folder updated; resetting sync baseline", fmt.Sprintf("%s -> %s", prevRoot, nextRoot))
+		if err := e.resetSyncScopeLive(ctx); err != nil {
+			return err
+		}
+	}
+
+	e.wakePoller()
+	e.emitGlobalStatusIfChanged()
+	return nil
+}
+
+// SetRefreshToken stores an OAuth refresh token, clears NeedsLogin, initializes
+// the Drive sync root and cursor if missing, and triggers catch-up sync.
+func (e *Engine) SetRefreshToken(ctx context.Context, token string) error {
+	// Record the outstanding account check before the token is saved, so an
+	// interrupted login can't leave a token that a later Start trusts unconfirmed.
+	if err := e.setAccountCheckPending(ctx, true); err != nil {
+		return err
+	}
+	// Hold workers, the poll and Full Scan until the new token's account is
+	// confirmed, so nothing syncs it against another account's baselines.
+	e.setLoginPending(true)
+	if err := e.auth.SetRefreshToken(ctx, token); err != nil {
+		e.setLoginPending(false)
+		_ = e.setAccountCheckPending(ctx, false)
+		return err
+	}
+	e.setNeedsLogin(false)
+	e.setOffline(false)
+
+	e.setSyncRootVerified(false)
+	if err := e.syncDriveAccount(ctx, func() error { return e.resetSyncScopeLive(ctx) }); err != nil {
+		e.handleIOError(err, "Drive account check")
+		// Undo the login: syncing a possibly different account against the previous
+		// account's baselines could pull its files over local ones. Use a context
+		// the interruption can't cancel. If the undo fails, the pending check stays
+		// recorded and keeps sync blocked until a check succeeds.
+		undoCtx := context.WithoutCancel(ctx)
+		if logoutErr := e.auth.Logout(undoCtx); logoutErr != nil {
+			e.log(settings.LogError, "Failed to undo login after account check failure", logoutErr.Error())
+		} else {
+			_ = e.setAccountCheckPending(undoCtx, false)
+			e.setLoginPending(false)
+		}
+		e.setNeedsLogin(true)
+		e.emitGlobalStatusIfChanged()
+		return fmt.Errorf("couldn't confirm which Google account signed in, so the login was undone; sign in again: %w", err)
+	}
+	e.setLoginPending(false)
+
+	if _, err := e.ensureSyncRootID(ctx); err != nil && !errors.Is(err, errSyncRootMissing) {
+		e.handleIOError(err, "EnsureSyncRoot")
+		return err
+	}
+	if e.cache.ChangeToken().StartPageToken == "" {
+		tok, err := e.drive.GetStartPageToken(ctx)
+		if err != nil {
+			e.handleIOError(err, "GetStartPageToken")
+			return err
+		}
+		if err := e.cache.PutChangeToken(ctx, syncstate.ChangeTokenMeta{
+			StartPageToken: tok,
+			UpdatedAtMs:    e.now().UnixMilli(),
+		}); err != nil {
+			return err
+		}
+	}
+
+	e.log(settings.LogInfo, "Google Drive authorization updated", "")
+	e.wakePoller()
+	e.emitGlobalStatusIfChanged()
+	return nil
+}
+
+// Logout clears locally stored OAuth credentials and enters NeedsLogin without
+// altering the persisted user Pause state.
+func (e *Engine) Logout(ctx context.Context) error {
+	if err := e.auth.Logout(ctx); err != nil {
+		return err
+	}
+	e.setNeedsLogin(true)
+	e.log(settings.LogInfo, "Logged out from Google Drive", "")
+	e.emitGlobalStatusIfChanged()
+	return nil
+}
+
+// Pause halts all conflict resolution (High and Bulk workers plus Drive polling)
+// while keeping debounce event capture running, and persists paused state.
+func (e *Engine) Pause(ctx context.Context) error {
+	e.setPaused(true)
+	if err := e.cache.PutEngineState(ctx, syncstate.EngineStateMeta{Paused: true}); err != nil {
+		return err
+	}
+	e.log(settings.LogInfo, "Conflict resolution paused", "")
+	e.emitGlobalStatusIfChanged()
+	return nil
+}
+
+// Resume clears persisted pause state and wakes sync workers and Drive polling.
+func (e *Engine) Resume(ctx context.Context) error {
+	// A missing sync folder is re-created first; if that fails, stay paused.
+	if err := e.recreateSyncRootIfMissing(ctx); err != nil {
+		return err
+	}
+	e.setPaused(false)
+	if err := e.cache.PutEngineState(ctx, syncstate.EngineStateMeta{Paused: false}); err != nil {
+		return err
+	}
+	e.log(settings.LogInfo, "Conflict resolution resumed", "")
+	e.wakePoller()
+	e.emitGlobalStatusIfChanged()
+	return nil
+}
+
+// TriggerFullScan initiates a Full Scan synchronously (when background loops are
+// off, e.g. in tests) or asks the system worker for one when running live.
+func (e *Engine) TriggerFullScan(ctx context.Context) error {
+	if e.loopsActive() {
+		e.RequestFullScan()
+		return nil
+	}
+	return e.runFullScan(ctx)
+}
+
+// FlushHighPriority flushes pending local debounces and held deletes, then waits
+// up to ctx deadline for all High-priority tasks to drain before sleep/suspend.
+func (e *Engine) FlushHighPriority(ctx context.Context) (bool, error) {
+	e.FlushDebounces()
+	e.FlushPendingDeletes()
+	if e.syncBlocked() {
+		return false, nil
+	}
+	reply := make(chan bool, 1)
+	if !e.send(msgWaitHighDrained{reply: reply}) {
+		return false, nil
+	}
+	select {
+	case drained := <-reply:
+		return drained, nil
+	case <-ctx.Done():
+		return false, nil
+	case <-e.co.done:
+		return false, nil
+	}
+}
+
+// GetStatusSnapshot returns complete telemetry for SyncStatusView.
+func (e *Engine) GetStatusSnapshot() settings.SyncStatusSnapshot {
+	fs, lat, res := e.metrics.Snapshot()
+	counts := call(e, func(r chan [3]int) any { return msgQueueCounts{reply: r} })
+	high, bulk, inFlight := counts[0], counts[1], counts[2]
+	return settings.SyncStatusSnapshot{
+		Paused:     e.IsPaused(),
+		NeedsLogin: e.NeedsLogin(),
+		FullScan:   fs,
+		Queued: settings.QueueCounts{
+			High: high,
+			Bulk: bulk,
+		},
+		InFlight:           inFlight,
+		HighPriLatencyMs:   lat,
+		SessionResolutions: res,
+		Conflicts:          e.cache.ConflictCounts(),
+	}
+}
+
+// GetLogs returns buffered log entries filtered by minSeverity.
+func (e *Engine) GetLogs(minSeverity string) []settings.LogEntry {
+	return e.logs.Snapshot(minSeverity)
+}
+
+// SetLogStream enables or disables live EmitLog push updates for LogView.
+func (e *Engine) SetLogStream(enabled bool) {
+	e.logs.SetStream(enabled)
+}
+
+// ListConflicts returns all active conflict items formatted for ReconcileView.
+func (e *Engine) ListConflicts() []settings.ConflictItem {
+	recs := e.cache.ListConflicts()
+	items := make([]settings.ConflictItem, 0, len(recs))
+	for _, rec := range recs {
+		if rec.Conflict == nil {
+			continue
+		}
+		candidates := make([]settings.ConflictCandidate, 0, 1+len(rec.DriveVersions))
+		if rec.Local != nil && rec.Local.DeletedAtMs == 0 {
+			candidates = append(candidates, settings.ConflictCandidate{
+				Source:       "local",
+				Name:         path.Base(rec.Path),
+				MimeType:     firstNonEmpty(rec.MimeType, gdrive.ContentMimeType(rec.Path)),
+				ModifiedTime: time.UnixMilli(rec.Local.MtimeMs).UTC().Format(time.RFC3339),
+				Size:         rec.Local.Size,
+				MD5:          rec.Local.MD5,
+			})
+		}
+		for _, dv := range rec.DriveVersions {
+			candidates = append(candidates, settings.ConflictCandidate{
+				Source:       "drive",
+				FileID:       dv.FileID,
+				Name:         firstNonEmpty(dv.Name, path.Base(rec.Path)),
+				MimeType:     firstNonEmpty(dv.MimeType, rec.MimeType),
+				ModifiedTime: dv.ModifiedTime,
+				Size:         dv.Size,
+				Trashed:      dv.Trashed,
+				MD5:          dv.MD5,
+			})
+		}
+		items = append(items, settings.ConflictItem{
+			Path:         rec.Path,
+			Kind:         rec.Conflict.Kind,
+			Summary:      rec.Conflict.Summary,
+			DetectedAtMs: rec.Conflict.DetectedAtMs,
+			Candidates:   candidates,
+		})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].Path < items[j].Path
+	})
+	return items
+}
+
+// GetConflictContent loads local or Drive candidate content for previewing in ReconcileView.
+func (e *Engine) GetConflictContent(ctx context.Context, req settings.GetConflictContentRequest) (settings.GetConflictContentResult, error) {
+	relPath := normalizeRelPath(req.Path)
+	rec, _ := e.cache.GetFile(relPath)
+
+	var (
+		data     []byte
+		mimeType string
+	)
+	switch req.Source {
+	case "local":
+		b, _, err := e.vault.ReadBytes(ctx, relPath)
+		if err != nil {
+			return settings.GetConflictContentResult{}, err
+		}
+		data = b
+		mimeType = firstNonEmpty(rec.MimeType, gdrive.ContentMimeType(relPath))
+	case "drive":
+		fileID := req.FileID
+		if fileID == "" && len(rec.DriveVersions) > 0 {
+			fileID = rec.DriveVersions[0].FileID
+		}
+		if fileID == "" {
+			return settings.GetConflictContentResult{}, errors.New("missing Drive fileId for conflict preview")
+		}
+		b, err := e.drive.DownloadFile(ctx, fileID)
+		if err != nil {
+			e.handleIOError(err, "DownloadFile "+fileID)
+			return settings.GetConflictContentResult{}, err
+		}
+		data = b
+		mimeType = firstNonEmpty(rec.MimeType, gdrive.ContentMimeType(relPath))
+		for _, dv := range rec.DriveVersions {
+			if dv.FileID == fileID && dv.MimeType != "" {
+				mimeType = dv.MimeType
+				break
+			}
+		}
+	default:
+		return settings.GetConflictContentResult{}, fmt.Errorf("unknown conflict source %q", req.Source)
+	}
+
+	isText := merge.IsTextMergePath(relPath) || (strings.HasPrefix(mimeType, "text/") && utf8.Valid(data)) ||
+		(utf8.Valid(data) && !bytes.Contains(data, []byte{0}))
+	if !isText {
+		return settings.GetConflictContentResult{
+			IsBinary: true,
+			MimeType: mimeType,
+			Size:     int64(len(data)),
+		}, nil
+	}
+	return settings.GetConflictContentResult{
+		Text:     string(data),
+		IsBinary: false,
+		MimeType: mimeType,
+		Size:     int64(len(data)),
+	}, nil
+}
+
+// ClearMarkerConflict verifies conflict markers have been removed from the local
+// note, clears its ConflictMarkers flag, and enqueues the note at PriorityHigh.
+func (e *Engine) ClearMarkerConflict(ctx context.Context, rawPath string) error {
+	relPath := normalizeRelPath(rawPath)
+	if relPath == "" {
+		return errors.New("path is required")
+	}
+	return e.withPathLock(ctx, relPath, func() error {
+		data, _, err := e.vault.ReadBytes(ctx, relPath)
+		if err != nil {
+			return err
+		}
+		if merge.HasConflictMarkersWith(string(data), merge.StyleForPath(relPath)) {
+			return errors.New("conflict markers are still present in " + relPath)
+		}
+		rec, ok := e.cache.GetFile(relPath)
+		if !ok {
+			return errors.New("no sync record for " + relPath)
+		}
+		rec.Conflict = nil
+		rec.UpdatedAtMs = e.now().UnixMilli()
+		if err := e.cache.PutFile(ctx, rec); err != nil {
+			return err
+		}
+		e.enqueue(relPath, PriorityHigh, "manual-clear", 0)
+		e.log(settings.LogInfo, "Cleared marker conflict", relPath)
+		e.emitGlobalStatusIfChanged()
+		return nil
+	})
+}
+
+// ClearAllState halts active background work, clears queues/timers and the Sync
+// State DB under an epoch barrier, and restarts cleanly while keeping auth intact.
+// The recorded Google account is kept too (the store's ClearAll keeps it in the
+// same write): the token survives the clear, and forgetting its account would let
+// a later login with another account go undetected.
+func (e *Engine) ClearAllState(ctx context.Context) error {
+	err := e.resetEpoch(func() error {
+		if err := e.cache.ClearAll(ctx); err != nil {
+			return err
+		}
+		// ClearAll drops every baseline, so a new identity is safe here.
+		if err := e.ensureClientID(ctx); err != nil {
+			return err
+		}
+		e.setPaused(false)
+		return nil
+	}, false)
+	if err != nil {
+		return err
+	}
+
+	e.log(settings.LogInfo, "Cleared all local sync state", "")
+	e.emitGlobalStatusIfChanged()
+	return nil
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}

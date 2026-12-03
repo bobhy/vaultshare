@@ -536,10 +536,7 @@ func TestFullScanQueuesGoneFilesWhenWalkStops(t *testing.T) {
 	if err := eng.runFullScan(ctx); err == nil {
 		t.Fatalf("expected the injected walk failure")
 	}
-	eng.queue.mu.Lock()
-	_, queued := eng.queue.queued["gone.md"]
-	eng.queue.mu.Unlock()
-	if !queued {
+	if !eng.isQueuedForTest("gone.md") {
 		t.Fatalf("a file found gone before the walk stopped must still be queued")
 	}
 }

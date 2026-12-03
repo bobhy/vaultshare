@@ -67,22 +67,18 @@ func TestFileOpenSkipsDebounceAndResolvesImmediately(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	// Clear startup enqueue to test open specifically.
-	for {
-		if task, ok := eng.queue.PopNext(false); ok {
-			eng.queue.Finish(task.Path)
-		} else {
-			break
-		}
+	for task := eng.takeJobIgnoringHoldsForTest(); task != nil; task = eng.takeJobIgnoringHoldsForTest() {
+		eng.finishJob(ctx, task, nil)
 	}
 
 	if err := eng.OnVaultEvent(ctx, settings.VaultEventPayload{Kind: "open", Path: "note.md"}); err != nil {
 		t.Fatalf("OnVaultEvent(open): %v", err)
 	}
-	task, ok := eng.queue.PopNext(false)
-	if !ok || task.Path != "note.md" || task.Priority != PriorityHigh || task.Source != "open" {
-		t.Fatalf("expected immediate PriorityHigh open task, got %+v (ok=%v)", task, ok)
+	task := eng.takeJobIgnoringHoldsForTest()
+	if task == nil || task.Path != "note.md" || task.Priority != PriorityHigh || task.Source != "open" {
+		t.Fatalf("expected immediate PriorityHigh open task, got %+v", task)
 	}
-	eng.queue.Finish(task.Path)
+	eng.finishJob(ctx, task, nil)
 }
 
 func TestSymmetricRenameCorrelationDeleteThenCreateAndCreateThenDelete(t *testing.T) {
@@ -288,13 +284,12 @@ func TestBatchGatedChangeTokenSkipsCommitOnTaskError(t *testing.T) {
 	if err := eng.pollDriveChangesOnce(ctx); err != nil {
 		t.Fatalf("pollDriveChangesOnce: %v", err)
 	}
-	task, ok := eng.queue.PopNext(false)
-	if !ok {
+	task := eng.takeJobIgnoringHoldsForTest()
+	if task == nil {
 		t.Fatalf("expected batch task queued")
 	}
-	err := eng.resolvePath(ctx, task.Path)
-	eng.completeBatchTask(ctx, task.Path, task.BatchIDs, err)
-	eng.queue.Finish(task.Path)
+	err := eng.executeTask(ctx, task)
+	eng.finishJob(ctx, task, err)
 
 	if err == nil {
 		t.Fatalf("expected DownloadFile failure")
@@ -526,13 +521,12 @@ func TestFullScanConcurrentPullDoesNotWarnOlder(t *testing.T) {
 func drainQueueForTest(t *testing.T, ctx context.Context, eng *Engine) {
 	t.Helper()
 	for {
-		task, ok := eng.queue.PopNext(eng.IsPaused() || eng.NeedsLogin())
-		if !ok {
+		task := eng.tryTakeJob()
+		if task == nil {
 			return
 		}
 		err := eng.executeTask(ctx, task)
-		eng.completeBatchTask(ctx, task.Path, task.BatchIDs, err)
-		eng.finishTask(task)
+		eng.finishJob(ctx, task, err)
 		if err != nil {
 			t.Fatalf("executeTask(%+v): %v", task, err)
 		}

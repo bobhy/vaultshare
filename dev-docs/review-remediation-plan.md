@@ -73,7 +73,7 @@ Items tagged `IR-*` come from the independent second-opinion review in `dev-docs
 ## Batch 2: Go Sync Engine & Google Drive Client (`go/syncengine/`, `go/gdrive/`)
 
 - [ ] **B2.1 (`C5`, `IR-H1`, `IR-L2`) Fix `coordinatorLoop` poll timer reset and 1-minute status heartbeat (`engine.go`):**
-  - Keep a persistent poll timer across `heartbeat.C` ticks so intervals > 60 s (such as `DrivePollIdleMs` when offline) are never reset by the 1-minute heartbeat.
+  - Keep a persistent poll timer across `heartbeat.C` ticks so intervals > 60 s (such as `DrivePollIdleMs` when offline) are never reset by the 1-minute heartbeat. Structurally fixed in rewrite plan 4a (2026-12-02): the coordinator's poll timer is separate from the heartbeat. The regression tests below move to rewrite plan P4.5.
   - Add a forced `emitGlobalStatus()` for the 1-minute heartbeat so the global status indicator refreshes as specified.
   - **Added (IR-H1), reproduced:** `offline` is cleared only by a successful poll or `SetRefreshToken`, so after one offline blip polling (and periodic Full Scan) stops for good, and any active interval ≥ 60 s never polls. Add `testing/synctest` regression tests first (over 31 virtual minutes, the reproduction gave 0 polls offline, 0 with a 90 s active interval, 51 with defaults): recovery after going offline, a 90 s active interval fires, default cadence unchanged.
 - [ ] **B2.2 (`C11`) Fix resumable upload protocol bugs (`go/gdrive/upload.go`):**
@@ -148,7 +148,7 @@ Items tagged `IR-*` come from the independent second-opinion review in `dev-docs
   - Keep in-session deletes until they are processed rather than for a fixed 5-minute TTL (`events.go:342`).
   - Fix `fakeVault.ExistsInTrash` (`engine_test.go:140`) to Obsidian's flat-trash behavior (`.trash/<basename>`, verified in Obsidian 1.15), so engine tests catch nested-path assumptions. The real `ExistsInTrash` is fixed in B3.4.
 - [ ] **B2.13 (`IR-L1`, `IR-L3`, `IR-L7`) Worker wakeup race, startup scan, Full Scan performance (`engine.go`, `queue.go`, `fullscan.go`, `go/syncstate/cache.go`):**
-  - `workerLoop` (`engine.go:342`) calls `PopNext` and `WakeChan` under separate locks (lost-wakeup race); return the wake channel from `PopNext`.
+  - ~~`workerLoop` (`engine.go:342`) calls `PopNext` and `WakeChan` under separate locks (lost-wakeup race); return the wake channel from `PopNext`.~~ Obsolete (2026-12-02, rewrite plan 4a): the coordinator hands jobs to waiting workers; there is no wake channel.
   - Run a Full Scan once per startup, as the spec says, rather than only when the interval has elapsed (`engine.go:209-213`).
   - Full Scan reads every clean text file to audit markers (`fullscan.go:297`); skip files unchanged since the last sync. `Cache.PutFolders` rebuilds the whole path index on every call (quadratic over a scan); update it incrementally.
 - [ ] **B2.14 Fourth review of sub-batch 2a (2026-11-20): open findings, on hold pending the design review**
@@ -160,7 +160,7 @@ Items tagged `IR-*` come from the independent second-opinion review in `dev-docs
     - [ ] **Resume** can announce "created a new folder" when `EnsureSyncRoot` failed; check that the root exists before unpausing (`recreateSyncRootIfMissing`).
     - [ ] Choosing another sync folder (or **Clear all**) leaves `syncRootMissing` / `syncRootTrashed` stale and sync paused; clear them on a sync-scope reset and make the Notice say to run **Resume sync** afterwards.
     - [ ] A pending account check blocks sync while the status UI looks healthy. Show a Notice now; the status field belongs with B4.4.
-    - [ ] `withPathLocks` no longer releases in a `defer`, so a recovered panic leaves the path locked forever.
+    - [x] `withPathLocks` no longer releases in a `defer`, so a recovered panic leaves the path locked forever. Fixed in rewrite plan 4a (2026-12-02): the path lease is released in a `defer`.
     - [ ] The guard can hold a file that recovered between its count and its hold; re-check "still missing" under the lock (`holdMissingLocked`).
     - [ ] Every stale-record cleanup queues its own empty-folder check; duplicates in the FIFO action lane stall High and Bulk work. Deduplicate per folder.
     - [ ] While the sync folder is trashed, each new note logs a "Sync task failed" error and fails its change batch; treat it as an expected hold (log once, no batch failure).

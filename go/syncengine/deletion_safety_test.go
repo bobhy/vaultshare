@@ -42,13 +42,12 @@ func runQueueIgnoringPause(t *testing.T, eng *Engine) {
 	t.Helper()
 	ctx := context.Background()
 	for {
-		task, ok := eng.queue.PopNext(false)
-		if !ok {
+		task := eng.takeJobIgnoringHoldsForTest()
+		if task == nil {
 			return
 		}
 		err := eng.executeTask(ctx, task)
-		eng.completeBatchTask(ctx, task.Path, task.BatchIDs, err)
-		eng.finishTask(task)
+		eng.finishJob(ctx, task, err)
 		if err != nil {
 			t.Fatalf("executeTask(%+v): %v", task, err)
 		}
@@ -449,7 +448,7 @@ func TestPullNeverOverwritesConcurrentLocalChange(t *testing.T) {
 			if ok != tc.wantLocalSet || (ok && txt != tc.wantLocal) {
 				t.Fatalf("local = %q (exists %v), want %q (exists %v)", txt, ok, tc.wantLocal, tc.wantLocalSet)
 			}
-			if high, _, _ := eng.queue.Counts(); high == 0 {
+			if high, _, _ := eng.queueCountsForTest(); high == 0 {
 				t.Fatalf("expected a retry queued for the changed path")
 			}
 		})
@@ -671,10 +670,7 @@ func TestEngineTrashIsNotRecordedAsUserDelete(t *testing.T) {
 	if err := eng.OnVaultEvent(ctx, settings.VaultEventPayload{Kind: "delete", Path: "e.md"}); err != nil {
 		t.Fatalf("OnVaultEvent: %v", err)
 	}
-	eng.echoMu.Lock()
-	_, marked := eng.inSessionDeletes["e.md"]
-	eng.echoMu.Unlock()
-	if marked {
+	if eng.hasInSessionDelete("e.md") {
 		t.Fatalf("the engine's own trash was recorded as a user deletion")
 	}
 }
@@ -688,32 +684,28 @@ func TestTrashEmptyDriveFolderWaitsForBusyPaths(t *testing.T) {
 		{
 			name: "a queued sibling task",
 			makeBusy: func(t *testing.T, eng *Engine) func() {
-				eng.queue.Enqueue("Docs/b.md", PriorityHigh, "test", eng.now(), 0)
+				eng.enqueue("Docs/b.md", PriorityHigh, "test", 0)
 				return func() {
-					task, ok := eng.queue.PopNext(false)
-					if !ok || task.Path != "Docs/b.md" {
+					task := eng.takeJobIgnoringHoldsForTest()
+					if task == nil || task.Path != "Docs/b.md" {
 						t.Fatalf("expected the queued sibling, got %+v", task)
 					}
-					if err := eng.executeTask(context.Background(), task); err != nil {
+					err := eng.executeTask(context.Background(), task)
+					if err != nil {
 						t.Fatalf("executeTask: %v", err)
 					}
-					eng.finishTask(task)
+					eng.finishJob(context.Background(), task, err)
 				}
 			},
 		},
 		{
 			name: "a locked path, followed by any finished task",
 			makeBusy: func(t *testing.T, eng *Engine) func() {
-				release, err := eng.pathLocks.Acquire(context.Background(), "Docs/new.md")
+				release, err := eng.acquireLease(context.Background(), []string{"Docs/new.md"})
 				if err != nil {
-					t.Fatalf("Acquire: %v", err)
+					t.Fatalf("acquireLease: %v", err)
 				}
-				return func() {
-					release()
-					eng.queue.Enqueue("other.md", PriorityHigh, "test", eng.now(), 0)
-					task, _ := eng.queue.PopNext(false)
-					eng.finishTask(task)
-				}
+				return release
 			},
 		},
 	}

@@ -1,0 +1,414 @@
+package syncengine
+
+import (
+	"strings"
+	"time"
+)
+
+// Coordinator state and messages for the work queue, path leases, worker jobs,
+// the Drive change batch, Full Scan bookkeeping and deferred folder-trash checks.
+
+// leaseID names one grant of the path lease. Zero is "no lease".
+type leaseID uint64
+
+// leaseTable is the per-path exclusion every mutation of a vault path goes
+// through: a dispatched task holds the lease on its paths, and so does a manual
+// resolution or the mass-deletion guard while it works on a path.
+type leaseTable struct {
+	next    leaseID
+	holder  map[string]leaseID
+	paths   map[leaseID][]string
+	ofJob   map[leaseID]bool
+	waiters []*leaseWaiter
+}
+
+// leaseWaiter is a lease request that couldn't be granted yet.
+type leaseWaiter struct {
+	id    leaseID
+	paths []string
+	grant chan struct{}
+}
+
+func newLeaseTable() leaseTable {
+	return leaseTable{
+		holder: make(map[string]leaseID),
+		paths:  make(map[leaseID][]string),
+		ofJob:  make(map[leaseID]bool),
+	}
+}
+
+func (l *leaseTable) free(paths []string) bool {
+	for _, p := range paths {
+		if _, held := l.holder[p]; held {
+			return false
+		}
+	}
+	return true
+}
+
+func (l *leaseTable) grant(id leaseID, paths []string, job bool) {
+	for _, p := range paths {
+		l.holder[p] = id
+	}
+	l.paths[id] = paths
+	if job {
+		l.ofJob[id] = true
+	}
+}
+
+// release drops a granted lease, or a request still waiting for one.
+func (l *leaseTable) release(id leaseID) {
+	for _, p := range l.paths[id] {
+		if l.holder[p] == id {
+			delete(l.holder, p)
+		}
+	}
+	delete(l.paths, id)
+	delete(l.ofJob, id)
+	for i, w := range l.waiters {
+		if w.id == id {
+			l.waiters = append(l.waiters[:i], l.waiters[i+1:]...)
+			break
+		}
+	}
+}
+
+// grantWaiters grants waiting requests in arrival order. A request whose paths
+// overlap an earlier, still waiting one keeps waiting behind it.
+func (l *leaseTable) grantWaiters() {
+	reserved := make(map[string]bool)
+	kept := l.waiters[:0]
+	for _, w := range l.waiters {
+		blocked := !l.free(w.paths)
+		for _, p := range w.paths {
+			blocked = blocked || reserved[p]
+		}
+		if blocked {
+			for _, p := range w.paths {
+				reserved[p] = true
+			}
+			kept = append(kept, w)
+			continue
+		}
+		l.grant(w.id, w.paths, false)
+		close(w.grant)
+	}
+	l.waiters = kept
+}
+
+// wanted reports whether a waiting request asks for path.
+func (l *leaseTable) wanted(path string) bool {
+	for _, w := range l.waiters {
+		for _, p := range w.paths {
+			if p == path {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (l *leaseTable) heldUnder(dir string) bool {
+	prefix := dir + "/"
+	for p := range l.holder {
+		if strings.HasPrefix(p, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// dropJobLeases releases every lease held by a dispatched task (epoch reset).
+func (l *leaseTable) dropJobLeases() {
+	for id := range l.ofJob {
+		l.release(id)
+	}
+}
+
+// leaseTicket answers msgAcquireLease: the request's ID and, unless granted at
+// once, a channel closed when it is.
+type leaseTicket struct {
+	id      leaseID
+	granted bool
+	wait    chan struct{}
+}
+
+// Messages for the queue, leases, jobs, the change batch and Full Scan.
+type (
+	msgEnqueue struct {
+		path    string
+		pri     Priority
+		source  string
+		at      time.Time
+		batchID uint64
+		reply   chan ack
+	}
+	msgEnqueueAction struct {
+		task  SyncTask
+		reply chan ack
+	}
+	// msgTakeJob asks for the next task. With block, an idle worker waits until
+	// one is runnable; without, the reply is nil when none is (tests).
+	// ignoreHolds (tests only) takes a task even while sync is held.
+	msgTakeJob struct {
+		block       bool
+		ignoreHolds bool
+		reply       chan *SyncTask
+	}
+	// msgJobDone reports a finished task; the reply is a change token to commit
+	// when this task completed its batch, else "".
+	msgJobDone struct {
+		task  *SyncTask
+		err   error
+		reply chan string
+	}
+	msgAcquireLease struct {
+		paths []string
+		reply chan leaseTicket
+	}
+	msgReleaseLease struct {
+		id    leaseID
+		reply chan ack
+	}
+	msgPathBusy struct {
+		path  string
+		reply chan bool
+	}
+	msgPathBusyUnder struct {
+		dir   string
+		reply chan bool
+	}
+	msgIsQueued struct {
+		path  string
+		reply chan bool
+	}
+	msgQueueCounts struct{ reply chan [3]int }
+	// msgWaitHighDrained is answered once no High task is queued or running.
+	msgWaitHighDrained struct{ reply chan bool }
+	msgClearQueue      struct{ reply chan ack }
+	msgHasActiveBatch  struct{ reply chan bool }
+	msgStartBatch      struct {
+		newStartToken string
+		paths         []string
+		at            time.Time
+		reply         chan ack
+	}
+	// msgFullScanBegin replies false when a Full Scan is already running.
+	msgFullScanBegin    struct{ reply chan bool }
+	msgFullScanEnd      struct{ reply chan ack }
+	msgDeferFolderTrash struct {
+		dir   string
+		reply chan ack
+	}
+)
+
+func (c *coState) handleQueue(m any) bool {
+	switch m := m.(type) {
+	case msgEnqueue:
+		c.queue.Enqueue(m.path, m.pri, m.source, m.at, m.batchID)
+		c.dispatch()
+		m.reply <- ack{}
+	case msgEnqueueAction:
+		c.queue.EnqueueAction(m.task)
+		c.dispatch()
+		m.reply <- ack{}
+	case msgTakeJob:
+		if !m.block {
+			m.reply <- c.popJob(m.ignoreHolds)
+			break
+		}
+		if !c.h.loopsActive {
+			m.reply <- nil // loops stopped: the worker exits
+			break
+		}
+		c.fileTakers = append(c.fileTakers, m.reply)
+		c.dispatch()
+	case msgJobDone:
+		m.reply <- c.jobDone(m.task, m.err)
+	case msgAcquireLease:
+		c.lease.next++
+		t := leaseTicket{id: c.lease.next}
+		if c.lease.free(m.paths) && !c.anyWanted(m.paths) {
+			c.lease.grant(t.id, m.paths, false)
+			t.granted = true
+		} else {
+			w := &leaseWaiter{id: t.id, paths: m.paths, grant: make(chan struct{})}
+			c.lease.waiters = append(c.lease.waiters, w)
+			t.wait = w.grant
+		}
+		m.reply <- t
+	case msgReleaseLease:
+		c.lease.release(m.id)
+		c.afterRelease()
+		m.reply <- ack{}
+	case msgPathBusy:
+		_, held := c.lease.holder[m.path]
+		m.reply <- held
+	case msgPathBusyUnder:
+		m.reply <- c.busyUnder(m.dir)
+	case msgIsQueued:
+		_, queued := c.queue.queued[m.path]
+		m.reply <- queued
+	case msgQueueCounts:
+		high, bulk, inFlight := c.queue.Counts()
+		m.reply <- [3]int{high, bulk, inFlight}
+	case msgWaitHighDrained:
+		if c.queue.highCount() == 0 {
+			m.reply <- true
+			break
+		}
+		c.drainWaiters = append(c.drainWaiters, m.reply)
+	case msgClearQueue:
+		c.queue.Clear()
+		c.lease.dropJobLeases()
+		c.batch = nil
+		c.fileTakers = nil
+		c.local.deferredFolderTrash = make(map[string]bool)
+		c.afterRelease()
+		m.reply <- ack{}
+	case msgHasActiveBatch:
+		m.reply <- c.batch != nil && len(c.batch.pending) > 0
+	case msgStartBatch:
+		c.nextBatchID++
+		b := &changeBatch{id: c.nextBatchID, newStartToken: m.newStartToken, pending: make(map[string]bool, len(m.paths))}
+		for _, p := range m.paths {
+			b.pending[p] = true
+		}
+		c.batch = b
+		for _, p := range m.paths {
+			c.queue.Enqueue(p, PriorityHigh, "drive-change", m.at, b.id)
+		}
+		c.dispatch()
+		m.reply <- ack{}
+	case msgFullScanBegin:
+		if c.fullScanRunning {
+			m.reply <- false
+			break
+		}
+		c.fullScanRunning = true
+		m.reply <- true
+	case msgFullScanEnd:
+		c.fullScanRunning = false
+		m.reply <- ack{}
+	case msgDeferFolderTrash:
+		c.local.deferredFolderTrash[m.dir] = true
+		m.reply <- ack{}
+	default:
+		return false
+	}
+	return true
+}
+
+// pathUnavailable is the queue's busy check: a path is not dispatched while a
+// lease holds it or a waiting lease request asks for it.
+func (c *coState) pathUnavailable(path string) bool {
+	if _, held := c.lease.holder[path]; held {
+		return true
+	}
+	return c.lease.wanted(path)
+}
+
+func (c *coState) anyWanted(paths []string) bool {
+	for _, p := range paths {
+		if c.lease.wanted(p) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *coState) busyUnder(dir string) bool {
+	return c.queue.HasPathUnder(dir) || c.lease.heldUnder(dir)
+}
+
+// popJob takes the next runnable task, if sync isn't held, and grants it the
+// lease on its paths.
+func (c *coState) popJob(ignoreHolds bool) *SyncTask {
+	task, ok := c.queue.PopNext(c.h.blocked() && !ignoreHolds)
+	if !ok {
+		return nil
+	}
+	c.lease.next++
+	task.lease = c.lease.next
+	c.lease.grant(task.lease, task.lockPaths(), true)
+	return task
+}
+
+// dispatch hands runnable tasks to idle file workers.
+func (c *coState) dispatch() {
+	for len(c.fileTakers) > 0 {
+		task := c.popJob(false)
+		if task == nil {
+			return
+		}
+		c.fileTakers[0] <- task
+		c.fileTakers = c.fileTakers[1:]
+	}
+}
+
+// jobDone releases a finished task's paths and lease, settles the change batch,
+// and returns the change token to commit if the task completed the batch.
+func (c *coState) jobDone(task *SyncTask, taskErr error) string {
+	if task == nil {
+		return ""
+	}
+	c.queue.FinishTask(task)
+	c.lease.release(task.lease)
+	token := c.settleBatch(task, taskErr)
+	c.afterRelease()
+	c.emitStatus()
+	return token
+}
+
+// settleBatch records task's outcome in the active change batch. A failed task
+// aborts the batch, so its token is never committed and the feed replays it.
+func (c *coState) settleBatch(task *SyncTask, taskErr error) string {
+	b := c.batch
+	if b == nil || len(task.BatchIDs) == 0 {
+		return ""
+	}
+	matched := false
+	for _, id := range task.BatchIDs {
+		matched = matched || id == b.id
+	}
+	if !matched {
+		return ""
+	}
+	if taskErr != nil {
+		b.aborted = true
+		c.batch = nil
+		return ""
+	}
+	delete(b.pending, task.Path)
+	if len(b.pending) > 0 {
+		return ""
+	}
+	c.batch = nil
+	return b.newStartToken
+}
+
+// afterRelease runs whenever paths may have become free: waiting lease requests
+// first, then deferred folder-trash checks, then dispatch, then drain waiters.
+func (c *coState) afterRelease() {
+	c.lease.grantWaiters()
+	c.retryDeferredFolderTrash()
+	c.dispatch()
+	if c.queue.highCount() == 0 && len(c.drainWaiters) > 0 {
+		for _, w := range c.drainWaiters {
+			w <- true
+		}
+		c.drainWaiters = nil
+	}
+}
+
+// retryDeferredFolderTrash queues the empty-folder check for every deferred
+// folder that no longer has work inside it.
+func (c *coState) retryDeferredFolderTrash() {
+	for dir := range c.local.deferredFolderTrash {
+		if c.busyUnder(dir) {
+			continue
+		}
+		delete(c.local.deferredFolderTrash, dir)
+		c.queue.EnqueueAction(SyncTask{Kind: TaskTrashEmptyFolder, Path: dir, Source: "trash-empty-deferred", EnqueuedAt: c.now()})
+	}
+}

@@ -4,7 +4,7 @@ Turns the multi-client design into code. The design is everything tagged **(mult
 tagged items), `drive-api-design.md`, `db-design.md`, `bridge-ui-design.md`, and the **Multiple devices** and **Opening a file that is
 known to be out of date** sections of `functional spec.md`. Baseline code: commit `5aec36b`.
 
-**Status (2026-12-02): Phases 0–2 done. Phase 3 built and reviewed; awaiting your commit.**
+**Status (2026-12-02): Phases 0–3 done. Phase 4a built and reviewed; awaiting your commit.**
 
 ## Why a Rewrite and Not a Patch
 
@@ -134,14 +134,32 @@ scheduling (P4.4–P4.8). The design is `sync-engine-design.md` §3, Coordinator
 file workers plus one system worker for poll and Full Scan. The log ring and metrics keep their own mutexes, and the coordinator may
 write logs; **ask the user before giving the coordinator any other I/O**, naming the benefit.
 
-- [ ] **P4.1** One coordinator goroutine owns: the lanes and `queued` / `inFlight` maps, debounce timers, pending deletes and creates,
+- [x] **P4.1** One coordinator goroutine owns: the lanes and `queued` / `inFlight` maps, debounce timers, pending deletes and creates,
   echo maps, the `folders` view used for feed scoping, poll and Full Scan scheduling, and every hold (paused, `NeedsLogin`, login
   pending, account check, sync root missing, mass-missing guard). Inputs arrive as messages: vault events, RPCs, timer ticks, worker
   results.
-- [ ] **P4.2** Workers receive a job on a channel only when the coordinator has decided it is safe to run, and report the outcome as a
+- [x] **P4.2** Workers receive a job on a channel only when the coordinator has decided it is safe to run, and report the outcome as a
   message. Workers hold no engine locks. `syncstate.Cache` keeps its own synchronization.
-- [ ] **P4.3** Split `engine.go` and `events.go` (about 1,300 lines each) along the coordinator's message types. Port the existing
+- [x] **P4.3** Split `engine.go` and `events.go` (about 1,300 lines each) along the coordinator's message types. Port the existing
   tests; the deletion-safety, trust-trash, drive-scope and login-account suites must pass unchanged in intent.
+  - **4a done (2026-12-02)**. Files: `coordinator.go` (loop, holds, status, system jobs), `coord_queue.go` (queue, leases, jobs,
+    batch), `coord_local.go` (echoes, delete marks, debounces, rename correlation), `engine.go` (lifecycle, workers, wrappers),
+    `api.go` (RPCs), `holds.go`, `syncroot.go`, `localevents.go`, `drivefeed.go`. Every worker request waits for a reply (the
+    diagram's one-way sends became replies: same order, and a caller sees its own change at once). New `Engine.Close` ends the
+    coordinator; the plugin calls it at shutdown. Polls and Full Scans run on a system worker instead of the coordinator. A
+    blocking job request gets nil when loops stop, and a stopping worker hands back an unrun task. Tests: existing suites ported
+    to test helpers (one test called `resolvePath` on a dispatched task and would now wait on its own lease; it calls
+    `executeTask`), plus `loops_test.go` for live workers, the system-worker poll, pause/resume dispatch, and Stop/Start/Close.
+  - Remediation: B2.13's wakeup race is obsolete; B2.14's `withPathLocks` defer nit is fixed; B2.1's timer reset is
+    structurally fixed, its regression tests move to P4.5. B2.7, B2.10 and the rest of B2.13/B2.14 stay for 4b.
+- [ ] **4b also fixes these 4a review findings** (2026-12-02; old behavior that 4a moved unchanged):
+  - Resume reports "re-created the Drive sync folder" when re-creating failed: `resetSyncScopeAndRelink` only logs the
+    `ensureSyncRootID` error, so the missing flag is cleared and sync unpauses with no folder; settings changes and account resets hide
+    the same failure (`syncroot.go`; also open as a B2.14 nit).
+  - A user who starts logged out never gets the persistent login Notice: Start sets `needsLogin` silently, and `setNeedsLogin` then
+    notifies only on a change (`coordinator.go`).
+  - A Full Scan can be dispatched during a pending login check (`dispatchSystem` and `setLoops` test only paused and `needsLogin`, not
+    `blocked()`); harmless today because `runFullScan` exits on any hold. Fix with the drain gate (P4.7).
 - [ ] **P4.4** `PriorityInteractive` lane above `PriorityHigh`, active file first; `SetOpenPaths` and the `openPaths` set.
 - [ ] **P4.5** Poll triggers with coalescing and minimum spacing; active, idle and hidden cadence; peer-active detection from stamps
   seen in the feed.
@@ -230,3 +248,9 @@ Review findings and ideas outside the current phase's scope.
 - Proper resolutions for the latent bugs C8, C10, C13 and C14 (`sync-engine-design.md` §8); P5.6 leaves a `TODO` at each.
 - Revisit much later: nine open review findings on the Phase 0 live check (three bugs, six minor), in
   `go/cmd/drivecheck/REVIEW-2026-12-02.md`. None changes the 2026-12-02 results; fix them before relying on another run.
+- From the Phase 4a review (2026-12-02), old behavior moved unchanged:
+  - `msgClaimPendingCreate` doesn't cancel a delete already held for `oldPath`; if one were held, it could later trash the file the
+    rename moved. Not reachable in today's event order (a delete is held only after this match fails). Harden when the rename code is
+    next touched (`coord_local.go`).
+  - `finishJob` ignores a failed change-token commit; changes are then reprocessed with nothing logged. Log it (`engine.go`).
+  - `GetConflictContent` previews a `.md` file with invalid UTF-8 as garbled text instead of treating it as binary (`api.go`).
