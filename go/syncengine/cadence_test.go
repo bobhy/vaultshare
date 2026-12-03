@@ -2,7 +2,8 @@ package syncengine
 
 import (
 	"context"
-	"sync/atomic"
+	"fmt"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -21,15 +22,33 @@ import (
 // ended offline.
 func cadenceRun(t *testing.T, cfg settings.PluginSettings, d time.Duration, act func(eng *Engine)) (polls int32, offline bool) {
 	t.Helper()
+	times, offline := cadenceRecord(t, cfg, d, func(_ *testing.T, eng *Engine, _ *fakeDrive, _ *fakeVault) {
+		if act != nil {
+			act(eng)
+		}
+	})
+	return int32(len(times)), offline
+}
+
+// cadenceRecord is cadenceRun with access to the fakes, returning when
+// each changes.list call was made, counted from just after the startup drain
+// (the startup drain itself is at a negative or zero offset).
+func cadenceRecord(t *testing.T, cfg settings.PluginSettings, d time.Duration, act func(t *testing.T, eng *Engine, drive *fakeDrive, vault *fakeVault)) (times []time.Duration, offline bool) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		drive := newFakeDrive()
-		var n atomic.Int32
+		drive.recordFeed = true // a real change feed, so other clients' writes show up
+		vault := newFakeVault()
+		var mu sync.Mutex
+		var at []time.Time
 		drive.beforeListChanges = func(string) error {
-			n.Add(1)
+			mu.Lock()
+			at = append(at, time.Now())
+			mu.Unlock()
 			return nil
 		}
 		eng := NewEngine(EngineDeps{
-			Vault:       newFakeVault(),
+			Vault:       vault,
 			Drive:       drive,
 			Auth:        &fakeAuth{token: "refresh-tok"},
 			Store:       syncstate.NewMemoryStore(),
@@ -42,14 +61,20 @@ func cadenceRun(t *testing.T, cfg settings.PluginSettings, d time.Duration, act 
 			t.Fatalf("Start: %v", err)
 		}
 		synctest.Wait() // the startup job and its first drain
+		start := time.Now()
 		if act != nil {
-			act(eng)
+			act(t, eng, drive, vault)
 		}
-		time.Sleep(d)
+		time.Sleep(start.Add(d).Sub(time.Now()))
 		synctest.Wait()
-		polls, offline = n.Load(), eng.isOffline()
+		mu.Lock()
+		for _, a := range at {
+			times = append(times, a.Sub(start))
+		}
+		mu.Unlock()
+		offline = eng.isOffline()
 	})
-	return polls, offline
+	return times, offline
 }
 
 func cadenceSettings(activeMs, idleMs int) settings.PluginSettings {
@@ -172,4 +197,107 @@ func TestFailedPathRetriedAfterBackoff(t *testing.T) {
 			t.Fatalf("the failed path was not retried after its backoff (ok=%v, %q)", ok, txt)
 		}
 	})
+}
+
+// gapsAfter returns the gaps between consecutive polls made after from.
+func gapsAfter(times []time.Duration, from time.Duration) []time.Duration {
+	var gaps []time.Duration
+	var prev time.Duration = -1
+	for _, at := range times {
+		if at < from {
+			continue
+		}
+		if prev >= 0 {
+			gaps = append(gaps, (at - prev).Round(time.Second))
+		}
+		prev = at
+	}
+	return gaps
+}
+
+// seedAndPull creates a file on Drive as another client would (stamped, and in
+// the change feed) and polls once, so it is synced and the poll finds work.
+func seedAndPull(t *testing.T, eng *Engine, drive *fakeDrive, name string) {
+	t.Helper()
+	if _, err := drive.CreateFile(context.Background(), drive.rootID, name, gdrive.ContentMimeType(name),
+		time.Now().UnixMilli(), []byte("v0"), syncstate.Stamp{Client: "peer-client"}); err != nil {
+		t.Fatalf("peer create: %v", err)
+	}
+	eng.RequestPoll("focus")
+	synctest.Wait()
+}
+
+// TestAdaptivePollBacksOff (rewrite plan P8.5): a poll that finds another
+// client's change brings the next one fastPollInterval later; each empty poll
+// doubles the gap until it reaches the idle cadence.
+func TestAdaptivePollBacksOff(t *testing.T) {
+	times, _ := cadenceRecord(t, cadenceSettings(30_000, 600_000), 25*time.Minute,
+		func(t *testing.T, eng *Engine, drive *fakeDrive, _ *fakeVault) {
+			seedAndPull(t, eng, drive, "peer.md")
+		})
+	// From the triggered poll that found the file (minPollSpacing after the
+	// request): 5 s, then doubling, then the idle cadence.
+	want := []time.Duration{5, 10, 20, 40, 80, 160, 320, 600}
+	got := gapsAfter(times, minPollSpacing)
+	if len(got) < len(want) {
+		t.Fatalf("gaps %v, want at least %v s", got, want)
+	}
+	for i, w := range want {
+		if got[i] != w*time.Second {
+			t.Fatalf("gaps %v, want %v s first", got, want)
+		}
+	}
+}
+
+// TestAdaptivePollStaysFastWhileAPeerWrites: another client's edit every 12 s
+// keeps polls within a few seconds of each other, instead of the 30 s active
+// cadence.
+func TestAdaptivePollStaysFastWhileAPeerWrites(t *testing.T) {
+	times, _ := cadenceRecord(t, cadenceSettings(30_000, 600_000), 3*time.Minute,
+		func(t *testing.T, eng *Engine, drive *fakeDrive, _ *fakeVault) {
+			seedAndPull(t, eng, drive, "peer.md")
+			go func() {
+				for i := range 10 {
+					time.Sleep(12 * time.Second)
+					drive.ExternalEdit(t, "peer.md", fmt.Sprintf("v%d", i+1))
+				}
+			}()
+		})
+	during := 0
+	for _, at := range times {
+		if at > 0 && at <= 2*time.Minute {
+			during++
+		}
+	}
+	if during < 12 {
+		t.Fatalf("%d polls in the 2 minutes of peer edits (times %v), want at least 12", during, times)
+	}
+}
+
+// TestAdaptivePollIgnoresOwnUploads: this client's own uploads coming back
+// through the feed aren't work found, so local editing keeps the active
+// cadence and never the fast one.
+func TestAdaptivePollIgnoresOwnUploads(t *testing.T) {
+	times, _ := cadenceRecord(t, cadenceSettings(30_000, 600_000), 4*time.Minute,
+		func(t *testing.T, eng *Engine, _ *fakeDrive, vault *fakeVault) {
+			go func() {
+				for i := range 10 {
+					content := fmt.Sprintf("local %d", i)
+					kind := "modify"
+					if i == 0 {
+						kind = "create"
+					}
+					vault.SetFile("mine.md", content, time.Now().UnixMilli())
+					if err := eng.OnVaultEvent(context.Background(), settings.VaultEventPayload{Kind: kind, Path: "mine.md", Size: int64(len(content)), MTimeMs: time.Now().UnixMilli()}); err != nil {
+						t.Errorf("vault event: %v", err)
+					}
+					time.Sleep(20 * time.Second)
+				}
+			}()
+		})
+	for _, g := range gapsAfter(times, 0) {
+		if g > minPollSpacing && g <= 2*fastPollInterval {
+			t.Fatalf("poll gaps %v: a fast-cadence gap after own uploads", gapsAfter(times, 0))
+		}
+	}
 }

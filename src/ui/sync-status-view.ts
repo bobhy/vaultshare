@@ -195,6 +195,10 @@ export class SyncStatusView extends ItemView {
 			'title',
 			`Last: ${snap.highPriLatencyMs.last.toFixed(1)} ms • Max: ${snap.highPriLatencyMs.max.toFixed(1)} ms`,
 		);
+		queueCard.createDiv({
+			cls: 'vaultshare-muted',
+			text: `Drive check interval: ${formatInterval(snap.pollIntervalMs)}`,
+		});
 		// Startup catch-up: local changes diff plus the first Drive changes drain,
 		// during which nothing else syncs.
 		const cu = snap.startupCatchUp;
@@ -246,4 +250,9 @@ export class SyncStatusView extends ItemView {
 			cell.createSpan({ text: String(count) });
 		}
 	}
+}
+
+/** Formats a poll interval as seconds under two minutes, else minutes. */
+function formatInterval(ms: number): string {
+	return ms < 120_000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60_000)} min`;
 }

@@ -292,6 +292,22 @@ conflict.
     `contenteditable: "false"` and `readOnly` at highest precedence (`src/ui/open-file-lock.ts`; real-CodeMirror tests; live typing
     test passes). Follow-up found by the user's manual test: the locked editor loses focus and typing after the lock went nowhere;
     the last release now restores focus to the active view unless the user focused something else (`restoreFocus`, tests).
+- [ ] **P8.4** (added 2026-12-03, before P8.2) **Pending-work indicator**: a part of the global status indicator (status bar on desktop,
+  ribbon on mobile) showing how many files have event-driven Drive work pending: edits in the hold-down, deletes awaiting rename
+  correlation, queued and in-flight high-priority tasks, and the startup catch-up. Full Scan (bulk) work doesn't count. Inactive at 0:
+  safe to close Obsidian. Go counts in the coordinator and pushes the count in `GlobalStatusEvent` (rate-limited). Click: when sync runs,
+  save open editors, request a poll, then flush (the flush must also wait for what the poll queues), with a notice if it can't finish;
+  when paused or signed out, a notice saying why and nothing else. While paused the count is shown as usual. Replaces the backlog's
+  start-up catch-up icon (the Full Scan icon stays in the backlog).
+- [x] **P8.5** (added 2026-12-03, before P8.2) **Adaptive polling**: after a `changes.list` that yields actionable changes (another device's
+  or an outside app's changes inside the sync root; not this device's echoes), the next timer poll comes after a fixed 5 s (never below
+  `minPollSpacing`, 2 s); each empty poll doubles the interval, up to `drivePollActiveMs` while the user edited within 5 minutes and up
+  to `drivePollIdleMs` otherwise. Replaces the "peer seen recently" cadence rule. No new setting; the Sync status page shows the current
+  interval. Check the published Drive API quota before fixing the 5 s floor.
+  - Done 2026-12-03. Quota: `changes.list` costs 100 units; the default per-user limit is 325,000 units a minute, so 5 s polls use
+    under 0.4%. `activityPeer` became `activityFeedWork` (paths to sync or another client's stamp); `adaptPollStep` on each poll cycle.
+    Tests on the virtual clock: `TestAdaptivePollBacksOff` (5, 10, 20 … 320 s, then idle), `…StaysFastWhileAPeerWrites`,
+    `…IgnoresOwnUploads`; each mutation-checked. `cadenceRun` now wraps `cadenceRecord`, whose fake Drive records a real change feed.
 - [ ] **P8.2** Remove remaining **(multi-client)** tags and the status note in `sync-engine-design.md`; godoc and TSDoc complete for
   every new exported symbol.
 - [ ] **P8.3** Close or re-home what is left of remediation Batch 2; update that plan's status.

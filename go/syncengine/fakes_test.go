@@ -944,8 +944,8 @@ func (e *Engine) takeJobIgnoringHoldsForTest() *SyncTask {
 }
 
 func (e *Engine) queueCountsForTest() (high, bulk, inFlight int) {
-	c := call(e, func(r chan [3]int) any { return msgQueueCounts{reply: r} })
-	return c[0], c[1], c[2]
+	c := call(e, func(r chan queueStatus) any { return msgQueueCounts{reply: r} })
+	return c.high, c.bulk, c.inFlight
 }
 
 func (e *Engine) isQueuedForTest(path string) bool {

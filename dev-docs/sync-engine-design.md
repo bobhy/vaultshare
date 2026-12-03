@@ -173,8 +173,12 @@ type EventSink interface {
   - Window or app becoming visible, and network coming back online.
   - Start, login and **Resume sync** (the drain gate, §7).
   - Before a worker's first upload after an idle period.
-- **Cadence**: active cadence while the user is editing, or while another client's stamp was seen in the feed recently (a peer is
-  active), both within 5 minutes; idle cadence otherwise and while offline or held; no timer polls while the window is hidden
+- **Cadence** (adaptive, rewrite plan P8.5): a poll that finds work (a page with paths to sync, or another client's stamp; never this
+  client's own echoes) brings the next timer poll `fastPollInterval` (5 s, above `minPollSpacing`) later; each poll that finds nothing
+  doubles the interval, up to a cap: the active cadence while the user edited within 5 minutes, the idle cadence otherwise and always
+  while offline or held (the step is dropped once it reaches the idle cadence). The snapshot reports the current interval
+  (`pollIntervalMs`). At 5 s, `changes.list` (100 quota units per call) uses under 0.4% of Drive's default per-user quota
+  (325,000 units a minute; developers.google.com/workspace/drive/api/guides/limits, read 2026-12-03); no timer polls while the window is hidden
   (`SetVisible(false)`; `RequestPoll("visible")` covers the return). Triggered polls are at least 2 s apart. The 1-minute heartbeat
   never resets the poll timer (remediation B2.1).
 - Processes `ChangePage` entries:

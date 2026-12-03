@@ -197,7 +197,7 @@ type (
 		path  string
 		reply chan bool
 	}
-	msgQueueCounts struct{ reply chan [3]int }
+	msgQueueCounts struct{ reply chan queueStatus }
 	// msgWaitHighDrained is answered once no High task is queued or running.
 	msgWaitHighDrained struct{ reply chan bool }
 	msgClearQueue      struct{ reply chan ack }
@@ -319,7 +319,7 @@ func (c *coState) handleQueue(m any) bool {
 		m.reply <- queued
 	case msgQueueCounts:
 		high, bulk, inFlight := c.queue.Counts()
-		m.reply <- [3]int{high, bulk, inFlight}
+		m.reply <- queueStatus{high: high, bulk: bulk, inFlight: inFlight, pollInterval: c.pollInterval()}
 	case msgWaitHighDrained:
 		if c.queue.highCount() == 0 {
 			m.reply <- true
@@ -672,4 +672,11 @@ func (c *coState) retryDeferredFolderTrash() {
 		delete(c.local.deferredFolderTrash, dir)
 		c.queue.EnqueueAction(SyncTask{Kind: TaskTrashEmptyFolder, Path: dir, Source: "trash-empty-deferred", EnqueuedAt: c.now()})
 	}
+}
+
+// queueStatus answers msgQueueCounts for the status snapshot: task counts and
+// the poll timer's current interval.
+type queueStatus struct {
+	high, bulk, inFlight int
+	pollInterval         time.Duration
 }

@@ -118,9 +118,13 @@ type coState struct {
 	startupPending bool
 
 	// Poll cadence inputs (dev-docs/sync-engine-design.md §2, Cadence).
-	hidden       bool      // window hidden: no timer polls
-	lastLocalAt  time.Time // last local edit or open
-	lastPeerAt   time.Time // last feed entry stamped by another client
+	hidden      bool      // window hidden: no timer polls
+	lastLocalAt time.Time // last local edit or open
+	// pollFound records that the poll cycle in progress found work (another
+	// client's or an outside change in the sync root); pollStep is the adaptive
+	// timer interval it leads to (0: none yet, use the cadence cap).
+	pollFound    bool
+	pollStep     time.Duration
 	lastPollAt   time.Time // when the last poll was handed out
 	pollTimerDue time.Time // when the armed poll timer fires
 
@@ -363,8 +367,8 @@ func (c *coState) handle(m any) {
 		switch m.kind {
 		case activityLocal:
 			c.lastLocalAt = c.now()
-		case activityPeer:
-			c.lastPeerAt = c.now()
+		case activityFeedWork:
+			c.pollFound = true
 		case activityUpload:
 			// Before the first upload after an idle stretch, look at the feed.
 			if c.now().Sub(c.lastPollAt) > time.Duration(c.h.cfg.DrivePollActiveMs)*time.Millisecond {
@@ -699,33 +703,63 @@ type activityKind int
 
 const (
 	activityLocal activityKind = iota
-	activityPeer
+	// activityFeedWork: a changes.list page held work for this client (another
+	// client's write, or a change made outside the plugin).
+	activityFeedWork
 	activityUpload
 )
 
 const (
-	// activityWindow is how long local editing or another client's write keeps
-	// the poll at the active cadence.
+	// activityWindow is how long local editing keeps the poll at the active
+	// cadence (or faster).
 	activityWindow = 5 * time.Minute
+	// fastPollInterval is the timer interval after a poll that found work;
+	// each poll that finds nothing doubles it, up to the cadence cap. It is
+	// above minPollSpacing.
+	fastPollInterval = 5 * time.Second
 	// minPollSpacing is the shortest gap between two triggered polls, so a burst
 	// of triggers costs one changes.list call.
 	minPollSpacing = 2 * time.Second
 )
 
-// cadenceActive reports whether the user edited, or another client wrote,
-// within activityWindow.
+// cadenceActive reports whether the user edited within activityWindow.
 func (c *coState) cadenceActive() bool {
-	now := c.now()
-	return now.Sub(c.lastLocalAt) < activityWindow || now.Sub(c.lastPeerAt) < activityWindow
+	return c.now().Sub(c.lastLocalAt) < activityWindow
 }
 
-// pollInterval is the timer cadence: active while someone is working on the
-// vault, idle otherwise and while offline or held.
-func (c *coState) pollInterval() time.Duration {
+// pollCap is the longest timer interval: the active cadence while the user is
+// editing, the idle cadence otherwise and while offline or held.
+func (c *coState) pollCap() time.Duration {
 	if !c.h.offline && !c.h.blocked() && c.cadenceActive() {
 		return time.Duration(c.h.cfg.DrivePollActiveMs) * time.Millisecond
 	}
 	return time.Duration(c.h.cfg.DrivePollIdleMs) * time.Millisecond
+}
+
+// pollInterval is the timer interval: the adaptive step while another client
+// or an outside change keeps the feed busy, capped by pollCap; offline or held
+// always uses the cap.
+func (c *coState) pollInterval() time.Duration {
+	limit := c.pollCap()
+	if c.pollStep > 0 && c.pollStep < limit && !c.h.offline && !c.h.blocked() {
+		return c.pollStep
+	}
+	return limit
+}
+
+// adaptPollStep ends a poll cycle: back to fastPollInterval when it found work,
+// otherwise twice the last step (dropped once it reaches the idle cadence).
+func (c *coState) adaptPollStep() {
+	switch {
+	case c.pollFound:
+		c.pollStep = fastPollInterval
+	case c.pollStep > 0:
+		c.pollStep *= 2
+		if c.pollStep >= time.Duration(c.h.cfg.DrivePollIdleMs)*time.Millisecond {
+			c.pollStep = 0
+		}
+	}
+	c.pollFound = false
 }
 
 // armPollTimer schedules the next timer poll; none while the window is hidden.
@@ -796,6 +830,7 @@ func (c *coState) systemJobDone(kind systemJobKind) {
 	}
 	switch kind {
 	case sysPollCycle:
+		c.adaptPollStep()
 		c.armPollTimer()
 		// The periodic scan: due when no cycle has completed yet, or the last one
 		// completed FullScanIntervalMin ago. Never before the session's first drain.

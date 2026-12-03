@@ -68,8 +68,10 @@ func (e *Engine) pollDriveChangesOnce(ctx context.Context) error {
 			return err
 		}
 		affected, missing := e.applyChangePage(ctx, page, deferred)
-		if e.peerWroteIn(page) {
-			e.noteActivity(activityPeer)
+		if len(affected) > 0 || e.peerWroteIn(page) {
+			// Sent before the cycle ends, on the same channel: it counts for
+			// this cycle's next interval (adaptive polling).
+			e.noteActivity(activityFeedWork)
 		}
 		var now []string
 		for p := range affected {

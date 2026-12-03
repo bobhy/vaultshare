@@ -249,8 +249,9 @@ Alternative setting, appropriate for a secondary, "slave" client:
 ### Settings: Advanced (Timers)
 Configurable timers grouped under an Advanced section in Settings:
 - Local edit hold-down (trailing debounce) timer and max-wait cap for local modification events.
-- Google Drive `changes.list` polling timer (active / idle cadence). The active cadence also applies while another device is making
-  changes. Besides the timer, the plugin checks Drive whenever a file is opened or focused, Obsidian becomes visible, or the network
+- Google Drive `changes.list` polling timer (active / idle cadence). While checks keep finding changes from another device, the plugin
+  checks every few seconds, then slows down again as checks come back empty, to the active cadence while you are editing and the idle
+  cadence otherwise. The **Sync status** page shows the current interval. Besides the timer, the plugin checks Drive whenever a file is opened or focused, Obsidian becomes visible, or the network
   comes back.
 - Periodic Full Scan audit timer.
 - Minimum time between automatic Full Scans (default 10 minutes), counted across sessions, so quitting and reopening Obsidian doesn't

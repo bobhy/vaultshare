@@ -145,10 +145,12 @@ Path A (`minAppVersion: "1.13.0"`): implement `getSettingDefinitions()` only (no
   - `fullScanMinSpacingMin` (**Minimum time between full scans**; default 10 minutes, capped at
     `fullScanIntervalMin`, and the control's `validate` rejects a larger value): automatic Full Scans start at least this far apart,
     across sessions too; **Scan now** isn't held back.
-  - No other new setting: `drivePollActiveMs` also applies while another device was recently seen writing, and
-    `drivePollIdleMs` otherwise. Event-triggered polls are not configurable.
+  - No other new setting: `drivePollActiveMs` caps the timer interval while the user is editing and `drivePollIdleMs` otherwise;
+    polls that find other devices' changes speed the timer up to a fixed 5 s, and empty ones slow it again (sync-engine-design.md §2,
+    Cadence). Event-triggered polls and the fast interval are not configurable.
 - **Sync status view**: also shows the startup catch-up (local diff plus first drain): its last and longest duration, or that it is
-  running (`SyncStatusSnapshot.startupCatchUp`; done 2026-12-02).
+  running (`SyncStatusSnapshot.startupCatchUp`; done 2026-12-02), and the Drive check interval in use
+  (`SyncStatusSnapshot.pollIntervalMs`; rewrite plan P8.5).
 - Mutating settings calls `saveSettings()` + `bridge.updateSettings(settings)`.
 
 ## 7. Testing (`npm test` via Vitest + `npm run build && npm run lint`)

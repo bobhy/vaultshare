@@ -163,6 +163,7 @@ export function parseSyncStatusSnapshot(value: unknown): SyncStatusSnapshot {
 		fullScan: parseFullScanStatus(rec.fullScan),
 		queued: parseQueueCounts(rec.queued),
 		inFlight: expectNumber(rec, 'inFlight', 'SyncStatusSnapshot'),
+		pollIntervalMs: expectNumber(rec, 'pollIntervalMs', 'SyncStatusSnapshot'),
 		highPriLatencyMs: parseLatencyStats(rec.highPriLatencyMs),
 		startupCatchUp: parseCatchUpStatus(rec.startupCatchUp),
 		sessionResolutions: parseResolutionCounters(rec.sessionResolutions),

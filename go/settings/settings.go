@@ -288,6 +288,9 @@ type SyncStatusSnapshot struct {
 	StartupCatchUp     CatchUpStatus      `json:"startupCatchUp"`
 	SessionResolutions ResolutionCounters `json:"sessionResolutions"`
 	Conflicts          ConflictCounts     `json:"conflicts"`
+	// PollIntervalMs is the Drive poll timer's current interval: short while
+	// polls keep finding other devices' changes, longer as they find none.
+	PollIntervalMs int64 `json:"pollIntervalMs"`
 }
 
 // LogEntry represents a single structured log record retained in Go's ring buffer.

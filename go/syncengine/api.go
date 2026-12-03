@@ -212,17 +212,17 @@ func (e *Engine) FlushHighPriority(ctx context.Context) (bool, error) {
 // GetStatusSnapshot returns complete telemetry for SyncStatusView.
 func (e *Engine) GetStatusSnapshot() settings.SyncStatusSnapshot {
 	fs, lat, res := e.metrics.Snapshot()
-	counts := call(e, func(r chan [3]int) any { return msgQueueCounts{reply: r} })
-	high, bulk, inFlight := counts[0], counts[1], counts[2]
+	qs := call(e, func(r chan queueStatus) any { return msgQueueCounts{reply: r} })
 	return settings.SyncStatusSnapshot{
 		Paused:     e.IsPaused(),
 		NeedsLogin: e.NeedsLogin(),
 		FullScan:   fs,
 		Queued: settings.QueueCounts{
-			High: high,
-			Bulk: bulk,
+			High: qs.high,
+			Bulk: qs.bulk,
 		},
-		InFlight:           inFlight,
+		InFlight:           qs.inFlight,
+		PollIntervalMs:     qs.pollInterval.Milliseconds(),
 		HighPriLatencyMs:   lat,
 		StartupCatchUp:     e.metrics.CatchUp(),
 		SessionResolutions: res,

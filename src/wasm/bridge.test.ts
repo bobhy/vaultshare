@@ -36,6 +36,7 @@ describe('Wasm JSON validators', () => {
 			fullScan: { active: true, scanned: 12, total: 50, filesPerSec: 8.5 },
 			queued: { high: 1, bulk: 4 },
 			inFlight: 2,
+			pollIntervalMs: 5000,
 			highPriLatencyMs: { ewma: 15.2, last: 12.0, max: 40.0 },
 			startupCatchUp: { running: false, lastMs: 1250, maxMs: 4000 },
 			sessionResolutions: {
@@ -54,6 +55,7 @@ describe('Wasm JSON validators', () => {
 		});
 		expect(snap.fullScan.filesPerSec).toBe(8.5);
 		expect(snap.conflicts.total).toBe(3);
+		expect(snap.pollIntervalMs).toBe(5000);
 		expect(snap.startupCatchUp).toEqual({ running: false, lastMs: 1250, maxMs: 4000 });
 	});
 
