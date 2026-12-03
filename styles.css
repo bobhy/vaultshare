@@ -34,6 +34,31 @@
 	display: none;
 }
 
+/* Pending Drive work: active (accent, with a count) until everything is sent. */
+.vaultshare-pending {
+	display: inline-flex;
+	align-items: center;
+	gap: 2px;
+	color: var(--text-accent);
+	position: relative;
+}
+
+.vaultshare-pending.is-idle {
+	color: var(--text-faint);
+}
+
+.vaultshare-pending-count {
+	font-size: var(--font-ui-smaller);
+	font-weight: 600;
+}
+
+/* On the mobile ribbon the count sits on the icon's corner. */
+.side-dock-ribbon-action.vaultshare-pending .vaultshare-pending-count {
+	position: absolute;
+	top: -2px;
+	right: -4px;
+}
+
 .vaultshare-lock-overlay {
 	position: absolute;
 	inset: 0;

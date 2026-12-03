@@ -36,36 +36,21 @@ func cadenceRun(t *testing.T, cfg settings.PluginSettings, d time.Duration, act 
 func cadenceRecord(t *testing.T, cfg settings.PluginSettings, d time.Duration, act func(t *testing.T, eng *Engine, drive *fakeDrive, vault *fakeVault)) (times []time.Duration, offline bool) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
-		drive := newFakeDrive()
-		drive.recordFeed = true // a real change feed, so other clients' writes show up
-		vault := newFakeVault()
 		var mu sync.Mutex
 		var at []time.Time
-		drive.beforeListChanges = func(string) error {
-			mu.Lock()
-			at = append(at, time.Now())
-			mu.Unlock()
-			return nil
-		}
-		eng := NewEngine(EngineDeps{
-			Vault:       vault,
-			Drive:       drive,
-			Auth:        &fakeAuth{token: "refresh-tok"},
-			Store:       syncstate.NewMemoryStore(),
-			Sink:        &fakeSink{},
-			Now:         time.Now, // the bubble's virtual clock
-			WorkerCount: 1,
+		eng, drive, vault, _ := virtualEngine(t, cfg, func(drive *fakeDrive) {
+			drive.beforeListChanges = func(string) error {
+				mu.Lock()
+				at = append(at, time.Now())
+				mu.Unlock()
+				return nil
+			}
 		})
-		t.Cleanup(eng.Close) // also on failure, or the bubble never empties
-		if err := eng.Start(context.Background(), cfg, "MyVault", true); err != nil {
-			t.Fatalf("Start: %v", err)
-		}
-		synctest.Wait() // the startup job and its first drain
 		start := time.Now()
 		if act != nil {
 			act(t, eng, drive, vault)
 		}
-		time.Sleep(start.Add(d).Sub(time.Now()))
+		time.Sleep(time.Until(start.Add(d)))
 		synctest.Wait()
 		mu.Lock()
 		for _, a := range at {
@@ -75,6 +60,35 @@ func cadenceRecord(t *testing.T, cfg settings.PluginSettings, d time.Duration, a
 		offline = eng.isOffline()
 	})
 	return times, offline
+}
+
+// virtualEngine starts an engine with its loops on fakes, inside a synctest
+// bubble (virtual clock), and waits for its startup job and first drain. The
+// fake Drive records a real change feed, so other clients' writes show up;
+// prep can adjust it before the engine starts.
+func virtualEngine(t *testing.T, cfg settings.PluginSettings, prep func(drive *fakeDrive)) (*Engine, *fakeDrive, *fakeVault, *fakeSink) {
+	t.Helper()
+	drive := newFakeDrive()
+	drive.recordFeed = true
+	if prep != nil {
+		prep(drive)
+	}
+	vault, sink := newFakeVault(), &fakeSink{}
+	eng := NewEngine(EngineDeps{
+		Vault:       vault,
+		Drive:       drive,
+		Auth:        &fakeAuth{token: "refresh-tok"},
+		Store:       syncstate.NewMemoryStore(),
+		Sink:        sink,
+		Now:         time.Now, // the bubble's virtual clock
+		WorkerCount: 1,
+	})
+	t.Cleanup(eng.Close) // also on failure, or the bubble never empties
+	if err := eng.Start(context.Background(), cfg, "MyVault", true); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	synctest.Wait() // the startup job and its first drain
+	return eng, drive, vault, sink
 }
 
 func cadenceSettings(activeMs, idleMs int) settings.PluginSettings {

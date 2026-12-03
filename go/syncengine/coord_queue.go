@@ -198,6 +198,13 @@ type (
 		reply chan bool
 	}
 	msgQueueCounts struct{ reply chan queueStatus }
+	// msgGlobalStatus asks for the current GlobalStatusEvent.
+	msgGlobalStatus struct {
+		reply chan settings.GlobalStatusEvent
+	}
+	// msgPollAndWait asks for a poll and replies once a poll cycle handed out
+	// after it has finished (FlushAndPoll).
+	msgPollAndWait struct{ reply chan bool }
 	// msgWaitHighDrained is answered once no High task is queued or running.
 	msgWaitHighDrained struct{ reply chan bool }
 	msgClearQueue      struct{ reply chan ack }
@@ -320,6 +327,15 @@ func (c *coState) handleQueue(m any) bool {
 	case msgQueueCounts:
 		high, bulk, inFlight := c.queue.Counts()
 		m.reply <- queueStatus{high: high, bulk: bulk, inFlight: inFlight, pollInterval: c.pollInterval()}
+	case msgGlobalStatus:
+		m.reply <- c.globalStatus()
+	case msgPollAndWait:
+		if c.h.blocked() || !c.h.loopsActive {
+			m.reply <- false
+			break
+		}
+		c.pollWaiters = append(c.pollWaiters, m.reply)
+		c.requestPoll()
 	case msgWaitHighDrained:
 		if c.queue.highCount() == 0 {
 			m.reply <- true

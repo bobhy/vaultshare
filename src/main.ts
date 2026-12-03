@@ -18,10 +18,11 @@ import {
 	conflictHighlightExtension,
 } from './ui/conflict-marker-navigator';
 import { registerSyncTriggers, reportVisibility } from './sync-triggers';
-import { GlobalStatusIndicator } from './ui/global-status-bar';
+import { GlobalStatusIndicator, INITIAL_GLOBAL_STATUS } from './ui/global-status-bar';
 import { LogView, VIEW_TYPE_LOG_VIEW } from './ui/log-view';
 import { OpenFileLocker, openFileLockExtension } from './ui/open-file-lock';
 import { OpenPathsTracker } from './ui/open-paths';
+import { flushPendingSync } from './ui/flush-pending';
 import { ReconcileView, VIEW_TYPE_RECONCILE } from './ui/reconcile-view';
 import { SyncStatusView, VIEW_TYPE_SYNC_STATUS } from './ui/sync-status-view';
 import { GoWasmBridge } from './wasm/bridge';
@@ -35,11 +36,7 @@ export default class VaultSharePlugin extends Plugin {
 	private readonly oauth = new OAuthFlow();
 	private wasmBridge: GoWasmBridge | null = null;
 	private statusIndicator: GlobalStatusIndicator | null = null;
-	private currentStatus: GlobalStatusEvent = {
-		paused: false,
-		needsLogin: true,
-		conflictsTotal: 0,
-	};
+	private currentStatus: GlobalStatusEvent = { ...INITIAL_GLOBAL_STATUS };
 	private markerNavigator!: ConflictMarkerNavigator;
 	private dormant = false;
 	private engineStarted = false;
@@ -87,6 +84,9 @@ export default class VaultSharePlugin extends Plugin {
 			},
 			onOpenReconcile: () => {
 				void this.openReconcileView();
+			},
+			onFlush: () => {
+				void this.flushPendingSync();
 			},
 		});
 
@@ -239,16 +239,15 @@ export default class VaultSharePlugin extends Plugin {
 	}
 
 	/** Cancels local debounces, flushes High-priority sync tasks, and notifies result. */
-	async flushAndNotify(): Promise<boolean> {
-		if (!this.wasmBridge || this.dormant) {
+	/**
+	 * Saves open editors, polls Drive and waits until pending sync is done
+	 * (`src/ui/flush-pending.ts`); a notice explains when it can't.
+	 */
+	async flushPendingSync(): Promise<boolean> {
+		if (!this.wasmBridge || this.dormant || !this.engineStarted) {
 			return false;
 		}
-		const res = await this.wasmBridge.flushHighPriority();
-		new Notice(
-			res.drained ? 'Synced — safe to switch.' : 'Sync flush timed out or paused.',
-			0,
-		);
-		return res.drained;
+		return flushPendingSync(this.app, this.wasmBridge, this.currentStatus);
 	}
 
 	/** Clears all local Sync State DB records while retaining OAuth credentials. */
@@ -335,7 +334,7 @@ export default class VaultSharePlugin extends Plugin {
 			id: 'flush-pending-sync',
 			name: 'Flush pending sync',
 			callback: () => {
-				void this.flushAndNotify();
+				void this.flushPendingSync();
 			},
 		});
 	}

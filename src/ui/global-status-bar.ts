@@ -1,6 +1,9 @@
 /**
  * Persistent global status indicator (desktop status bar item and mobile ribbon)
- * displaying engine state (`running`, `paused`, `needsLogin`) and unresolved conflict count.
+ * displaying engine state (`running`, `paused`, `needsLogin`), unresolved
+ * conflict count, and pending Drive work: how many files still have
+ * event-driven work (not Full Scan) to do. No pending work means it is safe to
+ * close Obsidian; clicking the pending-work part runs "Flush pending sync".
  *
  * @packageDocumentation
  */
@@ -13,7 +16,18 @@ export interface GlobalIndicatorCallbacks {
 	onOpenStatus: () => void;
 	onOpenSettings: () => void;
 	onOpenReconcile: () => void;
+	/** Runs "Flush pending sync" (the pending-work part). */
+	onFlush: () => void;
 }
+
+/** The status assumed until the engine reports one. */
+export const INITIAL_GLOBAL_STATUS: Readonly<GlobalStatusEvent> = {
+	paused: false,
+	needsLogin: true,
+	conflictsTotal: 0,
+	pendingWork: 0,
+	catchingUp: false,
+};
 
 /**
  * Renders the two-part VaultShare global status indicator on desktop and mirrors
@@ -24,17 +38,18 @@ export class GlobalStatusIndicator {
 	private statusBtnEl: HTMLElement | null = null;
 	private conflictBadgeEl: HTMLElement | null = null;
 	private mobileRibbonEl: HTMLElement | null = null;
-	private currentState: GlobalStatusEvent = {
-		paused: false,
-		needsLogin: true,
-		conflictsTotal: 0,
-	};
+	private pendingEl: HTMLElement | null = null;
+	private currentState: GlobalStatusEvent = { ...INITIAL_GLOBAL_STATUS };
 
 	/** Mounts desktop status bar item or mobile ribbon icon on the given plugin. */
 	constructor(plugin: Plugin, callbacks: GlobalIndicatorCallbacks) {
 		this.callbacks = callbacks;
 
 		if (Platform.isMobile) {
+			this.pendingEl = plugin.addRibbonIcon(PENDING_ICON, 'Pending Drive work', () => {
+				this.callbacks.onFlush();
+			});
+			this.pendingEl.addClass('vaultshare-pending');
 			this.mobileRibbonEl = plugin.addRibbonIcon(
 				'cloud-off',
 				'VaultShare status',
@@ -64,6 +79,14 @@ export class GlobalStatusIndicator {
 				}
 			});
 
+			this.pendingEl = root.createEl('button', {
+				cls: 'vaultshare-pending clickable-icon',
+				attr: { 'aria-label': 'Pending Drive work' },
+			});
+			this.pendingEl.addEventListener('click', () => {
+				this.callbacks.onFlush();
+			});
+
 			this.conflictBadgeEl = root.createEl('button', {
 				cls: 'vaultshare-conflict-pill',
 				attr: { 'aria-label': 'Reconcile conflicts' },
@@ -90,6 +113,18 @@ export class GlobalStatusIndicator {
 			this.statusBtnEl.addClass(cls);
 		}
 
+		if (this.pendingEl) {
+			const pending = describePendingWork(ev);
+			this.pendingEl.empty();
+			setIcon(this.pendingEl, PENDING_ICON);
+			if (pending.badge) {
+				this.pendingEl.createSpan({ cls: 'vaultshare-pending-count', text: pending.badge });
+			}
+			this.pendingEl.toggleClass('is-idle', !pending.active);
+			this.pendingEl.setAttribute('aria-label', pending.label);
+			this.pendingEl.setAttribute('title', pending.label);
+		}
+
 		if (this.conflictBadgeEl) {
 			if (ev.conflictsTotal > 0) {
 				this.conflictBadgeEl.removeClass('is-hidden');
@@ -112,6 +147,42 @@ export class GlobalStatusIndicator {
 			this.mobileRibbonEl.setAttribute('aria-label', ribbonLabel);
 		}
 	}
+}
+
+/** Icon of the pending-work part. */
+const PENDING_ICON = 'cloud-upload';
+
+/**
+ * How the pending-work part shows `ev`: active with a count while files have
+ * pending work or the startup catch-up runs, idle otherwise.
+ *
+ * @internal Exported for tests.
+ */
+export function describePendingWork(ev: GlobalStatusEvent): {
+	active: boolean;
+	badge: string;
+	label: string;
+} {
+	if (ev.pendingWork > 0) {
+		const files = ev.pendingWork === 1 ? '1 file' : `${ev.pendingWork} files`;
+		return {
+			active: true,
+			badge: String(ev.pendingWork),
+			label: `${files} waiting to sync with Google Drive. Click to sync now.`,
+		};
+	}
+	if (ev.catchingUp) {
+		return {
+			active: true,
+			badge: '',
+			label: 'Catching up with Google Drive. Click to sync now.',
+		};
+	}
+	return {
+		active: false,
+		badge: '',
+		label: 'No pending Drive work: safe to close Obsidian. Click to check Drive now.',
+	};
 }
 
 function describeEngineStatus(ev: GlobalStatusEvent): {

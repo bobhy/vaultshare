@@ -356,6 +356,24 @@ func (q *workQueue) HasPathUnder(dir string) bool {
 	return false
 }
 
+// eventPaths calls add for every path with queued or running work other than
+// Full Scan (bulk) work; a path may be reported more than once.
+func (q *workQueue) eventPaths(add func(path string)) {
+	for _, lane := range [][]string{q.interactiveLane, q.highLane} {
+		for _, p := range lane {
+			add(p)
+		}
+	}
+	for _, t := range q.actionLane {
+		add(t.Path)
+	}
+	for p, t := range q.inFlight {
+		if t.Priority != PriorityBulk {
+			add(p)
+		}
+	}
+}
+
 // highCount is the number of High or Interactive tasks queued or running.
 func (q *workQueue) highCount() int {
 	n := len(q.interactiveLane) + len(q.highLane) + len(q.actionLane)

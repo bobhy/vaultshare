@@ -221,6 +221,14 @@ type GlobalStatusEvent struct {
 	Paused         bool `json:"paused"`
 	NeedsLogin     bool `json:"needsLogin"`
 	ConflictsTotal int  `json:"conflictsTotal"`
+	// PendingWork counts the files with event-driven Drive work pending: edits
+	// in the local hold-down, deletes awaiting rename matching, and
+	// queued or running tasks that aren't Full Scan work. 0 means this device's
+	// changes are on Drive and what its last poll found is applied.
+	PendingWork int `json:"pendingWork"`
+	// CatchingUp is true during the startup catch-up (local diff and first
+	// Drive changes drain), which counts as pending work too.
+	CatchingUp bool `json:"catchingUp"`
 }
 
 // FullScanStatus summarizes the progress and throughput of the Full Scan walker.

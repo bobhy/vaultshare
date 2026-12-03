@@ -72,7 +72,7 @@ export class SyncStatusView extends ItemView {
 			.setButtonText('Flush and sync now')
 			.setCta()
 			.onClick(() => {
-				void this.plugin.flushAndNotify().then(() => this.refreshSnapshot());
+				void this.plugin.flushPendingSync().then(() => this.refreshSnapshot());
 			});
 
 		this.bodyEl = contentEl.createDiv({ cls: 'vaultshare-status-body' });

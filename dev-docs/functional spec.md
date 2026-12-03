@@ -294,10 +294,15 @@ If the conflict involves multiple conflicting versions of the file, the non-moda
 - leaving the conflict for later: moving on or closing the tab keeps it listed.
 
 ### Global conflict indicator
-A single compact status bar item on desktop (`addStatusBarItem()`), mirrored on a ribbon icon on mobile (where the status bar is hidden),
-using a two-part layout:
+A single compact status bar item on desktop (`addStatusBarItem()`), mirrored on ribbon icons on mobile (where the status bar is hidden),
+using a three-part layout:
 - **Engine icon (left)**: shows conflict resolution state only (**paused** vs. **running**; Full Scan status is intentionally omitted
   from the icon to keep it uncluttered). Clicking opens or focuses the **Sync Status** window.
+- **Pending work (middle; its own ribbon icon on mobile)**: how many files still have changes to send to Google Drive, or changes found
+  on Drive still to apply, not counting Full Scan. When it shows no count and is faint, everything is synced and it is safe to close
+  Obsidian. Clicking it runs **Flush pending sync**: VaultShare saves open notes, checks Drive, and sends and applies everything pending
+  straight away instead of waiting for its timers. While sync is paused or you are signed out, the count still shows, and clicking
+  explains why nothing can be sent.
 - **Conflict badge (right, shown only when conflicts > 0)**: high-contrast count pill (e.g., `⚠ 3`) for pending manual interventions.
   Clicking opens **Reconcile conflicts**.
 
@@ -389,7 +394,8 @@ and logs a message naming the file and what was changed outside VaultShare. File
 ## Open questions
 1. Slow creation of non-text files: if a non-text file is being written slowly (e.g. during initial Full Scan or an external export),
    syncing before writes finish could cause destructive updates.
-2. Quick edit and immediate app switch (especially mobile): crash-safe persistence handles eventual recovery, but if a user edits a note and
+2. ~~Quick edit and immediate app switch~~: addressed 2026-12-03 by the pending-work indicator (see **Global conflict indicator**): it
+   shows whether anything is still to be sent, and tapping it flushes. Original question: quick edit and immediate app switch (especially mobile): crash-safe persistence handles eventual recovery, but if a user edits a note and
    immediately switches away before high-priority sync runs, the edit won't be pushed until Obsidian is reopened. Consider an explicit
    "Leave Obsidian" / "Flush & Sync Now" button to cancel hold-down timers and drain high-priority sync before switching apps
    (note: Obsidian's mobile plugin API cannot programmatically minimize or switch apps on iOS/Android, so this would likely show a clear

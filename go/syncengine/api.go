@@ -195,18 +195,47 @@ func (e *Engine) FlushHighPriority(ctx context.Context) (bool, error) {
 	if e.syncBlocked() {
 		return false, nil
 	}
-	reply := make(chan bool, 1)
-	if !e.send(msgWaitHighDrained{reply: reply}) {
+	return e.await(ctx, func(r chan bool) any { return msgWaitHighDrained{reply: r} }), nil
+}
+
+// FlushAndPoll is FlushHighPriority with a poll first (the pending-work
+// indicator's click, and the Flush pending sync command): it flushes the local
+// hold-downs, asks for a changes.list poll and waits for that poll to finish,
+// so what it found is queued, then waits for High-priority work to drain.
+// It returns true when all of that finished within ctx.
+func (e *Engine) FlushAndPoll(ctx context.Context) (bool, error) {
+	e.FlushDebounces()
+	e.FlushPendingDeletes()
+	if e.syncBlocked() {
 		return false, nil
+	}
+	if !e.await(ctx, func(r chan bool) any { return msgPollAndWait{reply: r} }) {
+		return false, nil
+	}
+	return e.await(ctx, func(r chan bool) any { return msgWaitHighDrained{reply: r} }), nil
+}
+
+// await sends the message mk builds around a reply channel and waits for the
+// reply, ctx or the coordinator stopping (false for both).
+func (e *Engine) await(ctx context.Context, mk func(reply chan bool) any) bool {
+	reply := make(chan bool, 1)
+	if !e.send(mk(reply)) {
+		return false
 	}
 	select {
-	case drained := <-reply:
-		return drained, nil
+	case ok := <-reply:
+		return ok
 	case <-ctx.Done():
-		return false, nil
+		return false
 	case <-e.co.done:
-		return false, nil
+		return false
 	}
+}
+
+// GlobalStatus returns the current global status, as pushed to TypeScript
+// (returned by the RPCs that change it, such as pause and resume).
+func (e *Engine) GlobalStatus() settings.GlobalStatusEvent {
+	return call(e, func(r chan settings.GlobalStatusEvent) any { return msgGlobalStatus{reply: r} })
 }
 
 // GetStatusSnapshot returns complete telemetry for SyncStatusView.

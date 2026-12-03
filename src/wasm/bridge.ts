@@ -110,6 +110,14 @@ export class GoWasmBridge {
 		return parseFlushResult(await this.invoke('flushHighPriority', {}));
 	}
 
+	/**
+	 * Flushes local debounces, asks for a Drive poll and waits for it, then waits
+	 * for High-priority work (including what the poll found) to drain.
+	 */
+	async flushAndPoll(): Promise<FlushResult> {
+		return parseFlushResult(await this.invoke('flushAndPoll', {}));
+	}
+
 	/** Pauses conflict resolution and persists pause state in IndexedDB. */
 	async pause(): Promise<GlobalStatusEvent> {
 		return parseGlobalStatusEvent(await this.invoke('pause', {}));

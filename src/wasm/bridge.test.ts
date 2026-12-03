@@ -17,9 +17,8 @@ import {
 
 describe('Wasm JSON validators', () => {
 	it('parses valid GlobalStatusEvent and FlushResult payloads', () => {
-		expect(
-			parseGlobalStatusEvent({ paused: false, needsLogin: true, conflictsTotal: 3 }),
-		).toEqual({ paused: false, needsLogin: true, conflictsTotal: 3 });
+		const status = { paused: false, needsLogin: true, conflictsTotal: 3, pendingWork: 2, catchingUp: true };
+		expect(parseGlobalStatusEvent(status)).toEqual(status);
 
 		expect(parseFlushResult({ drained: true })).toEqual({ drained: true });
 	});

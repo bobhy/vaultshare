@@ -41,7 +41,8 @@ Runtime validators in `src/wasm/validators.ts` narrow parsed JSON without `any`.
 | `setRefreshToken` | `{token}` → `GlobalStatusEvent` | Stores in `SecretStorage`, clears `NeedsLogin`, triggers immediate sync. |
 | `logout` | `{}` → `GlobalStatusEvent` | Clears local SecretStorage secret (no Google `/revoke`), enters `NeedsLogin`. |
 | `onVaultEvent` | `VaultEventPayload` → `{}` | `kind`: `"open"\|"create"\|"modify"\|"delete"\|"rename"`. |
-| `flushHighPriority` | `{}` → `{drained: bool}` | Cancels local debounces and waits for High-pri queue + in-flight High. |
+| `flushHighPriority` | `{}` → `{drained: bool}` | Cancels local debounces and waits for High-pri queue + in-flight High. Used when the window is hidden. |
+| `flushAndPoll` | `{}` → `{drained: bool}` | **Flush pending sync** (command, pending-work indicator, Sync status page; `src/ui/flush-pending.ts`): like `flushHighPriority`, but first asks for a `changes.list` poll and waits for that poll to finish, so what it found is drained too. TS saves open editors first; when paused or signed out it only shows a notice saying why. Go: `Engine.FlushAndPoll`. |
 | `setVisible` | `{visible}` → `{}` | Window visibility: while hidden no timer polls run; `true` also asks for a poll. Go: `Engine.SetVisible`. |
 | `requestPoll` | `{reason}` → `{}` | `reason`: `"visible"\|"online"\|"focus"`. Asks the coordinator for a `changes.list` poll and returns at once; Go coalesces bursts and ignores it while paused or `NeedsLogin`. `"visible"` also restarts the poll timer, which stops while hidden. |
 | `pause` / `resume` | `{}` → `GlobalStatusEvent` | Persists `engineState.Paused`; pauses/resumes workers and Full Scan. |
@@ -94,11 +95,16 @@ numeric bounds `NormalizeSettings` enforces, used as the settings controls' min/
 ## 4. Global Conflict Indicator (`src/ui/global-status-bar.ts`)
 
 - **Placement**: Single `addStatusBarItem()` on desktop; mirrored via a ribbon icon when `Platform.isMobile` (mobile hides the status bar).
-- **Two-part layout**:
+- **Three-part layout**:
   - **Engine icon (left)**: shows **paused**, **running**, or **needs login** (Full Scan omitted to keep it clean). Click opens/focuses
     `SyncStatusView` (or Settings login when `NeedsLogin`).
+  - **Pending work (middle; on mobile its own ribbon icon)**: `GlobalStatusEvent.pendingWork`, the number of files with event-driven
+    Drive work pending (edits in the hold-down, deletes awaiting rename matching, queued or running tasks other than Full Scan), shown
+    as a count; also active during the startup catch-up (`catchingUp`). Faint when idle: safe to close Obsidian. While paused the count
+    shows as usual. Click runs **Flush pending sync** (`flushAndPoll`). Rewrite plan P8.4.
   - **Conflict badge (right, hidden when `conflictsTotal === 0`)**: high-contrast pill `⚠ <N>`. Click runs `Reconcile conflicts`.
-- **Freshness**: Driven by `GlobalStatusEvent` (edge-triggered on `Paused`/`NeedsLogin`/`ConflictsTotal` + 1-minute Go heartbeat).
+- **Freshness**: Driven by `GlobalStatusEvent`, which Go re-checks after every coordinator message and pushes when it changed (changes
+  to the pending-work count alone at most every 250 ms), plus the 1-minute Go heartbeat.
 
 ## 5. Workspace Views (`ItemView` in `src/ui/`)
 

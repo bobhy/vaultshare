@@ -292,13 +292,21 @@ conflict.
     `contenteditable: "false"` and `readOnly` at highest precedence (`src/ui/open-file-lock.ts`; real-CodeMirror tests; live typing
     test passes). Follow-up found by the user's manual test: the locked editor loses focus and typing after the lock went nowhere;
     the last release now restores focus to the active view unless the user focused something else (`restoreFocus`, tests).
-- [ ] **P8.4** (added 2026-12-03, before P8.2) **Pending-work indicator**: a part of the global status indicator (status bar on desktop,
+- [x] **P8.4** (added 2026-12-03, before P8.2) **Pending-work indicator**: a part of the global status indicator (status bar on desktop,
   ribbon on mobile) showing how many files have event-driven Drive work pending: edits in the hold-down, deletes awaiting rename
   correlation, queued and in-flight high-priority tasks, and the startup catch-up. Full Scan (bulk) work doesn't count. Inactive at 0:
   safe to close Obsidian. Go counts in the coordinator and pushes the count in `GlobalStatusEvent` (rate-limited). Click: when sync runs,
   save open editors, request a poll, then flush (the flush must also wait for what the poll queues), with a notice if it can't finish;
   when paused or signed out, a notice saying why and nothing else. While paused the count is shown as usual. Replaces the backlog's
   start-up catch-up icon (the Full Scan icon stays in the backlog).
+  - Done 2026-12-03. Go: `coState.pendingWork` (hold-downs, pending deletes, `workQueue.eventPaths`; not `pendingCreates`, which only
+    remembers creates for rename matching), `GlobalStatusEvent.pendingWork`/`catchingUp`, status re-checked after every coordinator
+    message with count-only changes limited to one push per 250 ms, `Engine.FlushAndPoll` (poll-cycle waiters) and the `flushAndPoll` RPC.
+    TS: `src/ui/flush-pending.ts` (one action for the command, the indicator and the Sync status page; no notice on success, the
+    indicator is the confirmation), pending-work part of `GlobalStatusIndicator` (status bar; own ribbon icon on mobile). Tests:
+    `pending_test.go`, `flush-pending.test.ts`; each fix mutation-checked.
+  - Live check found the RPC replies (`pause`, `resume`, `start` …) built their own `GlobalStatusEvent` in `service.go` without the new
+    fields, resetting the count to 0; now one source, `coState.globalStatus` (`Engine.GlobalStatus`), test `TestGlobalStatusMatchesPush`.
 - [x] **P8.5** (added 2026-12-03, before P8.2) **Adaptive polling**: after a `changes.list` that yields actionable changes (another device's
   or an outside app's changes inside the sync root; not this device's echoes), the next timer poll comes after a fixed 5 s (never below
   `minPollSpacing`, 2 s); each empty poll doubles the interval, up to `drivePollActiveMs` while the user edited within 5 minutes and up
@@ -337,9 +345,9 @@ Review findings and ideas outside the current phase's scope.
   - `GetConflictContent` previews a `.md` file with invalid UTF-8 as garbled text instead of treating it as binary (`api.go`).
 - Full Scan performance (re-homed from remediation B2.13, 2026-12-02): skip the marker audit for text files unchanged since the last
   sync; make `Cache.PutFolders` update the path index incrementally instead of rebuilding it on every call.
-- **For Phase 7 (UI)**, added 2026-12-02: toolbar status icons. One shows a Full Scan is in progress (its round-robin cycle hasn't
-  come back to where this session started). Another shows the start-up catch-up is still running: the local changes diff and the
-  `changes.list` drain (the drain gate is closed). Go needs to report both states, for example as fields of `GlobalStatusEvent`.
+- **For Phase 7 (UI)**, added 2026-12-02: toolbar status icon showing a Full Scan is in progress (its round-robin cycle hasn't come
+  back to where this session started); Go needs to report it, for example as a field of `GlobalStatusEvent`. (The start-up catch-up
+  icon first listed here became part of the pending-work indicator, P8.4.)
 - **4b review round done (2026-12-02)**. Decided: absolute drain gate (no interactive exception); every loop start is a session start
   (startup job, drain, then scan); closing the gate abandons the current batch; first Full Scan only after the first drain; automatic
   scans at least `FullScanMinSpacingMin` apart (new setting, default 10, across sessions; **Scan now** doesn't wait); startup catch-up

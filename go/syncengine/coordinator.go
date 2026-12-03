@@ -74,6 +74,8 @@ type coState struct {
 	loginNotified bool
 	lastEmitted   settings.GlobalStatusEvent
 	hasEmitted    bool
+	lastEmitAt    time.Time   // when lastEmitted was pushed
+	statusTimer   *time.Timer // a rate-limited push still to send
 
 	queue *workQueue
 	lease leaseTable
@@ -81,6 +83,10 @@ type coState struct {
 	fileTakers []chan *SyncTask
 	// drainWaiters are FlushHighPriority calls waiting for the High lane to drain.
 	drainWaiters []chan bool
+	// pollWaiters wait for a poll cycle not handed out yet; cycleWaiters for the
+	// one running (FlushAndPoll). Both get true when it ends, false when the
+	// loops stop.
+	pollWaiters, cycleWaiters []chan bool
 
 	batch       *changeBatch
 	nextBatchID uint64
@@ -233,15 +239,21 @@ func (c *coState) run() {
 	heartbeat := time.NewTicker(statusHeartbeatPeriod)
 	defer heartbeat.Stop()
 	for {
-		var pollC, scanC <-chan time.Time
+		var pollC, scanC, statusC <-chan time.Time
 		if c.sys.pollTimer != nil {
 			pollC = c.sys.pollTimer.C
+		}
+		if c.statusTimer != nil {
+			statusC = c.statusTimer.C
 		}
 		if c.scanTimer != nil {
 			scanC = c.scanTimer.C
 		}
 		select {
 		case <-c.co.quit:
+			if c.statusTimer != nil {
+				c.statusTimer.Stop()
+			}
 			c.stopScanTimer()
 			c.sys.stopTimer()
 			c.local.stopAllTimers()
@@ -249,6 +261,7 @@ func (c *coState) run() {
 			return
 		case m := <-c.co.inbox:
 			c.handle(m)
+			c.emitStatus()
 		case <-pollC:
 			c.sys.pollTimer = nil
 			c.sys.pollDue = true
@@ -256,6 +269,9 @@ func (c *coState) run() {
 		case <-scanC:
 			c.scanTimer = nil
 			c.requestAutoScan()
+		case <-statusC:
+			c.statusTimer = nil
+			c.emitStatus()
 		case <-heartbeat.C:
 			if c.h.loopsActive {
 				c.sys.accountCheckDue = true
@@ -592,21 +608,71 @@ func (c *coState) setSyncRootTrashed(trashed bool) {
 	c.notice(fmt.Sprintf(syncRootTrashedNoticeFormat, name))
 }
 
-// emitStatus pushes the global status to TypeScript when it changed.
+// statusMinSpacing limits pushes that change only the pending-work count (it
+// moves with every task during a burst); other changes, the catch-up flag
+// included, go out at once.
+const statusMinSpacing = 250 * time.Millisecond
+
+// emitStatus pushes the global status to TypeScript when it changed. The
+// coordinator calls it after every message.
 func (c *coState) emitStatus() {
 	if c.sink == nil {
 		return
 	}
-	ev := settings.GlobalStatusEvent{
-		Paused:         c.h.paused,
-		NeedsLogin:     c.h.needsLogin,
-		ConflictsTotal: c.cache.ConflictCounts().Total,
-	}
+	ev := c.globalStatus()
 	if c.hasEmitted && c.lastEmitted == ev {
 		return
 	}
-	c.lastEmitted, c.hasEmitted = ev, true
+	if c.hasEmitted && onlyCountChanged(c.lastEmitted, ev) {
+		if c.statusTimer != nil {
+			return // already scheduled; it sends the state current then
+		}
+		if wait := statusMinSpacing - c.now().Sub(c.lastEmitAt); wait > 0 {
+			c.statusTimer = time.NewTimer(wait)
+			return
+		}
+	}
+	if c.statusTimer != nil {
+		c.statusTimer.Stop()
+		c.statusTimer = nil
+	}
+	c.lastEmitted, c.hasEmitted, c.lastEmitAt = ev, true, c.now()
 	c.sink.EmitGlobalStatus(ev)
+}
+
+// globalStatus is the current GlobalStatusEvent: the one source for the push
+// (emitStatus) and for RPC replies (Engine.GlobalStatus).
+func (c *coState) globalStatus() settings.GlobalStatusEvent {
+	return settings.GlobalStatusEvent{
+		Paused:         c.h.paused,
+		NeedsLogin:     c.h.needsLogin,
+		ConflictsTotal: c.cache.ConflictCounts().Total,
+		PendingWork:    c.pendingWork(),
+		CatchingUp:     c.h.loopsActive && c.gateClosed,
+	}
+}
+
+// onlyCountChanged reports whether a and b differ only in PendingWork.
+func onlyCountChanged(a, b settings.GlobalStatusEvent) bool {
+	a.PendingWork = b.PendingWork
+	return a == b
+}
+
+// pendingWork counts the distinct files with event-driven work pending (see
+// settings.GlobalStatusEvent.PendingWork).
+func (c *coState) pendingWork() int {
+	paths := make(map[string]struct{})
+	add := func(p string) { paths[p] = struct{}{} }
+	for p := range c.local.debounces {
+		add(p)
+	}
+	for p := range c.local.pendingDeletes {
+		add(p)
+	}
+	// Not pendingCreates: it only remembers recent creates for rename matching;
+	// the create's own upload is in the hold-down or the queue.
+	c.queue.eventPaths(add)
+	return len(paths)
 }
 
 // System jobs run on the system worker, one at a time: a poll cycle (poll, then
@@ -686,6 +752,8 @@ func (c *coState) setLoops(active bool) {
 			t <- nil
 		}
 		c.fileTakers = nil
+		releaseWaiters(&c.pollWaiters, false)
+		releaseWaiters(&c.cycleWaiters, false)
 		return
 	}
 	// Every loop start is a session start: the startup job, then a drain behind
@@ -696,6 +764,14 @@ func (c *coState) setLoops(active bool) {
 	c.scanAfterDrain = true
 	c.closeGate()
 	c.armPollTimer()
+}
+
+// releaseWaiters answers and forgets every waiter in *ws.
+func releaseWaiters(ws *[]chan bool, ok bool) {
+	for _, w := range *ws {
+		w <- ok
+	}
+	*ws = nil
 }
 
 // activityKind classifies msgActivity.
@@ -814,6 +890,8 @@ func (c *coState) dispatchSystem() {
 	case c.sys.pollDue:
 		kind, c.sys.pollDue = sysPollCycle, false
 		c.lastPollAt = c.now()
+		c.cycleWaiters = append(c.cycleWaiters, c.pollWaiters...)
+		c.pollWaiters = nil
 	case c.sys.accountCheckDue:
 		kind, c.sys.accountCheckDue = sysAccountCheck, false
 	default:
@@ -830,6 +908,7 @@ func (c *coState) systemJobDone(kind systemJobKind) {
 	}
 	switch kind {
 	case sysPollCycle:
+		releaseWaiters(&c.cycleWaiters, true)
 		c.adaptPollStep()
 		c.armPollTimer()
 		// The periodic scan: due when no cycle has completed yet, or the last one

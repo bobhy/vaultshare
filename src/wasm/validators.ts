@@ -81,6 +81,8 @@ export function parseGlobalStatusEvent(value: unknown): GlobalStatusEvent {
 		paused: expectBool(rec, 'paused', 'GlobalStatusEvent'),
 		needsLogin: expectBool(rec, 'needsLogin', 'GlobalStatusEvent'),
 		conflictsTotal: expectNumber(rec, 'conflictsTotal', 'GlobalStatusEvent'),
+		pendingWork: expectNumber(rec, 'pendingWork', 'GlobalStatusEvent'),
+		catchingUp: expectBool(rec, 'catchingUp', 'GlobalStatusEvent'),
 	};
 }
 
