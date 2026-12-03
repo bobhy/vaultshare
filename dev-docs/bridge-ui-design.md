@@ -47,6 +47,7 @@ Runtime validators in `src/wasm/validators.ts` narrow parsed JSON without `any`.
 | `pause` / `resume` | `{}` → `GlobalStatusEvent` | Persists `engineState.Paused`; pauses/resumes workers and Full Scan. |
 | `startFullScan` | `{}` → `{}` | Manually triggers Full Scan walker (`PriorityBulk`). |
 | `getStatusSnapshot` | `{}` → `SyncStatusSnapshot` | O(1) read from Go memory; polled by `SyncStatusView` only while open. |
+| `setOpenPaths` | `{paths, active}` → `{}` | The files open in a view that have been in the active editor, and the active file (`src/ui/open-paths.ts`). Sent after a file's open event, never before, so the engine can tell a real open from a tab switch (sync-engine-design.md §2). |
 | `getLogs` / `setLogStream` | `{minSeverity}` / `{enabled}` | Hydrates ring buffer on `LogView` open; toggles live `logEntry` pushes. |
 | `listConflicts` | `{}` → `ConflictItem[]` | Lists all flagged `markers`, `versions`, and `missing` files. |
 | `getConflictContent` | `{path, source, fileId?}` → `{text?, binary?, mime, size}` | Lazy preview for non-modal `ReconcileView`. |
@@ -77,10 +78,13 @@ Extend `gents` (currently primitive-only) in Milestone 1 to emit recursive struc
      2 s `requestSave` buffer flushes before Go reads (keystrokes during the lock are blocked, not buffered).
 3. Suppress local `modify` echoes during the lock, run `await fn()` (`WriteText`/`WriteBytes`), then restore `EditorView.editable.of(true)` and
    remove overlays in `finally`.
-4. **(multi-client, not implemented yet) Early lock**: step 1 has one exception. When the user opens a file with a known pending Drive
-   change, Go calls `withOpenFileLock` *before* the download completes, and `fn` waits for the download or for `openLockTimeoutMs`
-   (`sync-engine-design.md` §7). The host side is unchanged: it shows the overlay for as long as `fn` runs. The timeout lives in Go,
-   so `fn` always returns and the overlay is always removed, including when the device is offline.
+4. **Early lock**: step 1 has one exception. When the user opens a file whose Drive copy changed, Go calls `withOpenFileLock`
+   *before* the download completes, and `fn` waits for the sync or for `openLockTimeoutMs` (`sync-engine-design.md` §7). The
+   timeout lives in Go, so `fn` always returns and the overlay is always removed. Go's usual late lock then runs *inside* the early
+   one, so `OpenFileLocker` counts holders per path. Every holder locks (and flushes) only the leaves showing the path that aren't
+   locked yet, such as a split opened during the lock; it never saves an already locked leaf again, since that leaf's buffer may be
+   older than a file Go just wrote; and it waits for every flush in progress before running. The last holder to finish restores
+   editability and removes the overlays.
 
 ## 4. Global Conflict Indicator (`src/ui/global-status-bar.ts`)
 

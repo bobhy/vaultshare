@@ -396,6 +396,10 @@ func (e *Engine) fileWorker(ctx context.Context) {
 			return // loops stopped
 		}
 		err := e.executeTask(ctx, task)
+		if errors.Is(err, errGateDeferred) {
+			call(e, func(r chan ack) any { return msgGateDefer{task: task, reply: r} })
+			continue
+		}
 		e.finishJob(ctx, task, err)
 		if err != nil {
 			// A trashed sync folder holds uploads by design; its Notice says so once.
@@ -469,6 +473,9 @@ func (e *Engine) executeTask(ctx context.Context, task *SyncTask) error {
 		e.trashDriveFolderIfEmpty(ctx, task.Path)
 		return nil
 	default:
+		if !task.OpenedAt.IsZero() {
+			return e.resolveOpened(ctx, task)
+		}
 		return e.resolvePath(ctx, task.Path)
 	}
 }

@@ -255,7 +255,7 @@ Configurable timers grouped under an Advanced section in Settings:
 - Periodic Full Scan audit timer.
 - Minimum time between automatic Full Scans (default 10 minutes), counted across sessions, so quitting and reopening Obsidian doesn't
   start a new scan straight away. A scan you start yourself isn't held back.
-- Open file wait limit (proposed): the longest a newly opened file stays locked while a known Drive change for it is fetched
+- Open file wait limit: the longest a newly opened file stays locked while a newer Drive version is fetched
   (default 5 seconds; 0 means never wait).
 
 ### Command: Full Scan
@@ -322,21 +322,23 @@ Sync will then read the content of the file if needed for the sync operation, wr
 user interaction once again.
 Sync will arrange the order of operations to minimize the time that the file is locked out. (e.g, will read any necessary content from Google Drive before locking the file)
 
-#### Opening a file that is known to be out of date (proposed, not implemented yet)
+#### Opening a file that is out of date
 Catching up with Drive at startup and Full Scan both run in the background. Neither delays Obsidian or plugin load, and neither blocks
 the user from working.
 
-The one exception: if the user opens a file and the plugin already knows Drive has a newer version it has not fetched yet, the file
-shows the "Synchronizing..." overlay immediately, before the user can type, and that file jumps to the front of the sync queue.
-The overlay is removed as soon as the file is up to date.
+The one exception: when the user opens a file, the plugin checks it with Drive first. If Drive has a newer version, the file shows the
+"Synchronizing..." overlay before the user can type, while the new version is fetched; the overlay is removed as soon as the file is
+up to date.
 
-The wait is limited by the **Open file wait limit** setting. If the new version has not arrived in that time (slow network, offline),
-the overlay is removed and the user can edit the version they have; when the Drive version does arrive, it is reconciled with their
-edits in the usual way. If the plugin does not yet know about a pending change, the file opens normally.
+The wait is limited by the **Open file wait limit** setting, counted from when the file was opened. If the new version has not arrived
+in that time (slow network), the overlay is removed and the user can edit the version they have; when the Drive version does arrive, it
+is reconciled with their edits in the usual way. Offline, paused, or signed out, the file opens normally. Switching to a tab that is
+already open never shows the overlay, since the user may be in the middle of editing it.
 
 Right after Obsidian starts, the plugin first catches up: it checks local changes made while it was closed and reads what changed in
-Google Drive, and nothing syncs until that is done (the Sync status view shows how long it took). A file opened during a long catch-up
-therefore waits for it; if the wait limit runs out first, the overlay goes away and the newer version is reconciled when it arrives.
+Google Drive, and nothing else syncs until that is done (the Sync status view shows how long it took). A file the user opens during
+the catch-up is synced at once anyway, if the plugin has synced it before and it is still in the same place in Drive. Otherwise (a new
+file, or one renamed or moved in Drive meanwhile) it waits for the catch-up.
 
 ## Multiple devices (proposed, not implemented yet)
 

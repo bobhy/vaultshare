@@ -234,11 +234,17 @@ conflict.
 
 ## Phase 6: Open File With a Known Pending Change (`go/syncengine`, `go/cmd/plugin`)
 
-- [ ] **P6.1** Early lock when `OnLocalOpen` finds the path in `pendingRemote`: download starts first, the locked section waits for the
+- [x] **P6.1** Early lock when `OnLocalOpen` finds the path in `pendingRemote`: download starts first, the locked section waits for the
   download or `OpenLockTimeoutMs`.
-- [ ] **P6.2** Release at the timeout, or at once when offline, paused or `NeedsLogin`, leaving the file untouched; the later write
+  - Changed by decision (2026-12-02): the trigger is the open task's fresh metadata check (head ≠ synced revision), not
+    `pendingRemote`, and the opened file may run before the drain gate opens, with the guards in `sync-engine-design.md` §7 (Pull
+    Before Push). The TypeScript lock counts nested holders (`open-file-lock.ts`).
+- [x] **P6.2** Release at the timeout, or at once when offline, paused or `NeedsLogin`, leaving the file untouched; the later write
   takes the normal late lock and merges edits typed in between.
-- [ ] **P6.3** No early lock for a file that is already open, or when the change is not yet known.
+  - Offline, paused or `NeedsLogin`: the task isn't dispatched at all, so nothing locks. The limit counts from the open event.
+- [x] **P6.3** No early lock for a file that is already open, or when the change is not yet known.
+  - "Already open" is the path being in `openPaths` at the open event; until P7.1/P7.2 send `openPaths`, every open counts as new.
+    "Not yet known" no longer applies: the fresh check finds the change.
 
 **Exit**: the open-lock lines of the test list in `sync-engine-design.md` §6.
 
@@ -246,8 +252,14 @@ conflict.
 
 - [ ] **P7.1** RPCs `requestPoll`, `setOpenPaths` and `setVisible` in `service.go`, `src/wasm/bridge.ts` and `validators.ts`, with bridge
   tests. The Go side exists (`Engine.RequestPoll`, `SetOpenPaths`, `SetVisible`; 4b).
+  - `setOpenPaths` done in Phase 6 (review finding 3, 2026-12-02): `service.go`, `bridge.ts`, generated `SetOpenPathsRequest`;
+    no validator (it returns nothing). `requestPoll` and `setVisible` remain.
 - [ ] **P7.2** `src/main.ts`: register visible/hidden (`setVisible`), `online` and `active-leaf-change` triggers and `layout-change` → `setOpenPaths`, all
   through `this.register*`.
+  - `layout-change` and `file-open` → `setOpenPaths` done in Phase 6 (`src/ui/open-paths.ts`, `OpenPathsTracker`). The order
+    question is settled by design: the list holds only files already seen by `file-open`, and the open event is awaited before the
+    list is sent. Still to confirm in a live vault: `file-open` fires on a tab switch (the case the list exists for).
+    `setVisible`, `online` and `active-leaf-change` remain.
 - [ ] **P7.3** Settings: **Open file wait limit** and **Minimum time between Full Scans** (`fullScanMinSpacingMin`) under Advanced,
   in both the declarative definitions and the `display()` fallback.
 - [ ] **P7.4** For the conflict kinds and choices P5.8 adds: `ConflictItem`, `ReconcileView` and the status counts.
@@ -296,10 +308,12 @@ Review findings and ideas outside the current phase's scope.
   duration on the Sync status page. Fixed: findings 4–11, 13–17 and the nits (regression tests in `review4b_test.go`,
   `scanspacing_test.go`, `drivefeed_test.go`, `fullscan_cycle_test.go`). Not tested directly: finding 11 (a cancelled retry is
   re-armed). The design, spec and bridge docs are updated.
-- **Revisit later (added 2026-12-02)**: let an opened file bypass the drain gate again. The gate is absolute for now, so a file opened
-  during a long first drain waits for it (and, past the **Open file wait limit**, the user edits the stale version and the change is
-  merged later). The dropped exception let an interactive task on a known Drive ID run while the gate was closed. If it comes back,
-  it needs the three guards discussed on 2026-12-02: only after the startup job has confirmed the account; not while a queued rename
-  or folder action touches the path; and "known" means the DB record (or the feed entry) has the Drive ID, not a Full Scan entry. It
-  also needs the open file resolved by Drive ID rather than by path, so a folder rename later in the same drain can't make it look
-  missing. Decide after the Phase 8 two-device check shows how long first drains really take.
+- ~~Revisit later: let an opened file bypass the drain gate again.~~ Done in Phase 6 (2026-12-02), with the guards listed there.
+- **Incomplete Wasm teardown on unload (found 2026-12-02, Phase 6 live check; pre-existing, not caused by Phase 6)**: about 5 s
+  after a plugin reload, the old instance throws `Uncaught Error: Go program has already exited` (stack in `wasm_exec.js`'s
+  `scheduleTimeoutEvent` callback). Cause: `bridge.unload()` shuts the Go program down, but the Go runtime's pending timers (poll
+  timer, heartbeat, retry backoff) are JavaScript `setTimeout`s that stay armed; the first to fire calls `_resume()` on the exited
+  program. Harmless in practice, but `onunload()` doesn't tear Wasm down completely (CLAUDE.md, Lifecycle). Rejected for now
+  (decided 2026-12-02): clearing `wasm_exec.js`'s private `_scheduledTimeouts` map in `unload()`, because it depends on Go's
+  internals. To consider more deeply later: stopping every Go timer before the program exits, or another supported way to
+  end the instance with nothing scheduled. Reproduce with the `obsidian-dev-loop` skill: reload the plugin, wait 5 s, `dev:errors`.

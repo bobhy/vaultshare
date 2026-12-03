@@ -39,6 +39,9 @@ type fakeVault struct {
 	// clockMs, when set, stamps writes instead of nowMs, so a harness can keep
 	// vault mtimes and engine time on one clock.
 	clockMs func() int64
+	// onLock, when set, is called as WithOpenFileLock is entered (enter=true)
+	// and left (enter=false).
+	onLock func(relPath string, enter bool)
 }
 
 func newFakeVault() *fakeVault {
@@ -191,7 +194,11 @@ func (v *fakeVault) ExistsInTrash(_ context.Context, relPath string, size int64)
 	return false, nil
 }
 
-func (v *fakeVault) WithOpenFileLock(ctx context.Context, _ string, fn func(context.Context) error) error {
+func (v *fakeVault) WithOpenFileLock(ctx context.Context, relPath string, fn func(context.Context) error) error {
+	if v.onLock != nil {
+		v.onLock(relPath, true)
+		defer v.onLock(relPath, false)
+	}
 	return fn(ctx)
 }
 

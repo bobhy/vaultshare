@@ -25,12 +25,28 @@ interface LockedLeafHandle {
 	view: TextFileView;
 }
 
+/** The leaves locked for one path, their flushes, and how many callers hold the lock. */
+interface HeldLock {
+	count: number;
+	handles: LockedLeafHandle[];
+	/** One settled-safe promise per locked leaf's flush (`view.save()`). */
+	flushes: Promise<void>[];
+}
+
 /**
  * Acquires an editor read-only lock, visual overlay, and flush-save across all
  * split-pane leaves displaying `path` before executing a Go Wasm write callback.
+ *
+ * Locks on one path nest: Go may hold an early lock while a file opens and take
+ * its usual late lock inside it. Each holder locks and flushes only the leaves
+ * not locked yet (a leaf opened meanwhile), never re-saves a locked leaf (its
+ * buffer may be older than a file Go just wrote), and waits for every flush in
+ * progress. The leaves stay read-only, with one overlay each, until the last
+ * holder releases.
  */
 export class OpenFileLocker {
 	private readonly app: App;
+	private readonly held = new Map<string, HeldLock>();
 
 	/** Creates an `OpenFileLocker` bound to the Obsidian workspace. */
 	constructor(app: App) {
@@ -39,13 +55,42 @@ export class OpenFileLocker {
 
 	/**
 	 * Locks every open leaf matching `path` (if any), flushes Obsidian's 2 s save
-	 * buffer before `fn()` executes, and restores editability in `finally`.
+	 * buffer before `fn()` executes, and restores editability once the last
+	 * holder of the lock on `path` is done.
 	 */
 	async withLock(path: string, fn: () => Promise<void>): Promise<void> {
+		let lock = this.held.get(path);
+		if (!lock) {
+			lock = { count: 0, handles: [], flushes: [] };
+			this.held.set(path, lock);
+		}
+		lock.count++;
+		try {
+			const fresh = this.lockLeaves(path, lock.handles);
+			lock.handles.push(...fresh);
+			const mine = fresh.map((handle) => handle.view.save());
+			const earlier = lock.flushes;
+			lock.flushes = [...earlier, ...mine.map((flush) => flush.catch(() => undefined))];
+			await Promise.all([...earlier, ...mine]);
+			await fn();
+		} finally {
+			this.release(path);
+		}
+	}
+
+	/**
+	 * Makes every leaf showing `path` that isn't in `locked` read-only, covers it
+	 * with the overlay, and returns the new handles.
+	 */
+	private lockLeaves(path: string, locked: LockedLeafHandle[]): LockedLeafHandle[] {
 		const handles: LockedLeafHandle[] = [];
 		this.app.workspace.iterateAllLeaves((leaf) => {
 			const view = leaf.view;
-			if (view instanceof TextFileView && view.file?.path === path) {
+			if (
+				view instanceof TextFileView &&
+				view.file?.path === path &&
+				!locked.some((handle) => handle.view === view)
+			) {
 				const cm = getEditorViewFromTextFileView(view);
 				if (cm) {
 					cm.dispatch({
@@ -56,24 +101,25 @@ export class OpenFileLocker {
 				handles.push({ cm, overlayEl, view });
 			}
 		});
+		return handles;
+	}
 
-		if (handles.length === 0) {
-			await fn();
+	/** Drops one holder of the lock on `path`; the last one unlocks the leaves. */
+	private release(path: string): void {
+		const lock = this.held.get(path);
+		if (!lock) {
 			return;
 		}
-
-		try {
-			for (const handle of handles) {
-				await handle.view.save();
-			}
-			await fn();
-		} finally {
-			for (const handle of handles) {
-				handle.overlayEl.remove();
-				handle.cm?.dispatch({
-					effects: lockCompartment.reconfigure(EditorView.editable.of(true)),
-				});
-			}
+		lock.count--;
+		if (lock.count > 0) {
+			return;
+		}
+		this.held.delete(path);
+		for (const handle of lock.handles) {
+			handle.overlayEl.remove();
+			handle.cm?.dispatch({
+				effects: lockCompartment.reconfigure(EditorView.editable.of(true)),
+			});
 		}
 	}
 }

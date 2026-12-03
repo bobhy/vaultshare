@@ -17,6 +17,7 @@ import type {
 	LogEntry,
 	PluginSettings,
 	ResolveVersionConflictRequest,
+	SetOpenPathsRequest,
 	SyncStatusSnapshot,
 	VaultEventPayload,
 } from '../settings.generated';
@@ -127,6 +128,16 @@ export class GoWasmBridge {
 	/** Hydrates buffered logs from Go filtered by optional minimum severity. */
 	async getLogs(minSeverity?: string): Promise<LogEntry[]> {
 		return parseLogEntries(await this.invoke('getLogs', { minSeverity }));
+	}
+
+	/**
+	 * Reports the files open in a view that have been in the active editor, and
+	 * the active file (`''` if none). Send it only after the open event of a
+	 * newly opened file, so the engine doesn't take that open for a tab switch.
+	 */
+	async setOpenPaths(paths: string[], active: string): Promise<void> {
+		const req: SetOpenPathsRequest = { paths, active };
+		await this.invoke('setOpenPaths', req);
 	}
 
 	/** Toggles live `logEntry` pushes while `LogView` is open or closed. */

@@ -110,6 +110,12 @@ type coState struct {
 	// rootTrashHeld holds paths whose task stopped because the Drive sync folder
 	// is in the Drive trash; they are queued again when it is restored.
 	rootTrashHeld map[string]bool
+	// gateDeferred holds opened paths whose task found it unsafe to run before the
+	// drain (§7, Open file); they wait for the gate like any other task.
+	gateDeferred map[string]bool
+	// startupPending is true from a session start until its startup job (account
+	// check, sync root) ends; no opened file bypasses the gate before that.
+	startupPending bool
 
 	// Poll cadence inputs (dev-docs/sync-engine-design.md §2, Cadence).
 	hidden       bool      // window hidden: no timer polls
@@ -142,6 +148,7 @@ func newCoordinatorState(e *Engine) *coState {
 		openPaths:     make(map[string]bool),
 		retries:       make(map[string]*retryEntry),
 		rootTrashHeld: make(map[string]bool),
+		gateDeferred:  make(map[string]bool),
 		local:         newLocalState(),
 	}
 	c.queue.busy = c.pathUnavailable
@@ -473,6 +480,7 @@ func (c *coState) closeGate() {
 		return
 	}
 	c.gateClosed = true
+	clear(c.gateDeferred)
 	c.batch = nil
 	if !c.h.offline {
 		c.sys.pollDue = true
@@ -487,6 +495,7 @@ func (c *coState) openGate() {
 		return
 	}
 	c.gateClosed = false
+	clear(c.gateDeferred)
 	c.metrics.FinishCatchUp(c.now())
 	if c.scanAfterDrain {
 		c.scanAfterDrain = false
@@ -679,6 +688,7 @@ func (c *coState) setLoops(active bool) {
 	// the closed gate, then (spacing allowing) a Full Scan.
 	c.gateEnabled = true
 	c.sys.startupDue = true
+	c.startupPending = true
 	c.scanAfterDrain = true
 	c.closeGate()
 	c.armPollTimer()
@@ -796,6 +806,12 @@ func (c *coState) systemJobDone(kind systemJobKind) {
 		}
 	case sysStartup:
 		c.sys.pollDue = true // pull before push
+		// A startup job left over from a previous session can end after a new
+		// session started; that session's own startup job is then still due.
+		if !c.sys.startupDue {
+			c.startupPending = false
+			c.dispatch() // an opened file may now bypass the gate
+		}
 	}
 	c.emitStatus()
 	c.dispatchSystem()

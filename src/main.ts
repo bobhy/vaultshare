@@ -20,6 +20,7 @@ import {
 import { GlobalStatusIndicator } from './ui/global-status-bar';
 import { LogView, VIEW_TYPE_LOG_VIEW } from './ui/log-view';
 import { OpenFileLocker, openFileLockExtension } from './ui/open-file-lock';
+import { OpenPathsTracker } from './ui/open-paths';
 import { ReconcileView, VIEW_TYPE_RECONCILE } from './ui/reconcile-view';
 import { SyncStatusView, VIEW_TYPE_SYNC_STATUS } from './ui/sync-status-view';
 import { GoWasmBridge } from './wasm/bridge';
@@ -41,6 +42,7 @@ export default class VaultSharePlugin extends Plugin {
 	private markerNavigator!: ConflictMarkerNavigator;
 	private dormant = false;
 	private engineStarted = false;
+	private openPaths: OpenPathsTracker | null = null;
 
 	/** Checks V1 mutual exclusion, loads settings, and defers Wasm init until layout ready. */
 	async onload(): Promise<void> {
@@ -116,6 +118,7 @@ export default class VaultSharePlugin extends Plugin {
 	/** Shuts down the Go WebAssembly runtime when the plugin is unloaded. */
 	onunload(): void {
 		this.engineStarted = false;
+		this.openPaths = null;
 		this.wasmBridge?.unload();
 		this.wasmBridge = null;
 	}
@@ -349,6 +352,8 @@ export default class VaultSharePlugin extends Plugin {
 			this.engineStarted = true;
 			this.applyGlobalStatus(status);
 			this.registerVaultWatchers();
+			this.openPaths = null; // a fresh engine knows no open files yet
+			this.reportOpenPaths();
 		} catch (err: unknown) {
 			const msg = err instanceof Error ? err.message : String(err);
 			console.error('VaultShare Wasm startup failed:', err);
@@ -379,12 +384,49 @@ export default class VaultSharePlugin extends Plugin {
 		);
 		this.registerEvent(
 			this.app.workspace.on('file-open', (file) => {
-				if (!file) {
-					return;
+				if (file) {
+					void this.forwardOpen(file);
 				}
-				this.forwardAbstractFileEvent('open', file);
 			}),
 		);
+		this.registerEvent(
+			this.app.workspace.on('layout-change', () => {
+				this.reportOpenPaths();
+			}),
+		);
+	}
+
+	/**
+	 * Sends the open event, then the open-file list: in that order, so the engine
+	 * doesn't take a newly opened file for a tab switch.
+	 */
+	private async forwardOpen(file: TFile): Promise<void> {
+		const bridge = this.wasmBridge;
+		if (!bridge || this.dormant) {
+			return;
+		}
+		try {
+			await bridge.onVaultEvent(vaultEventPayload('open', file));
+			await this.openPathsTracker(bridge).opened(file.path);
+		} catch (err: unknown) {
+			console.error(`VaultShare failed to forward open for ${file.path}:`, err);
+		}
+	}
+
+	/** Reports the open-file list to the engine (it skips unchanged lists). */
+	private reportOpenPaths(): void {
+		const bridge = this.wasmBridge;
+		if (!bridge || this.dormant) {
+			return;
+		}
+		void this.openPathsTracker(bridge).report().catch((err: unknown) => {
+			console.error('VaultShare failed to report open files:', err);
+		});
+	}
+
+	private openPathsTracker(bridge: GoWasmBridge): OpenPathsTracker {
+		this.openPaths ??= new OpenPathsTracker(this.app, (paths, active) => bridge.setOpenPaths(paths, active));
+		return this.openPaths;
 	}
 
 	private forwardAbstractFileEvent(
@@ -395,18 +437,7 @@ export default class VaultSharePlugin extends Plugin {
 		if (!this.wasmBridge || this.dormant) {
 			return;
 		}
-		const isFolder = file instanceof TFolder;
-		const payload: VaultEventPayload = {
-			kind,
-			path: file.path,
-			oldPath,
-			isFolder,
-		};
-		if (file instanceof TFile) {
-			payload.size = file.stat.size;
-			payload.mtimeMs = file.stat.mtime;
-		}
-		void this.wasmBridge.onVaultEvent(payload).catch((err: unknown) => {
+		void this.wasmBridge.onVaultEvent(vaultEventPayload(kind, file, oldPath)).catch((err: unknown) => {
 			console.error(`VaultShare failed to forward ${kind} for ${file.path}:`, err);
 		});
 	}
@@ -430,4 +461,23 @@ export default class VaultSharePlugin extends Plugin {
 			new Notice(`Google Drive login failed: ${msg}`, 0);
 		}
 	}
+}
+
+/** Builds the payload of a vault event for `file`. */
+function vaultEventPayload(
+	kind: VaultEventPayload['kind'],
+	file: TAbstractFile,
+	oldPath?: string,
+): VaultEventPayload {
+	const payload: VaultEventPayload = {
+		kind,
+		path: file.path,
+		oldPath,
+		isFolder: file instanceof TFolder,
+	};
+	if (file instanceof TFile) {
+		payload.size = file.stat.size;
+		payload.mtimeMs = file.stat.mtime;
+	}
+	return payload;
 }

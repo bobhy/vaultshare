@@ -58,6 +58,10 @@ var rootTypes = []tsRootSpec{
 		typ: reflect.TypeFor[settings.SetLogStreamRequest](),
 	},
 	{
+		doc: "Payload reporting the files open in a view and the active one.",
+		typ: reflect.TypeFor[settings.SetOpenPathsRequest](),
+	},
+	{
 		doc: "Optional filter for hydrating LogView from Go's ring buffer.",
 		typ: reflect.TypeFor[settings.GetLogsRequest](),
 	},

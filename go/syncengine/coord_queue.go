@@ -171,6 +171,12 @@ type (
 		err   error
 		reply chan string
 	}
+	// msgGateDefer sends back an opened task that found it unsafe to run before
+	// the drain gate opens.
+	msgGateDefer struct {
+		task  *SyncTask
+		reply chan ack
+	}
 	msgAcquireLease struct {
 		paths []string
 		reply chan leaseTicket
@@ -248,6 +254,11 @@ func (c *coState) handleQueue(m any) bool {
 			c.queueRemote(m.path, m.pri, m.source, m.at, m.batchID)
 		} else {
 			c.queue.Enqueue(m.path, m.pri, m.source, m.at, m.batchID)
+			// An open of a file already shown in a view is a tab switch: the user
+			// may be mid-edit, so it gets no early lock and no gate bypass.
+			if m.source == sourceOpen && !c.openPaths[m.path] {
+				c.queue.MarkOpened(m.path, m.at)
+			}
 		}
 		c.dispatch()
 		m.reply <- ack{}
@@ -268,6 +279,20 @@ func (c *coState) handleQueue(m any) bool {
 		c.dispatch()
 	case msgJobDone:
 		m.reply <- c.jobDone(m.task, m.err)
+	case msgGateDefer:
+		// The opened task didn't run: back in the queue, unchanged in its batch,
+		// to run when the gate opens.
+		// The mark only matters while the gate is closed; one set after it opened
+		// would block this file's bypass in a later session.
+		c.queue.FinishTask(m.task)
+		c.lease.release(m.task.lease)
+		if c.gateClosed {
+			c.gateDeferred[m.task.Path] = true
+		}
+		c.queue.Requeue(m.task)
+		c.afterRelease() // grants lease waiters (a drain may wait on this path), dispatches
+		c.emitStatus()
+		m.reply <- ack{}
 	case msgAcquireLease:
 		c.lease.next++
 		t := leaseTicket{id: c.lease.next}
@@ -434,7 +459,13 @@ func (c *coState) popJob(ignoreHolds bool) *SyncTask {
 	case c.h.blocked() && !ignoreHolds:
 		return nil
 	case c.gateClosed && !ignoreHolds:
-		return nil // pull before push: nothing runs until the drain
+		// Pull before push: nothing runs until the drain, except a file the user
+		// just opened, once the startup job has confirmed the account; the task
+		// checks for itself that it is safe (§7, Open file).
+		if c.startupPending {
+			return nil
+		}
+		task, ok = c.queue.PopOpenBypass(func(p string) bool { return c.gateDeferred[p] })
 	default:
 		task, ok = c.queue.PopNext(false)
 	}

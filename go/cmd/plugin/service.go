@@ -188,6 +188,14 @@ func (s *syncService) invoke(method, payload string) (any, error) {
 		}
 		return struct{}{}, nil
 
+	case "setOpenPaths":
+		var req settings.SetOpenPathsRequest
+		if err := json.Unmarshal([]byte(payload), &req); err != nil {
+			return nil, err
+		}
+		eng.SetOpenPaths(req.Paths, req.Active)
+		return struct{}{}, nil
+
 	case "flushHighPriority":
 		flushCtx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
 		defer cancel()

@@ -14,13 +14,16 @@ import (
 )
 
 // TestDrainGateHoldsEverythingUntilDrain covers rewrite plan P4.7 with the
-// absolute gate (decided 2026-12-02): after Resume nothing runs, not even an
-// opened file's task, until a drain has been applied; then everything does.
+// absolute gate (decided 2026-12-02) and its one exception (Phase 6): after
+// Resume nothing runs until a drain has been applied, except a file the user
+// opens whose Drive copy is still where the cache says. An opened file that
+// isn't synced yet waits for the gate like everything else.
 func TestDrainGateHoldsEverythingUntilDrain(t *testing.T) {
 	ctx := context.Background()
 	h := newHarness(t, "B")
 	b := h.Device("B")
 	h.Edit(b, "known.md", "v1\n")
+	h.Edit(b, "other.md", "o1\n")
 	h.Settle()
 
 	if err := b.eng.Pause(ctx); err != nil {
@@ -30,6 +33,7 @@ func TestDrainGateHoldsEverythingUntilDrain(t *testing.T) {
 		t.Fatalf("Resume: %v", err)
 	}
 	h.Edit(b, "known.md", "v2\n")
+	h.Edit(b, "other.md", "o2\n") // edited, not opened: waits
 	h.Edit(b, "new.md", "fresh\n")
 	b.eng.FlushDebounces()
 	for _, p := range []string{"known.md", "new.md"} {
@@ -37,18 +41,35 @@ func TestDrainGateHoldsEverythingUntilDrain(t *testing.T) {
 			t.Fatalf("open %s: %v", p, err)
 		}
 	}
-	if task := b.eng.tryTakeJob(); task != nil {
-		t.Fatalf("gate closed: %s (%v) ran before the drain", task.Path, task.Priority)
+	ran := map[string]bool{}
+	for task := b.eng.tryTakeJob(); task != nil; task = b.eng.tryTakeJob() {
+		if !task.gateBypass {
+			t.Fatalf("gate closed: %s (%v) ran before the drain without bypass", task.Path, task.Priority)
+		}
+		err := b.eng.executeTask(ctx, task)
+		if errors.Is(err, errGateDeferred) {
+			call(b.eng, func(r chan ack) any { return msgGateDefer{task: task, reply: r} })
+			continue
+		}
+		b.eng.finishJob(ctx, task, err)
+		ran[task.Path] = true
 	}
-	if files, _ := h.drive.LiveTree(); files["known.md"] != "v1\n" {
-		t.Fatalf("known.md was uploaded while the gate was closed")
+	if !ran["known.md"] || ran["new.md"] || ran["other.md"] {
+		t.Fatalf("before the drain, ran %v; want only the opened, synced known.md", ran)
 	}
-	if files, _ := h.drive.LiveTree(); func() bool { _, ok := files["new.md"]; return ok }() {
+	files, _ := h.drive.LiveTree()
+	if files["known.md"] != "v2\n" {
+		t.Fatalf("the opened known.md wasn't synced before the drain: %q", files["known.md"])
+	}
+	if _, ok := files["new.md"]; ok {
 		t.Fatalf("new.md was created while the gate was closed")
+	}
+	if files["other.md"] != "o1\n" {
+		t.Fatalf("other.md was uploaded while the gate was closed")
 	}
 
 	h.Step(b) // the drain opens the gate; everything runs
-	h.AssertConverged("v2", "fresh")
+	h.AssertConverged("v2", "o2", "fresh")
 }
 
 // TestStartReturnsBeforeDriveCalls covers P4.8: with loops, Start returns while

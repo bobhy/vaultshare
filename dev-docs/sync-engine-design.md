@@ -132,11 +132,13 @@ type EventSink interface {
 
 ### Local Vault Events (`src/main.ts` → Go)
 - **`OnLocalOpen(path)`** (`workspace.on('file-open')`): **never debounced**; enqueues immediately at `PriorityInteractive` and asks for a
-  poll. **(multi-client)** It will also lock the file at once if a Drive change for it is already known (§7, Open file with a known
-  pending change; rewrite plan Phase 6).
-- **`SetOpenPaths(paths, active)`**: the paths open in a view and the active one, pushed by TypeScript at start and on each
-  `layout-change` (bridge wiring: rewrite plan Phase 7). The coordinator keeps them as `openPaths`, so "is this file open?" costs no call
-  into JS; a change of active file asks for a poll.
+  poll. The task may run before the drain gate opens, and locks the file at once if its Drive copy changed (§7, Open File With a
+  Known Pending Change). An open of a file already in `openPaths` is a tab switch and gets neither.
+- **`SetOpenPaths(paths, active)`**: the files open in a view and the active one, pushed by TypeScript (`src/ui/open-paths.ts`)
+  at engine start, on each `layout-change`, and after each `file-open`. The list holds only files that have been in the active editor
+  since their view opened, and a `file-open` sends its open event (awaited: `OnVaultEvent` returns once the event is processed) before
+  the updated list, so a newly opened file is never mistaken for a tab switch, whatever order Obsidian fires the two events in. The
+  coordinator keeps the list as `openPaths`, so "is this file open?" costs no call into JS; a change of active file asks for a poll.
 - **`OnLocalRename(oldPath, newPath)`** (`vault.on('rename')`): authoritative in-Obsidian rename (for `TFolder`, walks all tracked descendant paths
   in `Cache`). Suppresses follow-up echo, mirrors via `DrivePort.MoveRenameFile` + `Cache.MigrateFilePath` (preserving `LastSyncedRevisionID`),
   or falls back to conflict check if missing on Drive. Remote renames mirror locally via `VaultPort.Rename` (`vault.rename`, no link rewrites).
@@ -446,11 +448,12 @@ and which wait for the user is decided per entry in §8; the rules below are the
   same path).
 - Symmetric external rename correlation (`Delete→Create` and `Create→Delete`), in-app `OnLocalRename`, and startup offline rename diff.
 - Open-file lock ordering (verify `DownloadFile` / `DownloadRevision` complete *before* `WithOpenFileLock` enters).
-- **(multi-client)** Open with a known pending change: the lock is entered before the download finishes; it is released at
-  `OpenLockTimeoutMs` with the file untouched, and the late write then merges edits typed after the release; `0` never locks early; an
-  open with no known change never locks before its write.
+- Open with a changed Drive copy (`openlock_test.go`): the lock is entered before the download finishes; it is released at
+  `OpenLockTimeoutMs` with the file untouched, and the edits typed after the release are merged; `0`, an unchanged Drive copy, or a tab
+  switch (path in `openPaths`) never locks before the download; before the drain, an opened file runs only if its Drive copy is in
+  place (renamed, moved, trashed or purged: sent back), and only after the startup job with no action queued or running.
 - Interactive lane, gate and start (`interactive_test.go`, `gate_test.go`, `drivefeed_test.go`, `cadence_test.go`): `PriorityInteractive`
-  preempts `PriorityHigh`, active file first; nothing runs while the drain gate is closed; `pendingRemote` is filled per page and by
+  preempts `PriorityHigh`, active file first; nothing but an opened file runs while the drain gate is closed; `pendingRemote` is filled per page and by
   Full Scan, and cleared on a task's success; `start` returns before the first `changes.list` call; the poll cadence on a virtual clock;
   a failing path doesn't hold back the token; the first scan waits for the drain and scans are spaced (`scanspacing_test.go`); the
   review-round regressions (`review4b_test.go`).
@@ -501,9 +504,14 @@ Written in the same request as the change they describe. Keys are short because 
 - **Drain gate**: at every session start, login, **Resume sync** and after going offline, workers stay parked until one full
   `changes.list` drain from the persisted token has been ingested. Reason: folder renames, moves and trashes made by other clients must
   reach the `folders` cache before any path-based task runs, or a queued upload would re-create a file at its old path.
-  - **The gate is absolute** (decided 2026-12-02): no task runs while it is closed, not even the opened file's. An earlier design let an
-    interactive task on a file with a known Drive ID through; that exception caused several races (a task during the startup account
-    check, overtaking a queued rename) and was dropped. The cost: during a long first drain an opened file waits for the drain.
+  - **One exception, the opened file** (decided 2026-12-02 in Phase 6, replacing the absolute gate of Phase 4b): a task queued by
+    `OnLocalOpen` may be dispatched while the gate is closed (`gateBypass`), with the guards an earlier version lacked:
+    - only after the session's startup job has ended (the account is confirmed; holds still block everything);
+    - not while any rename or folder action is queued or running;
+    - only for a file whose record has a synced baseline (a known Drive ID); the task fetches that file's metadata by ID and runs only
+      if it is live with the cached name and parent folder ID. A folder renamed or moved later in the drain keeps its ID, so the
+      file still resolves; a file renamed, moved, trashed or purged on Drive is sent back (`errGateDeferred`) unchanged in its
+      batch, and waits for the gate (`gateDeferred`, cleared when the gate opens). New and untracked files always wait.
   - Lifting a hold (Resume, login) closes the gate in the same coordinator step, so no queued upload runs before the drain. Closing the
     gate abandons the current change batch (its token is never committed; the next drain re-reads from the saved token). Going offline
     closes it without asking for a poll; the next successful poll reopens it.
@@ -523,22 +531,20 @@ Written in the same request as the change they describe. Keys are short because 
 The feed drain and Full Scan run in the background and never hold the user. The one case where the user is made to wait is opening a
 file the engine already knows is out of date:
 
-- **Lock early**: when `OnLocalOpen(path)` finds `path` in `pendingRemote`, the task takes the open-file lock *before* downloading, so
-  the **Synchronizing...** overlay is up before the user can type. Everywhere else the lock is taken late, around the local write only.
-  - The download starts first, in a child goroutine. Inside `WithOpenFileLock`, the task waits for the download or for the timeout,
-    whichever comes first. If the download wins, it writes the file and releases. The existing API is enough; no new lock primitive.
-- **Bounded wait**: `PluginSettings.OpenLockTimeoutMs` (default 5000; `0` turns early locking off; clamped to 60000). At the timeout,
-  or at once when the engine is offline, paused or `NeedsLogin`, the lock is released with the file unchanged. The task keeps running:
-  when the content arrives it takes the normal late lock, and the existing `localSnapshot` re-check sends anything the user typed
-  meanwhile to the merge path (C1) instead of overwriting it.
-- **Only on the open event**: a change that arrives for a file that is already open does not lock early, because the user may be
-  mid-edit. It is still promoted to `PriorityInteractive`, and locks late as today.
-- **Only when already known**: if the file's change has not been ingested yet, the file opens unlocked. The open task's own fresh
-  check of that file (§4, Phase 1) still finds the change and locks late. Tabs restored at startup are in this case until the drain
-  reaches their entries.
-- **Priority while waiting**: the task is in `PriorityInteractive`, so it is the first to run once the drain gate opens. During a long
-  first drain that can be after the **Open file wait limit**: the overlay is then removed with the file unchanged, and the Drive version,
-  when it arrives, is reconciled with any edits as usual (C1).
+- **Lock early on a fresh check** (`openlock.go`): the opened file's task (`SyncTask.OpenedAt` set) fetches the file's Drive metadata
+  by ID before anything else. If the head isn't the synced revision, it resolves the file in a child goroutine while holding the
+  open-file lock, so the **Synchronizing...** overlay is up before the user can type. Everywhere else the lock is taken late, around
+  the local write only. The resolver's own late lock nests inside the early one; the TypeScript lock counts holders per path.
+  - This replaced the earlier trigger (the path already in `pendingRemote`): the fresh check also covers changes the feed hasn't
+    reached yet, such as tabs restored at startup.
+- **Bounded wait**: `PluginSettings.OpenLockTimeoutMs` (default 5000; `0` turns early locking off; clamped to 60000), counted from the
+  open event. The lock is released when the resolve ends or at that deadline, with the file unchanged. The resolve keeps running: when
+  the content arrives it takes the normal late lock, and the `localSnapshot` re-check sends anything the user typed meanwhile to the
+  merge path (C1) instead of overwriting it. Offline, paused or `NeedsLogin`, the task isn't dispatched, so nothing locks.
+- **Only on a real open**: a change for a file already in `openPaths` (a tab switch, or a change arriving while the file is shown)
+  doesn't lock early, because the user may be mid-edit. It is still in `PriorityInteractive`, and locks late as usual.
+- **Before the drain**: the open task may run while the drain gate is closed (§7, Pull Before Push, the opened-file exception). If it
+  is sent back to wait for the gate, the wait limit keeps counting from the open, so after a long drain it locks late.
 
 ### Lost-Write Detection (No Conditional Write)
 

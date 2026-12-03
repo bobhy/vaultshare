@@ -344,6 +344,14 @@ type SetLogStreamRequest struct {
 	Enabled bool `json:"enabled"`
 }
 
+// SetOpenPathsRequest reports the files open in a view that the user has already
+// had in the active editor, and the active file ("" if none). An open event for a
+// path in this list is a tab switch: no early lock, no drain-gate bypass.
+type SetOpenPathsRequest struct {
+	Paths  []string `json:"paths"`
+	Active string   `json:"active"`
+}
+
 // GetLogsRequest optionally filters the returned ring-buffer entries by severity.
 type GetLogsRequest struct {
 	MinSeverity string `json:"minSeverity,omitempty"`
