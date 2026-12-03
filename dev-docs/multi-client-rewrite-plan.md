@@ -283,6 +283,14 @@ conflict.
 
 - [ ] **P8.1** With the `obsidian-dev-loop` skill, run two test vaults against one Drive folder and walk the functional spec's
   **Multiple devices** scenarios, including one device offline and the open-file wait.
+  - Run 2026-12-03 (`test1` = A, `test2` = B, both on `VaultShare/test1`): basic sync, picking up a note B just edited (A showed
+    B's version under the overlay within 1 s), coming back online (pause standing in for offline: A pulled before pushing), and the
+    same note edited on both (merged, no conflict) all passed. C4 and C9 behaved as §8 says (markers on both; for C9 A kept its own
+    target and held the old path as `missing`), pending the user's confirmation. C14 not run (needs an upload through the Drive website).
+  - Bug found and fixed (2026-12-03, present since the lock was built): the open-file lock didn't block typing. Obsidian's editor sets
+    `contenteditable: "true"` through `EditorView.contentAttributes`, overriding `EditorView.editable`. The lock now adds
+    `contenteditable: "false"` and `readOnly` at highest precedence (`src/ui/open-file-lock.ts`; real-CodeMirror tests; live typing
+    test passes). Open: whether the editor gets focus back after a lock during an open (not measurable from the CLI).
 - [ ] **P8.2** Remove remaining **(multi-client)** tags and the status note in `sync-engine-design.md`; godoc and TSDoc complete for
   every new exported symbol.
 - [ ] **P8.3** Close or re-home what is left of remediation Batch 2; update that plan's status.

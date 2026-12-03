@@ -7,7 +7,9 @@
 
 import { type App, TextFileView } from 'obsidian';
 import { describe, expect, it, vi } from 'vitest';
-import { OpenFileLocker } from './open-file-lock';
+import { EditorState } from '@codemirror/state';
+import { EditorView } from '@codemirror/view';
+import { lockEditorEffect, OpenFileLocker, openFileLockExtension } from './open-file-lock';
 
 interface FakeLeaf {
 	view: TextFileView;
@@ -135,5 +137,37 @@ describe('OpenFileLocker', () => {
 		await Promise.all([outer, inner]);
 		expect(order.sort()).toEqual(['inner', 'outer']);
 		expect(leaf.saves).toBe(1);
+	});
+});
+
+/**
+ * The lock against a real CodeMirror state carrying Obsidian's own
+ * `contenteditable: "true"` content attribute, which overrides `editable` in
+ * the DOM: the lock's attribute must come first (highest precedence wins).
+ */
+describe('lockEditorEffect', () => {
+	const obsidianLike = EditorView.contentAttributes.of({ contenteditable: 'true' });
+	const contentEditable = (state: EditorState): string | undefined => {
+		for (const attrs of state.facet(EditorView.contentAttributes)) {
+			const value = typeof attrs === 'function' ? undefined : attrs.contenteditable;
+			if (value !== undefined) {
+				return value;
+			}
+		}
+		return undefined;
+	};
+
+	it.each([
+		{ name: 'locked', locked: true, editable: false, readOnly: true, attr: 'false' },
+		{ name: 'unlocked again', locked: false, editable: true, readOnly: false, attr: 'true' },
+	])('$name', ({ locked, editable, readOnly, attr }) => {
+		let state = EditorState.create({ extensions: [obsidianLike, openFileLockExtension] });
+		state = state.update({ effects: lockEditorEffect(true) }).state;
+		if (!locked) {
+			state = state.update({ effects: lockEditorEffect(false) }).state;
+		}
+		expect(state.facet(EditorView.editable)).toBe(editable);
+		expect(state.readOnly).toBe(readOnly);
+		expect(contentEditable(state)).toBe(attr);
 	});
 });

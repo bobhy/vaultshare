@@ -6,18 +6,40 @@
  */
 
 import { type App, TextFileView } from 'obsidian';
-import { Compartment, type Extension } from '@codemirror/state';
+import { Compartment, EditorState, Prec, type Extension, type StateEffect } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 
 const lockCompartment = new Compartment();
 
 /**
- * CM6 editor extension that must be registered once during `Plugin.onload`
- * so open leaves can be toggled read-only during Go Wasm file writes.
+ * What a locked editor holds, at highest precedence. `editable` alone isn't
+ * enough: Obsidian's editor sets `contenteditable: "true"` through
+ * `EditorView.contentAttributes`, which overrides the value CodeMirror derives
+ * from `editable`, so the DOM would stay typeable. `readOnly` also stops
+ * keyboard commands and other edits that respect it.
  */
-export const openFileLockExtension: Extension = lockCompartment.of(
-	EditorView.editable.of(true),
-);
+const lockedEditor: Extension = Prec.highest([
+	EditorView.editable.of(false),
+	EditorView.contentAttributes.of({ contenteditable: 'false' }),
+	EditorState.readOnly.of(true),
+]);
+
+/**
+ * CM6 editor extension that must be registered once during `Plugin.onload`
+ * so open leaves can be toggled read-only during Go Wasm file writes. Unlocked,
+ * it adds nothing.
+ */
+export const openFileLockExtension: Extension = lockCompartment.of([]);
+
+/**
+ * The effect that locks or unlocks an editor carrying
+ * {@link openFileLockExtension}.
+ *
+ * @internal Exported for tests.
+ */
+export function lockEditorEffect(locked: boolean): StateEffect<unknown> {
+	return lockCompartment.reconfigure(locked ? lockedEditor : []);
+}
 
 interface LockedLeafHandle {
 	cm?: EditorView;
@@ -93,9 +115,7 @@ export class OpenFileLocker {
 			) {
 				const cm = getEditorViewFromTextFileView(view);
 				if (cm) {
-					cm.dispatch({
-						effects: lockCompartment.reconfigure(EditorView.editable.of(false)),
-					});
+					cm.dispatch({ effects: lockEditorEffect(true) });
 				}
 				const overlayEl = attachSyncOverlay(view.containerEl);
 				handles.push({ cm, overlayEl, view });
@@ -117,9 +137,7 @@ export class OpenFileLocker {
 		this.held.delete(path);
 		for (const handle of lock.handles) {
 			handle.overlayEl.remove();
-			handle.cm?.dispatch({
-				effects: lockCompartment.reconfigure(EditorView.editable.of(true)),
-			});
+			handle.cm?.dispatch({ effects: lockEditorEffect(false) });
 		}
 	}
 }

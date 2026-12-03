@@ -10,7 +10,7 @@ Note: `manifest.json` has `minAppVersion: "1.13.0"` and `isDesktopOnly: false` (
    - Run `isLegacyVaultShareEnabled(app)` (see `src/auth/oauth.ts`). If legacy `vault-share` is enabled, display a persistent
      Notice (`new Notice(msg, 0)`) and abort initialization (remain dormant: no protocol handler, no Vault listeners, no Wasm load).
    - Load settings merged with `DEFAULT_SETTINGS`, register `vault-share-auth` protocol handler, CM6 extensions (`conflictHighlightExtension` and
-     `lockCompartment.of(EditorView.editable.of(true))`), views (`SyncStatusView`, `LogView`, `ReconcileView`), commands, global indicator, and
+     `openFileLockExtension`, an empty lock compartment), views (`SyncStatusView`, `LogView`, `ReconcileView`), commands, global indicator, and
      declarative `PluginSettingTab`.
    - Defer Wasm instantiation until `app.workspace.onLayoutReady(...)` so Obsidian startup is never blocked.
 2. `onLayoutReady()`:
@@ -74,11 +74,13 @@ numeric bounds `NormalizeSettings` enforces, used as the settings controls' min/
 2. TS collects **all** open leaves (`app.workspace.getLeavesOfType('markdown')` plus matching `TextFileView`s for split panes) matching
    `file.path === path`:
    - If none open: invoke `await fn()` immediately with zero UI overhead.
-   - If open: **first** dispatch `lockCompartment.reconfigure(EditorView.editable.of(false))` and attach `"Synchronizing..."` overlay
+   - If open: **first** lock the editor (`lockEditorEffect(true)`: at `Prec.highest`, `EditorView.editable.of(false)`,
+     `EditorView.contentAttributes.of({contenteditable: 'false'})` and `EditorState.readOnly.of(true)`; `editable` alone isn't enough,
+     because Obsidian's editor sets `contenteditable: "true"` through `contentAttributes`, which overrides it) and attach `"Synchronizing..."` overlay
      (`pointer-events: all`, spinner + label) on every matching leaf's `containerEl`, **then** call `await view.save()` on each so Obsidian's
      2 s `requestSave` buffer flushes before Go reads (keystrokes during the lock are blocked, not buffered).
-3. Suppress local `modify` echoes during the lock, run `await fn()` (`WriteText`/`WriteBytes`), then restore `EditorView.editable.of(true)` and
-   remove overlays in `finally`.
+3. Suppress local `modify` echoes during the lock, run `await fn()` (`WriteText`/`WriteBytes`), then empty the lock compartment
+   (`lockEditorEffect(false)`) and remove overlays in `finally`.
 4. **Early lock**: step 1 has one exception. When the user opens a file whose Drive copy changed, Go calls `withOpenFileLock`
    *before* the download completes, and `fn` waits for the sync or for `openLockTimeoutMs` (`sync-engine-design.md` §7). The
    timeout lives in Go, so `fn` always returns and the overlay is always removed. Go's usual late lock then runs *inside* the early
