@@ -458,3 +458,72 @@ func TestReconcileLineEndings(t *testing.T) {
 		})
 	}
 }
+
+func TestIsTextMergePathAndStyleForPath(t *testing.T) {
+	cases := []struct {
+		path      string
+		wantText  bool
+		wantStyle MarkerStyle
+	}{
+		{"note.md", true, MarkerStyleBacktick},
+		{"folder/NOTE.MD", true, MarkerStyleBacktick},
+		{"  notes.md  ", true, MarkerStyleBacktick},
+		{"readme.txt", true, MarkerStylePlain},
+		{"data.json", true, MarkerStylePlain},
+		{"config.yaml", true, MarkerStylePlain},
+		{"diagram.svg", true, MarkerStylePlain},
+		{"image.png", false, MarkerStylePlain},
+		{"doc.pdf", false, MarkerStylePlain},
+		{"README", false, MarkerStylePlain},
+	}
+	for _, tc := range cases {
+		t.Run(tc.path, func(t *testing.T) {
+			if got := IsTextMergePath(tc.path); got != tc.wantText {
+				t.Errorf("IsTextMergePath(%q) = %v, want %v", tc.path, got, tc.wantText)
+			}
+			if got := StyleForPath(tc.path); got != tc.wantStyle {
+				t.Errorf("StyleForPath(%q) = %v, want %v", tc.path, got, tc.wantStyle)
+			}
+		})
+	}
+}
+
+func TestKeepBothMalformedFallbackAndConflictedBase(t *testing.T) {
+	t.Run("malformed conflict markers fall back to keepBoth", func(t *testing.T) {
+		base := "intro\nbody\nend"
+		malformed := "intro\n" + MarkerOpen + "\n`===== base`\nbody\n`===== A1`\nunclosed"
+		remote := "intro\nremote edit\nend"
+
+		res := ReconcileText(base, malformed, remote)
+		if res.Kind != "keepBoth" {
+			t.Fatalf("ReconcileText with malformed markers = %+v, want kind=keepBoth", res)
+		}
+	})
+
+	t.Run("conflicted base with clean edits preserves all alternatives", func(t *testing.T) {
+		baseConflict := strings.Join([]string{
+			"top",
+			MarkerOpen,
+			"`===== base`",
+			"orig",
+			"`===== A1`",
+			"branch1",
+			"`===== A2`",
+			"branch2",
+			MarkerClose,
+			"bottom",
+		}, "\n")
+		local := strings.Replace(baseConflict, "top", "top-local", 1)
+		remote := strings.Replace(baseConflict, "bottom", "bottom-remote", 1)
+
+		res := ReconcileText(baseConflict, local, remote)
+		if res.Kind != "folded" {
+			t.Fatalf("ReconcileText on conflicted base = %+v, want kind=folded", res)
+		}
+		for _, want := range []string{"top-local", "branch1", "branch2", "bottom-remote"} {
+			if !strings.Contains(res.Content, want) {
+				t.Errorf("reconciled content missing %q:\n%s", want, res.Content)
+			}
+		}
+	})
+}

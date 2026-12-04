@@ -69,6 +69,21 @@ func TestNormalizeSettings(t *testing.T) {
 			},
 		},
 		{
+			name: "clamps upper LogHorizon and lower MaxPendingRequests",
+			in: PluginSettings{
+				MaxPendingRequests: -3,
+				LogHorizon:         MaxLogHorizon + 500,
+			},
+			check: func(t *testing.T, got PluginSettings) {
+				if got.MaxPendingRequests != DefaultSettings().MaxPendingRequests {
+					t.Errorf("MaxPendingRequests = %d, want default %d", got.MaxPendingRequests, DefaultSettings().MaxPendingRequests)
+				}
+				if got.LogHorizon != MaxLogHorizon {
+					t.Errorf("LogHorizon = %d, want %d", got.LogHorizon, MaxLogHorizon)
+				}
+			},
+		},
+		{
 			name: "sync resolution enforces Merge first, dedup, max middle, Manual last",
 			in: PluginSettings{
 				SyncResolution: []string{
@@ -153,11 +168,35 @@ func TestResolveSyncRootFolder(t *testing.T) {
 		{name: "sanitizes vault name", vaultName: "My: Vault/1?", custom: "", want: "My- Vault-1-"},
 		{name: "uses custom root", vaultName: "Ignored", custom: "CustomRoot", want: "CustomRoot"},
 		{name: "falls back to Vault", vaultName: "...", custom: "", want: "Vault"},
+		{name: "sanitizes custom root too", vaultName: "Ignored", custom: "A\\B|C<D>", want: "A-B-C-D-"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := ResolveSyncRootFolder(tc.vaultName, tc.custom); got != tc.want {
 				t.Errorf("ResolveSyncRootFolder(%q, %q) = %q, want %q", tc.vaultName, tc.custom, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSanitizeDriveFolderName(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"empty falls back to Vault", "", "Vault"},
+		{"whitespace only falls back to Vault", "   \t\n ", "Vault"},
+		{"dots and spaces only fall back to Vault", " . . . ", "Vault"},
+		{"replaces forbidden Drive/FS punctuation", `a/b\c:d*e?f"g<h>i|j`, "a-b-c-d-e-f-g-h-i-j"},
+		{"strips ASCII control characters", "My\x00\x07\x1fVault", "MyVault"},
+		{"trims leading and trailing dots and spaces", " ..Notes.. ", "Notes"},
+		{"preserves unicode names", "研究ノート 2026", "研究ノート 2026"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SanitizeDriveFolderName(tc.in); got != tc.want {
+				t.Fatalf("SanitizeDriveFolderName(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
 	}

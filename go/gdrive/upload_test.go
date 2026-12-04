@@ -3,13 +3,17 @@ package gdrive
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"vaultshare/go/syncstate"
 )
 
 // chunkFault is how the fake upload session answers one chunk PUT.
@@ -239,4 +243,176 @@ func TestResumableUploadCompletedAsContextEnds(t *testing.T) {
 	if ctx.Err() == nil {
 		t.Fatal("setup: the context wasn't cancelled")
 	}
+}
+
+func TestResumableSessionExpiryAndRestart(t *testing.T) {
+	cases := []struct {
+		name           string
+		expireStatus   int
+		expireSessions int // how many sessions return expireStatus on their first chunk PUT
+		wantInitCalls  int32
+		wantErr        error
+	}{
+		{"404 restarts session and completes", http.StatusNotFound, 1, 2, nil},
+		{"410 restarts session and completes", http.StatusGone, 1, 2, nil},
+		{"repeated 410 exhausts restarts", http.StatusGone, resumableSessionRestarts + 1, resumableSessionRestarts, errSessionExpired},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var srvURL string
+			var initCalls atomic.Int32
+			session := &fakeUploadSession{t: t}
+
+			client, srv := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/google/token/refresh":
+					writeTokenRefresh(w)
+				case r.URL.Path == "/upload/drive/v3/files/f-big" && r.Method == http.MethodPatch:
+					n := initCalls.Add(1)
+					w.Header().Set("Location", fmt.Sprintf("%s/upload-session/s%d", srvURL, n))
+					w.WriteHeader(http.StatusOK)
+				case strings.HasPrefix(r.URL.Path, "/upload-session/s") && r.Method == http.MethodPut:
+					if int(initCalls.Load()) <= tc.expireSessions {
+						http.Error(w, "session expired", tc.expireStatus)
+						return
+					}
+					session.handle(w, r)
+				default:
+					http.NotFound(w, r)
+				}
+			})
+			srvURL = srv.URL
+			client.chunkSize = 512
+
+			payload := bytes.Repeat([]byte("B"), 1024)
+			status, body, err := client.uploadResumable(
+				context.Background(),
+				http.MethodPatch,
+				srv.URL+"/upload/drive/v3/files/f-big?uploadType=resumable",
+				map[string]any{},
+				"application/octet-stream",
+				payload,
+			)
+			if initCalls.Load() != tc.wantInitCalls {
+				t.Errorf("initCalls = %d, want %d", initCalls.Load(), tc.wantInitCalls)
+			}
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || status != http.StatusOK || string(body) != uploadedMeta {
+				t.Fatalf("uploadResumable = (%d, %s, %v), want 200 with metadata", status, body, err)
+			}
+			session.mu.Lock()
+			got := append([]byte(nil), session.got...)
+			session.mu.Unlock()
+			if !bytes.Equal(got, payload) {
+				t.Fatalf("Drive holds %d bytes, want 1024-byte payload", len(got))
+			}
+		})
+	}
+}
+
+func TestCreateAndUpdateFileMultipart(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("CreateFile happy path sends multipart/related with generated ID and stamp", func(t *testing.T) {
+		var uploadContentType string
+		var uploadBody []byte
+
+		client, _, _ := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/drive/v3/files":
+				writeJSON(w, map[string]any{"files": []any{}})
+			case r.Method == http.MethodGet && r.URL.Path == "/drive/v3/files/generateIds":
+				writeJSON(w, map[string]any{"ids": []string{"gen-42"}})
+			case r.Method == http.MethodPost && r.URL.Path == "/upload/drive/v3/files":
+				if r.URL.Query().Get("uploadType") != "multipart" {
+					t.Errorf("uploadType = %q, want multipart", r.URL.Query().Get("uploadType"))
+				}
+				uploadContentType = r.Header.Get("Content-Type")
+				uploadBody, _ = io.ReadAll(r.Body)
+				writeJSON(w, DriveFile{ID: "gen-42", Name: "note.md", Size: "11", HeadRevisionID: "rev-1"})
+			default:
+				http.NotFound(w, r)
+			}
+		})
+
+		got, err := client.CreateFile(ctx, "parent-1", "note.md", "", 1700000000000, []byte("hello world"), syncstate.Stamp{Client: "dev-1"})
+		if err != nil {
+			t.Fatalf("CreateFile: %v", err)
+		}
+		if got.ID != "gen-42" || got.HeadRevisionID != "rev-1" {
+			t.Fatalf("CreateFile = %+v", got)
+		}
+		if !strings.HasPrefix(uploadContentType, "multipart/related; boundary=") {
+			t.Errorf("Content-Type = %q, want multipart/related", uploadContentType)
+		}
+		bodyStr := string(uploadBody)
+		for _, want := range []string{`"id":"gen-42"`, `"name":"note.md"`, `"parent-1"`, `"dev-1"`, "hello world"} {
+			if !strings.Contains(bodyStr, want) {
+				t.Errorf("multipart body missing %q", want)
+			}
+		}
+	})
+
+	t.Run("CreateFile returns ErrAlreadyExists when child exists without uploading", func(t *testing.T) {
+		var genOrUploadCalled atomic.Bool
+		client, _, _ := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.URL.Path == "/drive/v3/files" {
+				writeJSON(w, driveFileListResponse{
+					Files: []DriveFile{{ID: "existing-1", Name: "note.md", MimeType: "text/markdown"}},
+				})
+				return
+			}
+			genOrUploadCalled.Store(true)
+			http.NotFound(w, r)
+		})
+
+		_, err := client.CreateFile(ctx, "parent-1", "note.md", "text/markdown", 1700000000000, []byte("hello"), syncstate.Stamp{Client: "dev-1"})
+		if !errors.Is(err, ErrAlreadyExists) {
+			t.Fatalf("CreateFile err = %v, want ErrAlreadyExists", err)
+		}
+		if genOrUploadCalled.Load() {
+			t.Fatal("CreateFile should not call generateIds or upload when file already exists")
+		}
+	})
+
+	t.Run("UpdateFile happy path sends PATCH multipart/related with stamp", func(t *testing.T) {
+		var uploadContentType string
+		var uploadBody []byte
+
+		client, _, _ := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPatch && r.URL.Path == "/upload/drive/v3/files/f-99" {
+				if r.URL.Query().Get("uploadType") != "multipart" {
+					t.Errorf("uploadType = %q, want multipart", r.URL.Query().Get("uploadType"))
+				}
+				uploadContentType = r.Header.Get("Content-Type")
+				uploadBody, _ = io.ReadAll(r.Body)
+				writeJSON(w, DriveFile{ID: "f-99", Name: "note.md", Size: "7", HeadRevisionID: "rev-2"})
+				return
+			}
+			http.NotFound(w, r)
+		})
+
+		got, err := client.UpdateFile(ctx, "f-99", "text/markdown", 1700000005000, []byte("updated"), syncstate.Stamp{Client: "dev-2"})
+		if err != nil {
+			t.Fatalf("UpdateFile: %v", err)
+		}
+		if got.ID != "f-99" || got.HeadRevisionID != "rev-2" {
+			t.Fatalf("UpdateFile = %+v", got)
+		}
+		if !strings.HasPrefix(uploadContentType, "multipart/related; boundary=") {
+			t.Errorf("Content-Type = %q, want multipart/related", uploadContentType)
+		}
+		bodyStr := string(uploadBody)
+		for _, want := range []string{`"dev-2"`, "updated"} {
+			if !strings.Contains(bodyStr, want) {
+				t.Errorf("multipart body missing %q", want)
+			}
+		}
+	})
 }

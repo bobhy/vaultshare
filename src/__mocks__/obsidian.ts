@@ -311,6 +311,12 @@ export class ButtonComponent {
 		return this;
 	}
 
+	/** Removes CTA styling from the button. */
+	removeCta(): this {
+		this.buttonEl?.classList.remove('mod-cta');
+		return this;
+	}
+
 	/** Marks button as warning. */
 	setWarning(): this {
 		this.buttonEl?.classList.add('mod-warning');

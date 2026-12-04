@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"vaultshare/go/settings"
@@ -195,4 +196,38 @@ func TestResumeReportsFailedRecreate(t *testing.T) {
 			t.Fatalf("announced a new folder: %q", n)
 		}
 	}
+}
+
+// TestResumeDrainsPromptly: after Resume the drain runs at once, not at the
+// next timer poll: the gate is closed only after the hold is lifted.
+func TestResumeDrainsPromptly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		eng, calls := liveInBubble(t, syncstate.NewMemoryStore(), 0)
+		synctest.Wait()
+		if err := eng.Pause(context.Background()); err != nil {
+			t.Fatalf("Pause: %v", err)
+		}
+		before := calls.count()
+		resumedAt := time.Now()
+		if err := eng.Resume(context.Background()); err != nil {
+			t.Fatalf("Resume: %v", err)
+		}
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		calls.mu.Lock()
+		var drainAt time.Time
+		for i := before; i < len(calls.kinds); i++ {
+			if calls.kinds[i] == "changes" {
+				drainAt = calls.at[i]
+				break
+			}
+		}
+		calls.mu.Unlock()
+		if drainAt.IsZero() || drainAt.Sub(resumedAt) > 3*time.Second {
+			t.Fatalf("no drain within seconds of Resume (at %v after)", drainAt.Sub(resumedAt))
+		}
+		if eng.gateClosedForTest() {
+			t.Fatalf("the gate is still closed after the drain")
+		}
+	})
 }
