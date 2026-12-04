@@ -5,10 +5,11 @@
  * @packageDocumentation
  */
 
-import { type App, TextFileView } from 'obsidian';
+import type { App, TextFileView } from 'obsidian';
 import { describe, expect, it, vi } from 'vitest';
 import { EditorState } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
+import { makeTextFileView, makeWorkspaceApp } from '../test-helpers';
 import { lockEditorEffect, OpenFileLocker, openFileLockExtension } from './open-file-lock';
 
 interface FakeLeaf {
@@ -54,29 +55,25 @@ function makeLeaf(path: string, save: () => Promise<void> = () => Promise.resolv
 			return { body, inside, elsewhere }[leaf.focusedAt];
 		},
 	};
-	leaf.view = Object.assign(Object.create(TextFileView.prototype) as TextFileView, {
-		file: { path },
-		containerEl: { createDiv: overlayEl, ownerDocument, contains: (el: unknown) => el === inside },
+	leaf.view = makeTextFileView({
+		path,
 		save: () => {
 			leaf.saves++;
 			return save();
 		},
-		editor: { cm: { dispatch, focus } },
+		extra: {
+			containerEl: { createDiv: overlayEl, ownerDocument, contains: (el: unknown) => el === inside },
+			editor: { cm: { dispatch, focus } },
+		},
 	});
 	return leaf;
 }
 
 function makeApp(leaves: FakeLeaf[], active: () => FakeLeaf | null = () => null): App {
-	return {
-		workspace: {
-			getActiveViewOfType: () => active()?.view ?? null,
-			iterateAllLeaves: (cb: (leaf: { view: TextFileView }) => void) => {
-				for (const leaf of leaves) {
-					cb({ view: leaf.view });
-				}
-			},
-		},
-	} as unknown as App;
+	return makeWorkspaceApp({
+		getViews: () => leaves.map((l) => l.view),
+		getActiveView: () => active()?.view ?? null,
+	});
 }
 
 /** Number of overlays still shown on leaf. */

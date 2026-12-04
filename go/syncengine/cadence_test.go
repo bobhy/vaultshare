@@ -241,77 +241,72 @@ func seedAndPull(t *testing.T, eng *Engine, drive *fakeDrive, name string) {
 	synctest.Wait()
 }
 
-// TestAdaptivePollBacksOff (rewrite plan P8.5): a poll that finds another
-// client's change brings the next one fastPollInterval later; each empty poll
-// doubles the gap until it reaches the idle cadence.
-func TestAdaptivePollBacksOff(t *testing.T) {
-	times, _ := cadenceRecord(t, cadenceSettings(30_000, 600_000), 25*time.Minute,
-		func(t *testing.T, eng *Engine, drive *fakeDrive, _ *fakeVault) {
-			seedAndPull(t, eng, drive, "peer.md")
-		})
-	// From the triggered poll that found the file (minPollSpacing after the
-	// request): 5 s, then doubling, then the idle cadence.
-	want := []time.Duration{5, 10, 20, 40, 80, 160, 320, 600}
-	got := gapsAfter(times, minPollSpacing)
-	if len(got) < len(want) {
-		t.Fatalf("gaps %v, want at least %v s", got, want)
-	}
-	for i, w := range want {
-		if got[i] != w*time.Second {
-			t.Fatalf("gaps %v, want %v s first", got, want)
+// TestAdaptivePoll (rewrite plan P8.5) covers adaptive poll cadence backoff,
+// staying fast on peer edits, and ignoring this client's own uploads.
+func TestAdaptivePoll(t *testing.T) {
+	t.Run("backs off from fast poll to idle", func(t *testing.T) {
+		times, _ := cadenceRecord(t, cadenceSettings(30_000, 600_000), 25*time.Minute,
+			func(t *testing.T, eng *Engine, drive *fakeDrive, _ *fakeVault) {
+				seedAndPull(t, eng, drive, "peer.md")
+			})
+		// From the triggered poll that found the file (minPollSpacing after the
+		// request): 5 s, then doubling, then the idle cadence.
+		want := []time.Duration{5, 10, 20, 40, 80, 160, 320, 600}
+		got := gapsAfter(times, minPollSpacing)
+		if len(got) < len(want) {
+			t.Fatalf("gaps %v, want at least %v s", got, want)
 		}
-	}
-}
+		for i, w := range want {
+			if got[i] != w*time.Second {
+				t.Fatalf("gaps %v, want %v s first", got, want)
+			}
+		}
+	})
 
-// TestAdaptivePollStaysFastWhileAPeerWrites: another client's edit every 12 s
-// keeps polls within a few seconds of each other, instead of the 30 s active
-// cadence.
-func TestAdaptivePollStaysFastWhileAPeerWrites(t *testing.T) {
-	times, _ := cadenceRecord(t, cadenceSettings(30_000, 600_000), 3*time.Minute,
-		func(t *testing.T, eng *Engine, drive *fakeDrive, _ *fakeVault) {
-			seedAndPull(t, eng, drive, "peer.md")
-			go func() {
-				for i := range 10 {
-					time.Sleep(12 * time.Second)
-					drive.ExternalEdit(t, "peer.md", fmt.Sprintf("v%d", i+1))
-				}
-			}()
-		})
-	during := 0
-	for _, at := range times {
-		if at > 0 && at <= 2*time.Minute {
-			during++
+	t.Run("stays fast while a peer writes", func(t *testing.T) {
+		times, _ := cadenceRecord(t, cadenceSettings(30_000, 600_000), 3*time.Minute,
+			func(t *testing.T, eng *Engine, drive *fakeDrive, _ *fakeVault) {
+				seedAndPull(t, eng, drive, "peer.md")
+				go func() {
+					for i := range 10 {
+						time.Sleep(12 * time.Second)
+						drive.ExternalEdit(t, "peer.md", fmt.Sprintf("v%d", i+1))
+					}
+				}()
+			})
+		during := 0
+		for _, at := range times {
+			if at > 0 && at <= 2*time.Minute {
+				during++
+			}
 		}
-	}
-	if during < 12 {
-		t.Fatalf("%d polls in the 2 minutes of peer edits (times %v), want at least 12", during, times)
-	}
-}
+		if during < 12 {
+			t.Fatalf("%d polls in the 2 minutes of peer edits (times %v), want at least 12", during, times)
+		}
+	})
 
-// TestAdaptivePollIgnoresOwnUploads: this client's own uploads coming back
-// through the feed aren't work found, so local editing keeps the active
-// cadence and never the fast one.
-func TestAdaptivePollIgnoresOwnUploads(t *testing.T) {
-	times, _ := cadenceRecord(t, cadenceSettings(30_000, 600_000), 4*time.Minute,
-		func(t *testing.T, eng *Engine, _ *fakeDrive, vault *fakeVault) {
-			go func() {
-				for i := range 10 {
-					content := fmt.Sprintf("local %d", i)
-					kind := "modify"
-					if i == 0 {
-						kind = "create"
+	t.Run("ignores own uploads", func(t *testing.T) {
+		times, _ := cadenceRecord(t, cadenceSettings(30_000, 600_000), 4*time.Minute,
+			func(t *testing.T, eng *Engine, _ *fakeDrive, vault *fakeVault) {
+				go func() {
+					// Offset from t=0 and use 13s spacing so debounced uploads (t+10s)
+					// never land on the exact same virtual tick as the 30s poll timer.
+					time.Sleep(2 * time.Second)
+					for i := range 10 {
+						content := fmt.Sprintf("local %d", i)
+						kind := "modify"
+						if i == 0 {
+							kind = "create"
+						}
+						localEdit(t, eng, vault, "mine.md", content, kind)
+						time.Sleep(13 * time.Second)
 					}
-					vault.SetFile("mine.md", content, time.Now().UnixMilli())
-					if err := eng.OnVaultEvent(context.Background(), settings.VaultEventPayload{Kind: kind, Path: "mine.md", Size: int64(len(content)), MTimeMs: time.Now().UnixMilli()}); err != nil {
-						t.Errorf("vault event: %v", err)
-					}
-					time.Sleep(20 * time.Second)
-				}
-			}()
-		})
-	for _, g := range gapsAfter(times, 0) {
-		if g > minPollSpacing && g <= 2*fastPollInterval {
-			t.Fatalf("poll gaps %v: a fast-cadence gap after own uploads", gapsAfter(times, 0))
+				}()
+			})
+		for _, g := range gapsAfter(times, 0) {
+			if g > minPollSpacing && g <= 2*fastPollInterval {
+				t.Fatalf("poll gaps %v: a fast-cadence gap after own uploads", gapsAfter(times, 0))
+			}
 		}
-	}
+	})
 }

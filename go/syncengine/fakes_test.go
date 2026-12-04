@@ -7,6 +7,7 @@ package syncengine
 import (
 	"context"
 	"crypto/md5"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -63,6 +64,19 @@ func (v *fakeVault) SetFile(relPath, content string, mtimeMs int64) {
 	v.files[normalizeRelPath(relPath)] = fakeFileEntry{
 		data:    []byte(content),
 		mtimeMs: mtimeMs,
+	}
+	if mtimeMs > v.nowMs {
+		v.nowMs = mtimeMs
+	}
+}
+
+// RemoveWithoutTrash deletes paths directly from the vault without placing them
+// in .trash, simulating a permanent/external removal.
+func (v *fakeVault) RemoveWithoutTrash(paths ...string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for _, p := range paths {
+		delete(v.files, normalizeRelPath(p))
 	}
 }
 
@@ -142,6 +156,11 @@ func (v *fakeVault) Rename(_ context.Context, oldPath, newPath string) error {
 	if !ok {
 		return fmt.Errorf("vault file not found: %s", op)
 	}
+	if op != np {
+		if _, exists := v.files[np]; exists {
+			return fmt.Errorf("vault destination already exists: %s", np)
+		}
+	}
 	delete(v.files, op)
 	v.files[np] = e
 	return nil
@@ -203,9 +222,15 @@ func (v *fakeVault) ExistsInTrash(_ context.Context, relPath string, size int64)
 }
 
 func (v *fakeVault) WithOpenFileLock(ctx context.Context, relPath string, fn func(context.Context) error) error {
-	if v.onLock != nil {
-		v.onLock(relPath, true)
-		defer v.onLock(relPath, false)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	v.mu.Lock()
+	hook := v.onLock
+	v.mu.Unlock()
+	if hook != nil {
+		hook(relPath, true)
+		defer hook(relPath, false)
 	}
 	return fn(ctx)
 }
@@ -309,6 +334,38 @@ func (d *fakeDrive) genRev() string {
 	return fmt.Sprintf("rev-%d", d.nextRev)
 }
 
+func cloneDriveFile(df gdrive.DriveFile) gdrive.DriveFile {
+	df.Parents = slices.Clone(df.Parents)
+	return df
+}
+
+func formatFakeDriveTime(mtimeMs int64) string {
+	if mtimeMs <= 0 {
+		return ""
+	}
+	return time.UnixMilli(mtimeMs).UTC().Format(time.RFC3339Nano)
+}
+
+func (d *fakeDrive) hasTrashedAncestorLocked(parentID string) bool {
+	seen := make(map[string]bool)
+	cur := parentID
+	for cur != "" && !seen[cur] {
+		seen[cur] = true
+		n, ok := d.nodes[cur]
+		if !ok {
+			return false
+		}
+		if n.file.Trashed {
+			return true
+		}
+		if len(n.file.Parents) == 0 {
+			return false
+		}
+		cur = n.file.Parents[0]
+	}
+	return false
+}
+
 func (d *fakeDrive) SeedFolder(parentID, name string) gdrive.DriveFile {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -318,11 +375,12 @@ func (d *fakeDrive) SeedFolder(parentID, name string) gdrive.DriveFile {
 		Name:         name,
 		MimeType:     gdrive.FolderMimeType,
 		Parents:      []string{parentID},
-		ModifiedTime: time.UnixMilli(1_700_000_000_000).UTC().Format(time.RFC3339),
+		Trashed:      d.hasTrashedAncestorLocked(parentID),
+		ModifiedTime: formatFakeDriveTime(1_700_000_000_000),
 	}
 	d.nodes[id] = &fakeDriveNode{file: df}
 	d.recordLocked(id)
-	return df
+	return cloneDriveFile(df)
 }
 
 func (d *fakeDrive) SeedFile(parentID, name, content string, mtimeMs int64, headRev string) gdrive.DriveFile {
@@ -337,14 +395,17 @@ func (d *fakeDrive) seedFileLocked(parentID, name string, data []byte, mtimeMs i
 		headRev = d.genRev()
 	}
 	m := md5.Sum(data)
+	s := sha256.Sum256(data)
 	df := gdrive.DriveFile{
 		ID:             id,
 		Name:           name,
 		MimeType:       gdrive.ContentMimeType(name),
 		Parents:        []string{parentID},
-		ModifiedTime:   time.UnixMilli(mtimeMs).UTC().Format(time.RFC3339),
+		Trashed:        d.hasTrashedAncestorLocked(parentID),
+		ModifiedTime:   formatFakeDriveTime(mtimeMs),
 		Size:           strconv.Itoa(len(data)),
 		MD5Checksum:    hex.EncodeToString(m[:]),
+		SHA256Checksum: hex.EncodeToString(s[:]),
 		HeadRevisionID: headRev,
 	}
 	d.nodes[id] = &fakeDriveNode{
@@ -353,27 +414,41 @@ func (d *fakeDrive) seedFileLocked(parentID, name string, data []byte, mtimeMs i
 		revisions: map[string][]byte{headRev: slices.Clone(data)},
 	}
 	d.recordLocked(id)
-	return df
+	return cloneDriveFile(df)
 }
 
 func (d *fakeDrive) UpdateRemoteFile(fileID, content string, mtimeMs int64) gdrive.DriveFile {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	n := d.nodes[fileID]
+	return d.updateRemoteFileLocked(fileID, content, mtimeMs, false)
+}
+
+func (d *fakeDrive) updateRemoteFileLocked(fileID, content string, mtimeMs int64, clearWrite bool) gdrive.DriveFile {
+	n, ok := d.nodes[fileID]
+	if !ok {
+		panic("fakeDrive.UpdateRemoteFile: unknown fileID " + fileID)
+	}
 	rev := d.genRev()
 	b := []byte(content)
 	m := md5.Sum(b)
+	s := sha256.Sum256(b)
 	n.data = b
-	n.file.ModifiedTime = time.UnixMilli(mtimeMs).UTC().Format(time.RFC3339)
+	n.file.ModifiedTime = formatFakeDriveTime(mtimeMs)
 	n.file.Size = strconv.Itoa(len(b))
 	n.file.MD5Checksum = hex.EncodeToString(m[:])
+	n.file.SHA256Checksum = hex.EncodeToString(s[:])
 	n.file.HeadRevisionID = rev
+	if clearWrite {
+		n.file.Write = nil
+	}
 	n.revisions[rev] = slices.Clone(b)
 	d.recordLocked(fileID)
-	return n.file
+	return cloneDriveFile(n.file)
 }
 
 func (d *fakeDrive) EnsureSyncRoot(_ context.Context, _ string) (gdrive.SyncRootIDs, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if d.ensureSyncRootErr != nil {
 		return gdrive.SyncRootIDs{}, d.ensureSyncRootErr
 	}
@@ -384,8 +459,11 @@ func (d *fakeDrive) EnsureSyncRoot(_ context.Context, _ string) (gdrive.SyncRoot
 }
 
 func (d *fakeDrive) ListChildren(_ context.Context, folderID string) ([]gdrive.DriveFile, []gdrive.DriveFile, error) {
-	if d.onListChildren != nil {
-		d.onListChildren(folderID)
+	d.mu.Lock()
+	hook := d.onListChildren
+	d.mu.Unlock()
+	if hook != nil {
+		hook(folderID)
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -401,9 +479,9 @@ func (d *fakeDrive) ListChildren(_ context.Context, folderID string) ([]gdrive.D
 			continue
 		}
 		if n.file.MimeType == gdrive.FolderMimeType {
-			folders = append(folders, n.file)
-		} else {
-			files = append(files, n.file)
+			folders = append(folders, cloneDriveFile(n.file))
+		} else if !gdrive.IsGoogleNativeDoc(n.file.MimeType) {
+			files = append(files, cloneDriveFile(n.file))
 		}
 	}
 	sort.Slice(folders, func(i, j int) bool { return folders[i].ID < folders[j].ID })
@@ -412,19 +490,22 @@ func (d *fakeDrive) ListChildren(_ context.Context, folderID string) ([]gdrive.D
 }
 
 func (d *fakeDrive) FindInParents(_ context.Context, parentIDs []string, name string) ([]gdrive.DriveFile, error) {
-	if d.onFindInParents != nil {
-		d.onFindInParents()
+	d.mu.Lock()
+	hook := d.onFindInParents
+	d.mu.Unlock()
+	if hook != nil {
+		hook()
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	var out []gdrive.DriveFile
 	for _, n := range d.nodes {
-		if n.file.Trashed || n.file.Name != name {
+		if n.file.Trashed || n.file.Name != name || n.file.MimeType == gdrive.FolderMimeType || gdrive.IsGoogleNativeDoc(n.file.MimeType) {
 			continue
 		}
 		for _, pid := range parentIDs {
 			if slices.Contains(n.file.Parents, pid) {
-				out = append(out, n.file)
+				out = append(out, cloneDriveFile(n.file))
 				break
 			}
 		}
@@ -434,8 +515,11 @@ func (d *fakeDrive) FindInParents(_ context.Context, parentIDs []string, name st
 }
 
 func (d *fakeDrive) GetFileMeta(_ context.Context, fileID string) (gdrive.DriveFile, bool, error) {
-	if d.onGetFileMeta != nil {
-		d.onGetFileMeta(fileID)
+	d.mu.Lock()
+	hook := d.onGetFileMeta
+	d.mu.Unlock()
+	if hook != nil {
+		hook(fileID)
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -443,12 +527,15 @@ func (d *fakeDrive) GetFileMeta(_ context.Context, fileID string) (gdrive.DriveF
 	if !ok {
 		return gdrive.DriveFile{}, false, nil
 	}
-	return n.file, true, nil
+	return cloneDriveFile(n.file), true, nil
 }
 
 func (d *fakeDrive) DownloadFile(_ context.Context, fileID string) ([]byte, error) {
-	if d.onDownloadFile != nil {
-		d.onDownloadFile(fileID)
+	d.mu.Lock()
+	hook := d.onDownloadFile
+	d.mu.Unlock()
+	if hook != nil {
+		hook(fileID)
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -457,7 +544,10 @@ func (d *fakeDrive) DownloadFile(_ context.Context, fileID string) ([]byte, erro
 	}
 	n, ok := d.nodes[fileID]
 	if !ok {
-		return nil, fmt.Errorf("drive file not found: %s", fileID)
+		return nil, &gdrive.APIError{StatusCode: 404, Message: "File not found: " + fileID}
+	}
+	if n.file.MimeType == gdrive.FolderMimeType {
+		return nil, &gdrive.APIError{StatusCode: 403, Message: "Folders cannot be downloaded: " + fileID}
 	}
 	return slices.Clone(n.data), nil
 }
@@ -477,10 +567,18 @@ func (d *fakeDrive) DownloadRevision(_ context.Context, fileID, revisionID strin
 }
 
 // CreateFile stores stamp as the new file's write stamp, like Drive storing the
-// appProperties sent with the upload.
+// appProperties sent with the upload. Duplicate names in parentID are permitted
+// so multi-client race tests (BeforeNextCreate) can exercise Drive's no-unique-
+// name race window.
 func (d *fakeDrive) CreateFile(_ context.Context, parentID, name, mimeType string, mtimeMs int64, data []byte, stamp syncstate.Stamp) (gdrive.DriveFile, error) {
-	if d.beforeCreateHook != nil {
-		d.beforeCreateHook()
+	d.mu.Lock()
+	hook := d.beforeCreateHook
+	d.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	if stamp.Client == "" {
+		return gdrive.DriveFile{}, gdrive.ErrInvalidStamp
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -489,37 +587,47 @@ func (d *fakeDrive) CreateFile(_ context.Context, parentID, name, mimeType strin
 	if mimeType != "" {
 		n.file.MimeType = mimeType
 	}
-	n.file.Write = &stamp
-	return n.file, nil
+	s := stamp
+	n.file.Write = &s
+	return cloneDriveFile(n.file), nil
 }
 
 // UpdateFile replaces the content, sets the write stamp and clears any trash
 // stamp in one step, as the real client's single request does.
 func (d *fakeDrive) UpdateFile(_ context.Context, fileID, mimeType string, mtimeMs int64, data []byte, stamp syncstate.Stamp) (gdrive.DriveFile, error) {
-	if d.beforeUpdateHook != nil {
-		d.beforeUpdateHook(fileID)
+	d.mu.Lock()
+	hook := d.beforeUpdateHook
+	d.mu.Unlock()
+	if hook != nil {
+		hook(fileID)
+	}
+	if stamp.Client == "" {
+		return gdrive.DriveFile{}, gdrive.ErrInvalidStamp
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	n, ok := d.nodes[fileID]
 	if !ok {
-		return gdrive.DriveFile{}, fmt.Errorf("drive file not found: %s", fileID)
+		return gdrive.DriveFile{}, &gdrive.APIError{StatusCode: 404, Message: "File not found: " + fileID}
 	}
 	rev := d.genRev()
 	m := md5.Sum(data)
+	sh := sha256.Sum256(data)
 	n.data = slices.Clone(data)
-	n.file.ModifiedTime = time.UnixMilli(mtimeMs).UTC().Format(time.RFC3339)
+	n.file.ModifiedTime = formatFakeDriveTime(mtimeMs)
 	n.file.Size = strconv.Itoa(len(data))
 	n.file.MD5Checksum = hex.EncodeToString(m[:])
+	n.file.SHA256Checksum = hex.EncodeToString(sh[:])
 	n.file.HeadRevisionID = rev
 	if mimeType != "" {
 		n.file.MimeType = mimeType
 	}
 	n.revisions[rev] = slices.Clone(data)
-	n.file.Write = &stamp
+	s := stamp
+	n.file.Write = &s
 	n.file.Trash = nil
 	d.recordLocked(fileID)
-	return n.file, nil
+	return cloneDriveFile(n.file), nil
 }
 
 func (d *fakeDrive) MoveRenameFile(_ context.Context, fileID, newParentID, _, newName string) (gdrive.DriveFile, error) {
@@ -527,20 +635,26 @@ func (d *fakeDrive) MoveRenameFile(_ context.Context, fileID, newParentID, _, ne
 	defer d.mu.Unlock()
 	n, ok := d.nodes[fileID]
 	if !ok {
-		return gdrive.DriveFile{}, fmt.Errorf("drive file not found: %s", fileID)
+		return gdrive.DriveFile{}, &gdrive.APIError{StatusCode: 404, Message: "File not found: " + fileID}
 	}
 	if newParentID != "" {
 		n.file.Parents = []string{newParentID}
+		if !n.file.ExplicitlyTrashed {
+			n.file.Trashed = d.hasTrashedAncestorLocked(newParentID)
+		}
 	}
 	if newName != "" {
 		n.file.Name = newName
 	}
 	d.recordLocked(fileID)
-	return n.file, nil
+	return cloneDriveFile(n.file), nil
 }
 
 // TrashFile trashes fileID and sets its trash stamp in one step.
 func (d *fakeDrive) TrashFile(_ context.Context, fileID string, stamp syncstate.Stamp) error {
+	if stamp.Client == "" {
+		return gdrive.ErrInvalidStamp
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.failTrashID != "" && d.failTrashID == fileID {
@@ -549,9 +663,18 @@ func (d *fakeDrive) TrashFile(_ context.Context, fileID string, stamp syncstate.
 	if _, ok := d.nodes[fileID]; !ok {
 		return &gdrive.APIError{StatusCode: 404, Message: "File not found: " + fileID}
 	}
-	d.nodes[fileID].file.Trash = &stamp
+	s := stamp
+	d.nodes[fileID].file.Trash = &s
 	d.setTrashedLocked(fileID, true)
 	return nil
+}
+
+// SetTrashed explicitly trashes or restores id under d.mu (for tests simulating
+// external Drive UI trash/restore actions).
+func (d *fakeDrive) SetTrashed(id string, trashed bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.setTrashedLocked(id, trashed)
 }
 
 // setTrashedLocked trashes or restores id explicitly and, as Drive does for a
@@ -598,15 +721,25 @@ func (d *fakeDrive) UntrashFile(_ context.Context, fileID string) (gdrive.DriveF
 	defer d.mu.Unlock()
 	n, ok := d.nodes[fileID]
 	if !ok {
-		return gdrive.DriveFile{}, fmt.Errorf("drive file not found: %s", fileID)
+		return gdrive.DriveFile{}, &gdrive.APIError{StatusCode: 404, Message: "File not found: " + fileID}
 	}
-	d.setTrashedLocked(fileID, false)
-	return n.file, nil
+	n.file.ExplicitlyTrashed = false
+	n.file.Trash = nil
+	parentTrashed := len(n.file.Parents) > 0 && d.hasTrashedAncestorLocked(n.file.Parents[0])
+	n.file.Trashed = parentTrashed
+	d.recordLocked(fileID)
+	if !parentTrashed {
+		d.inheritTrashLocked(fileID, false)
+	}
+	return cloneDriveFile(n.file), nil
 }
 
 func (d *fakeDrive) AccountID(_ context.Context) (string, error) {
-	if d.onAccountID != nil {
-		d.onAccountID()
+	d.mu.Lock()
+	hook := d.onAccountID
+	d.mu.Unlock()
+	if hook != nil {
+		hook()
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -624,7 +757,7 @@ func (d *fakeDrive) EnsureFolderPath(_ context.Context, rootID, relDir string) (
 		return rootID, nil, nil
 	}
 	curID := rootID
-	var created []syncstate.FolderRecord
+	var records []syncstate.FolderRecord
 	var built string
 	for _, seg := range strings.Split(relDir, "/") {
 		if built == "" {
@@ -645,21 +778,37 @@ func (d *fakeDrive) EnsureFolderPath(_ context.Context, rootID, relDir string) (
 		}
 		if found == nil {
 			id := d.genID("fld")
-			df := gdrive.DriveFile{ID: id, Name: seg, MimeType: gdrive.FolderMimeType, Parents: []string{curID}}
+			modTime := formatFakeDriveTime(1_700_000_000_000)
+			df := gdrive.DriveFile{
+				ID:           id,
+				Name:         seg,
+				MimeType:     gdrive.FolderMimeType,
+				Parents:      []string{curID},
+				Trashed:      d.hasTrashedAncestorLocked(curID),
+				ModifiedTime: modTime,
+			}
 			d.nodes[id] = &fakeDriveNode{file: df}
 			d.recordLocked(id)
-			created = append(created, syncstate.FolderRecord{
+			records = append(records, syncstate.FolderRecord{
 				DriveFolderID: id,
 				ParentID:      curID,
 				Name:          seg,
 				Path:          built,
+				ModifiedTime:  modTime,
 			})
 			curID = id
 		} else {
+			records = append(records, syncstate.FolderRecord{
+				DriveFolderID: found.ID,
+				ParentID:      curID,
+				Name:          seg,
+				Path:          built,
+				ModifiedTime:  found.ModifiedTime,
+			})
 			curID = found.ID
 		}
 	}
-	return curID, created, nil
+	return curID, records, nil
 }
 
 func (d *fakeDrive) GetStartPageToken(_ context.Context) (string, error) {
@@ -741,12 +890,29 @@ func (d *fakeDrive) ListChanges(_ context.Context, pageToken string) (gdrive.Cha
 }
 
 // PurgeFile deletes fileID permanently, as emptying the Drive trash does; the
-// feed reports it as removed.
+// feed reports it (and any descendants if it is a folder) as removed.
 func (d *fakeDrive) PurgeFile(fileID string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	delete(d.nodes, fileID)
-	d.recordLocked(fileID)
+	d.purgeLocked(fileID)
+}
+
+func (d *fakeDrive) purgeLocked(id string) {
+	n, ok := d.nodes[id]
+	if ok && n.file.MimeType == gdrive.FolderMimeType {
+		var children []string
+		for childID, c := range d.nodes {
+			if slices.Contains(c.file.Parents, id) {
+				children = append(children, childID)
+			}
+		}
+		sort.Strings(children)
+		for _, childID := range children {
+			d.purgeLocked(childID)
+		}
+	}
+	delete(d.nodes, id)
+	d.recordLocked(id)
 }
 
 // recordLocked notes a change to id: it counts as a mutation and, with
@@ -935,6 +1101,7 @@ func newTestEngineWithStore(t *testing.T, store syncstate.Store) (*Engine, *fake
 		},
 		WorkerCount: 2,
 	})
+	t.Cleanup(eng.Close)
 	return eng, v, d, a, s
 }
 
@@ -966,27 +1133,52 @@ func (e *Engine) retryAttemptsForTest(path string) int {
 	return call(e, func(r chan int) any { return msgRetryAttemptsForTest{path: path, reply: r} })
 }
 
-// GetFoldersByName returns the ID of the one live folder called name.
+// fileNamed returns the Drive file called name (trashed or not), failing the
+// test unless there is exactly one.
+func (d *fakeDrive) fileNamed(t *testing.T, name string) gdrive.DriveFile {
+	t.Helper()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var found []gdrive.DriveFile
+	for _, n := range d.nodes {
+		if n.file.Name == name {
+			found = append(found, cloneDriveFile(n.file))
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("want one Drive file named %q, found %d", name, len(found))
+	}
+	return found[0]
+}
+
+// GetFoldersByName returns the ID of the canonical live folder called name.
 func (d *fakeDrive) GetFoldersByName(t *testing.T, name string) string {
 	t.Helper()
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	var ids []string
 	for id, n := range d.nodes {
 		if n.file.Name == name && n.file.MimeType == gdrive.FolderMimeType && !n.file.Trashed {
-			return id
+			ids = append(ids, id)
 		}
 	}
-	t.Fatalf("no folder named %q", name)
-	return ""
+	if len(ids) == 0 {
+		t.Fatalf("no folder named %q", name)
+	}
+	sort.Strings(ids)
+	return ids[0]
 }
 
 // ExternalEdit changes the content of the file called name as another app would:
-// a new revision with no write stamp.
+// a new revision with no write stamp and a deterministic timestamp.
 func (d *fakeDrive) ExternalEdit(t *testing.T, name, content string) {
 	t.Helper()
-	id := d.fileNamed(t, name).ID
-	d.UpdateRemoteFile(id, content, time.Now().UnixMilli())
+	df := d.fileNamed(t, name)
+	mtimeMs := int64(1_700_000_001_000)
+	if parsed, err := time.Parse(time.RFC3339Nano, df.ModifiedTime); err == nil {
+		mtimeMs = parsed.UnixMilli() + 1000
+	}
 	d.mu.Lock()
-	d.nodes[id].file.Write = nil
-	d.mu.Unlock()
+	defer d.mu.Unlock()
+	d.updateRemoteFileLocked(df.ID, content, mtimeMs, true)
 }

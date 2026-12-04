@@ -1,5 +1,5 @@
 /**
- * Unit tests for Wasm boundary validators and GoWasmBridge RPC marshaling.
+ * Unit tests for Wasm boundary JSON validators.
  *
  * @packageDocumentation
  */
@@ -19,13 +19,14 @@ describe('Wasm JSON validators', () => {
 	it('parses valid GlobalStatusEvent and FlushResult payloads', () => {
 		const status = { paused: false, needsLogin: true, conflictsTotal: 3, pendingWork: 2, catchingUp: true };
 		expect(parseGlobalStatusEvent(status)).toEqual(status);
-
 		expect(parseFlushResult({ drained: true, driveCheck: 'done' })).toEqual({ drained: true, driveCheck: 'done' });
 	});
 
-	it('rejects malformed GlobalStatusEvent payloads', () => {
-		expect(() => parseGlobalStatusEvent(null)).toThrow(/Expected object/);
-		expect(() => parseGlobalStatusEvent({ paused: 'no' })).toThrow(/GlobalStatusEvent\.paused/);
+	it.each([
+		{ name: 'null payload', input: null, error: /Expected object/ },
+		{ name: 'wrong field type', input: { paused: 'no' }, error: /GlobalStatusEvent\.paused/ },
+	])('rejects malformed GlobalStatusEvent ($name)', ({ input, error }) => {
+		expect(() => parseGlobalStatusEvent(input)).toThrow(error);
 	});
 
 	it('parses SyncStatusSnapshot with all telemetry fields', () => {

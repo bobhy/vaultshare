@@ -7,12 +7,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 func TestTransportConcurrencyCap(t *testing.T) {
 	var inFlight atomic.Int32
 	var maxObserved atomic.Int32
+	var reachedCapOnce sync.Once
+	reachedCap := make(chan struct{})
 	releaseCh := make(chan struct{})
 
 	tr := NewTransport(func(ctx context.Context, _ *HTTPRequest) (*HTTPResponse, error) {
@@ -22,6 +23,9 @@ func TestTransportConcurrencyCap(t *testing.T) {
 			if cur <= prev || maxObserved.CompareAndSwap(prev, cur) {
 				break
 			}
+		}
+		if cur == 2 {
+			reachedCapOnce.Do(func() { close(reachedCap) })
 		}
 		select {
 		case <-releaseCh:
@@ -49,7 +53,7 @@ func TestTransportConcurrencyCap(t *testing.T) {
 		}()
 	}
 
-	time.Sleep(25 * time.Millisecond)
+	<-reachedCap
 	if got := maxObserved.Load(); got > 2 {
 		t.Fatalf("maxObserved = %d, want <= 2", got)
 	}

@@ -59,13 +59,10 @@ func TestWorkQueuePriorityAndInFlightSerialization(t *testing.T) {
 }
 
 func TestFileOpenSkipsDebounceAndResolvesImmediately(t *testing.T) {
-	eng, v, _, _, _ := newTestEngine(t)
+	eng, v, d, _ := startedEngine(t, settings.DefaultSettings())
 	ctx := context.Background()
 	v.SetFile("note.md", "hello open", 1_700_000_000_100)
 
-	if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", false); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
 	// Clear startup enqueue to test open specifically.
 	for task := eng.takeJobIgnoringHoldsForTest(); task != nil; task = eng.takeJobIgnoringHoldsForTest() {
 		eng.finishJob(ctx, task, nil)
@@ -78,23 +75,22 @@ func TestFileOpenSkipsDebounceAndResolvesImmediately(t *testing.T) {
 	if task == nil || task.Path != "note.md" || task.Priority != PriorityInteractive || task.Source != "open" {
 		t.Fatalf("expected immediate PriorityInteractive open task, got %+v", task)
 	}
-	eng.finishJob(ctx, task, nil)
+	err := eng.executeTask(ctx, task)
+	eng.finishJob(ctx, task, err)
+	if err != nil {
+		t.Fatalf("executeTask(open): %v", err)
+	}
+	if !driveHasFile(d, "note.md", "hello open") {
+		t.Fatalf("expected note.md uploaded to Drive after open task resolved")
+	}
 }
 
 func TestSymmetricRenameCorrelationDeleteThenCreateAndCreateThenDelete(t *testing.T) {
 	ctx := context.Background()
 
-	// Case A: Delete then Create.
-	{
-		eng, v, d, _, _ := newTestEngine(t)
-		v.SetFile("old.md", "same body", 1_700_000_000_100)
-		df := d.SeedFile(d.rootID, "old.md", "same body", 1_700_000_000_100, "rev-1")
-		if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", false); err != nil {
-			t.Fatalf("Start: %v", err)
-		}
-		if err := eng.resolvePath(ctx, "old.md"); err != nil {
-			t.Fatalf("resolvePath(old.md): %v", err)
-		}
+	t.Run("delete then create", func(t *testing.T) {
+		eng, v, d, _ := startedEngine(t, settings.DefaultSettings())
+		df := syncedNote(t, eng, v, d, d.rootID, "old.md", "same body")
 
 		// Simulate Vault delete followed quickly by Vault create at new path with same size.
 		_ = v.Trash(ctx, "old.md")
@@ -110,20 +106,11 @@ func TestSymmetricRenameCorrelationDeleteThenCreateAndCreateThenDelete(t *testin
 		if _, ok := eng.cache.GetFile("new.md"); !ok {
 			t.Fatalf("expected cache migrated to new.md")
 		}
-		eng.Stop()
-	}
+	})
 
-	// Case B: Create then Delete.
-	{
-		eng, v, d, _, _ := newTestEngine(t)
-		v.SetFile("alpha.md", "move me!", 1_700_000_000_100)
-		df := d.SeedFile(d.rootID, "alpha.md", "move me!", 1_700_000_000_100, "rev-1")
-		if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", false); err != nil {
-			t.Fatalf("Start: %v", err)
-		}
-		if err := eng.resolvePath(ctx, "alpha.md"); err != nil {
-			t.Fatalf("resolvePath: %v", err)
-		}
+	t.Run("create then delete", func(t *testing.T) {
+		eng, v, d, _ := startedEngine(t, settings.DefaultSettings())
+		df := syncedNote(t, eng, v, d, d.rootID, "alpha.md", "move me!")
 
 		v.SetFile("beta.md", "move me!", 1_700_000_000_200)
 		_ = eng.OnVaultEvent(ctx, settings.VaultEventPayload{Kind: "create", Path: "beta.md", Size: 8, MTimeMs: 1_700_000_000_200})
@@ -135,8 +122,7 @@ func TestSymmetricRenameCorrelationDeleteThenCreateAndCreateThenDelete(t *testin
 		if node.file.Name != "beta.md" || node.file.Trashed {
 			t.Fatalf("expected Drive file %s renamed to beta.md via Create->Delete, got %+v", df.ID, node.file)
 		}
-		eng.Stop()
-	}
+	})
 }
 
 func TestFolderRenameAndDeleteCascades(t *testing.T) {
@@ -308,40 +294,37 @@ func TestFailingPathDoesNotHoldBackChangeToken(t *testing.T) {
 
 func TestPreUploadHeadRevisionRecheckFlagsConflictInsteadOfClobbering(t *testing.T) {
 	ctx := context.Background()
-	eng, v, d, _, _ := newTestEngine(t)
-	baseText := "line1\nline2\nline3\n"
-	v.SetFile("doc.md", baseText, 1_700_000_000_100)
-	df := d.SeedFile(d.rootID, "doc.md", baseText, 1_700_000_000_100, "rev-1")
-
 	cfg := settings.DefaultSettings()
 	cfg.SyncResolution = []string{settings.ResolutionManual}
-	if err := eng.Start(ctx, cfg, "MyVault", false); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	if err := eng.resolvePath(ctx, "doc.md"); err != nil {
-		t.Fatalf("initial sync: %v", err)
-	}
+	eng, v, d, _ := startedEngine(t, cfg)
+	df := syncedNote(t, eng, v, d, d.rootID, "doc.md", "line1\nline2\nline3\n")
 
-	// Local edit alone -> resolver pushes existing Drive file, but while reading/before upload,
-	// another device updates Drive headRevisionId!
+	// Local edit alone -> Phase 1 sees only local changed, then Drive changes
+	// right before Phase 3's pre-upload GetFileMeta re-check.
 	v.SetFile("doc.md", "local changed\nline2\nline3\n", 1_700_000_000_500)
-	d.beforeUpdateHook = func(fileID string) {
+	var updatedOnce sync.Once
+	uploadCalls := 0
+	d.onGetFileMeta = func(fileID string) {
 		if fileID == df.ID {
-			d.UpdateRemoteFile(df.ID, "remote sneaked in!\n", 1_700_000_000_600)
+			updatedOnce.Do(func() {
+				d.UpdateRemoteFile(df.ID, "remote sneaked in!\n", 1_700_000_000_600)
+			})
 		}
 	}
-	// Test our ResolveVersionConflict "local" vs resolvePath pre-upload re-check:
-	// First simulate resolver detecting clean local-only change in Phase 1, then Drive changes right before Phase 3 update.
-	// Note: resolvePath re-fetches GetFileMeta right before pushExistingLocalFile ONLY on upload branches; let's check both.
-	d.UpdateRemoteFile(df.ID, "remote sneaked in!\n", 1_700_000_000_600)
+	d.beforeUpdateHook = func(string) { uploadCalls++ }
+
 	if err := eng.resolvePath(ctx, "doc.md"); err != nil {
 		t.Fatalf("resolvePath: %v", err)
 	}
+	if uploadCalls != 0 {
+		t.Fatalf("expected pre-upload recheck to abort UpdateFile, got %d uploads", uploadCalls)
+	}
+	// Resolve the requeued conflict task so the conflict is recorded.
+	drainQueueForTest(t, ctx, eng)
 	rec, ok := eng.cache.GetFile("doc.md")
 	if !ok || rec.Conflict == nil || rec.Conflict.Kind != syncstate.ConflictVersions {
 		t.Fatalf("expected versions conflict rather than clobbering Drive, got %+v", rec.Conflict)
 	}
-	eng.Stop()
 }
 
 func TestThreeWayCleanMergeAdvancesLastSyncedAndKeepsDriveClean(t *testing.T) {
@@ -379,19 +362,15 @@ func TestThreeWayCleanMergeAdvancesLastSyncedAndKeepsDriveClean(t *testing.T) {
 func TestKeepDriveDuplicateFallthroughAndModifyVsDeleteMissingConflict(t *testing.T) {
 	ctx := context.Background()
 
-	// Duplicate Drive files with KeepDrive only -> falls through to Manual.
-	{
-		eng, v, d, _, _ := newTestEngine(t)
+	t.Run("duplicate Drive files with KeepDrive fall through to Manual", func(t *testing.T) {
+		cfg := settings.DefaultSettings()
+		cfg.SyncResolution = []string{settings.ResolutionKeepDrive, settings.ResolutionManual}
+		cfg.DisableTextMerge = true
+		eng, v, d, _ := startedEngine(t, cfg)
 		v.SetFile("dup.md", "local", 1_700_000_000_100)
 		d.SeedFile(d.rootID, "dup.md", "drive-1", 1_700_000_000_200, "rev-a")
 		d.SeedFile(d.rootID, "dup.md", "drive-2", 1_700_000_000_300, "rev-b")
 
-		cfg := settings.DefaultSettings()
-		cfg.SyncResolution = []string{settings.ResolutionKeepDrive, settings.ResolutionManual}
-		cfg.DisableTextMerge = true
-		if err := eng.Start(ctx, cfg, "MyVault", false); err != nil {
-			t.Fatalf("Start: %v", err)
-		}
 		if err := eng.resolvePath(ctx, "dup.md"); err != nil {
 			t.Fatalf("resolvePath dup: %v", err)
 		}
@@ -399,20 +378,11 @@ func TestKeepDriveDuplicateFallthroughAndModifyVsDeleteMissingConflict(t *testin
 		if rec.Conflict == nil || rec.Conflict.Kind != syncstate.ConflictVersions || len(rec.DriveVersions) != 2 {
 			t.Fatalf("expected ConflictVersions with 2 candidates when KeepDrive falls through, got %+v", rec)
 		}
-		eng.Stop()
-	}
+	})
 
-	// Modify locally vs Drive trashed -> ConflictMissing.
-	{
-		eng, v, d, _, _ := newTestEngine(t)
-		v.SetFile("missing.md", "v1", 1_700_000_000_100)
-		df := d.SeedFile(d.rootID, "missing.md", "v1", 1_700_000_000_100, "rev-1")
-		if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", false); err != nil {
-			t.Fatalf("Start: %v", err)
-		}
-		if err := eng.resolvePath(ctx, "missing.md"); err != nil {
-			t.Fatalf("baseline sync: %v", err)
-		}
+	t.Run("modify locally vs Drive trashed flags ConflictMissing", func(t *testing.T) {
+		eng, v, d, _ := startedEngine(t, settings.DefaultSettings())
+		df := syncedNote(t, eng, v, d, d.rootID, "missing.md", "v1")
 		v.SetFile("missing.md", "v2 local modified", 1_700_000_000_500)
 		_ = d.TrashFile(ctx, df.ID, otherClientStamp)
 
@@ -423,8 +393,7 @@ func TestKeepDriveDuplicateFallthroughAndModifyVsDeleteMissingConflict(t *testin
 		if rec.Conflict == nil || rec.Conflict.Kind != syncstate.ConflictMissing {
 			t.Fatalf("expected ConflictMissing, got %+v", rec.Conflict)
 		}
-		eng.Stop()
-	}
+	})
 }
 
 func TestFullScanPausesCleanlyAndNeedsLoginPreservesPausedState(t *testing.T) {
@@ -522,21 +491,6 @@ func TestFullScanConcurrentPullDoesNotWarnOlder(t *testing.T) {
 		t.Fatalf("expected updated local file content, got %q (ok=%v)", txt, ok)
 	}
 	eng.Stop()
-}
-
-func drainQueueForTest(t *testing.T, ctx context.Context, eng *Engine) {
-	t.Helper()
-	for {
-		task := eng.tryTakeJob()
-		if task == nil {
-			return
-		}
-		err := eng.executeTask(ctx, task)
-		eng.finishJob(ctx, task, err)
-		if err != nil {
-			t.Fatalf("executeTask(%+v): %v", task, err)
-		}
-	}
 }
 
 func TestPullDriveFileAbortsOverwriteWhenLocalEditedDuringDownload(t *testing.T) {
@@ -697,11 +651,15 @@ func TestFIFORenameOrderingAndPauseGating(t *testing.T) {
 func TestEpochResetHaltsOldWorkersAndClearsQueue(t *testing.T) {
 	ctx := context.Background()
 	eng, v, d, _, _ := newTestEngine(t)
-	v.SetFile("reset.md", "hello", 1_700_000_000_100)
-	d.SeedFile(d.rootID, "reset.md", "hello", 1_700_000_000_100, "rev-1")
-
+	if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", false); err != nil {
+		t.Fatalf("Start(seed): %v", err)
+	}
+	syncedNote(t, eng, v, d, d.rootID, "reset.md", "hello")
+	if len(eng.cache.ListFiles()) != 1 {
+		t.Fatalf("setup: expected 1 cached file before ClearAllState")
+	}
 	if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", true); err != nil {
-		t.Fatalf("Start: %v", err)
+		t.Fatalf("Start(loops): %v", err)
 	}
 	// Trigger ClearAllState while background workers/coordinator/router are live.
 	if err := eng.ClearAllState(ctx); err != nil {
@@ -710,7 +668,9 @@ func TestEpochResetHaltsOldWorkersAndClearsQueue(t *testing.T) {
 	if len(eng.cache.ListFiles()) != 0 {
 		t.Fatalf("expected empty file cache immediately after ClearAllState")
 	}
-	eng.Stop()
+	if high, bulk, _ := eng.queueCountsForTest(); high != 0 || bulk != 0 {
+		t.Fatalf("expected cleared queues after ClearAllState, got high=%d bulk=%d", high, bulk)
+	}
 }
 
 func TestConflictMarkersSurviveSubsequentResolvePathAndClearWhenResolved(t *testing.T) {

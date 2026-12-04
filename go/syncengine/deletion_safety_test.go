@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,48 +12,6 @@ import (
 	"vaultshare/go/settings"
 	"vaultshare/go/syncstate"
 )
-
-// syncedNote seeds relPath with the same content on both sides and runs the
-// baseline sync, returning the Drive file.
-func syncedNote(t *testing.T, eng *Engine, v *fakeVault, d *fakeDrive, parentID, relPath, content string) gdrive.DriveFile {
-	t.Helper()
-	v.SetFile(relPath, content, 1_700_000_000_100)
-	_, name := splitParentAndName(relPath)
-	df := d.SeedFile(parentID, name, content, 1_700_000_000_100, "rev-1")
-	if err := eng.resolvePath(context.Background(), relPath); err != nil {
-		t.Fatalf("baseline sync %s: %v", relPath, err)
-	}
-	return df
-}
-
-// startedEngine returns a test engine started with default settings (no loops).
-func startedEngine(t *testing.T, cfg settings.PluginSettings) (*Engine, *fakeVault, *fakeDrive, *fakeSink) {
-	t.Helper()
-	eng, v, d, _, s := newTestEngine(t)
-	if err := eng.Start(context.Background(), cfg, "MyVault", false); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	t.Cleanup(eng.Stop)
-	return eng, v, d, s
-}
-
-// runQueueIgnoringPause executes every queued task, even while the engine is
-// paused, the way workers would after Resume.
-func runQueueIgnoringPause(t *testing.T, eng *Engine) {
-	t.Helper()
-	ctx := context.Background()
-	for {
-		task := eng.takeJobIgnoringHoldsForTest()
-		if task == nil {
-			return
-		}
-		err := eng.executeTask(ctx, task)
-		eng.finishJob(ctx, task, err)
-		if err != nil {
-			t.Fatalf("executeTask(%+v): %v", task, err)
-		}
-	}
-}
 
 // setupMissingNote syncs note.md, edits it locally, trashes the Drive copy, and
 // resolves, which flags ConflictMissing.
@@ -606,10 +565,14 @@ func TestDeletionConfirmation(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			eng, v, d, _ := startedEngine(t, settings.DefaultSettings())
-			clock := time.UnixMilli(1_700_000_000_000)
-			eng.now = func() time.Time { return clock }
-			advance := func(dur time.Duration) { clock = clock.Add(dur) }
+			eng, v, d, _, _ := newTestEngine(t)
+			var clockMs atomic.Int64
+			clockMs.Store(1_700_000_000_000)
+			eng.now = func() time.Time { return time.UnixMilli(clockMs.Load()) }
+			advance := func(dur time.Duration) { clockMs.Add(dur.Milliseconds()) }
+			if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", false); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
 
 			parentID := d.rootID
 			if dir, _ := splitParentAndName(tc.relPath); dir != "" {

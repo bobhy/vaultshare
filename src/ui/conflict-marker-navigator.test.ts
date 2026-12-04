@@ -1,5 +1,5 @@
 /**
- * Unit tests for N-way conflict marker parsing, navigation, and resolution rules.
+ * Unit tests for N-way conflict marker parsing and editor navigation.
  *
  * @packageDocumentation
  */
@@ -10,8 +10,6 @@ import {
 	ConflictMarkerNavigator,
 	parseConflictBlocks,
 } from './conflict-marker-navigator';
-import { formatLogLine, formatLogMessage, severityRank } from './log-view';
-import { normalizeSyncResolutionRules } from '../settings';
 
 function makeMockEditor(initialLines: string[]): {
 	editor: Editor;
@@ -72,11 +70,53 @@ describe('ConflictMarkerNavigator & parser', () => {
 		];
 		const blocks = parseConflictBlocks(mdLines.length, (i) => mdLines[i] ?? '');
 		expect(blocks).toHaveLength(2);
-		expect(blocks[0]!.segments.map((s) => s.label)).toEqual(['base', 'A1', 'A2']);
-		expect(blocks[1]!.segments.map((s) => s.label)).toEqual(['A1', 'A2']);
+		expect(blocks[0]?.segments.map((s) => s.label)).toEqual(['base', 'A1', 'A2']);
+		expect(blocks[1]?.segments.map((s) => s.label)).toEqual(['A1', 'A2']);
 	});
 
-	it('navigates forward/backward with wraparound and applies chosen resolution', () => {
+	it('navigates forward and backward with wraparound across multiple blocks', () => {
+		const mock = makeMockEditor([
+			'top',
+			'`<<<<< conflict`',
+			'`===== A1`',
+			'first-a',
+			'`===== A2`',
+			'first-b',
+			'`>>>>> conflict`',
+			'middle',
+			'`<<<<< conflict`',
+			'`===== A1`',
+			'second-a',
+			'`===== A2`',
+			'second-b',
+			'`>>>>> conflict`',
+			'bottom',
+		]);
+		const nav = new ConflictMarkerNavigator();
+
+		nav.navigateForward(mock.editor);
+		expect(mock.editor.getCursor().line).toBe(1);
+
+		nav.navigateForward(mock.editor);
+		expect(mock.editor.getCursor().line).toBe(8);
+
+		// Forward from last block wraps to first.
+		nav.navigateForward(mock.editor);
+		expect(mock.editor.getCursor().line).toBe(1);
+
+		// Backward from first block wraps to last.
+		nav.navigateBackward(mock.editor);
+		expect(mock.editor.getCursor().line).toBe(8);
+
+		// Backward from bottom lands on last block, then previous.
+		mock.setCursorPos(14);
+		nav.navigateBackward(mock.editor);
+		expect(mock.editor.getCursor().line).toBe(8);
+		nav.navigateBackward(mock.editor);
+		expect(mock.editor.getCursor().line).toBe(1);
+	});
+
+	it('applies chosen resolution replacing the full conflict block', () => {
 		const mock = makeMockEditor([
 			'top',
 			'`<<<<< conflict`',
@@ -88,71 +128,16 @@ describe('ConflictMarkerNavigator & parser', () => {
 			'bottom',
 		]);
 		const nav = new ConflictMarkerNavigator();
-		nav.navigateForward(mock.editor);
-		expect(mock.editor.getCursor().line).toBe(1);
-
 		const blocks = parseConflictBlocks(mock.editor.lineCount(), (n) =>
 			mock.editor.getLine(n),
 		);
-		nav.applyResolution(mock.editor, blocks[0]!, blocks[0]!.segments[0]!.lines);
+		const block = blocks[0];
+		const seg = block?.segments[0];
+		expect(block).toBeDefined();
+		expect(seg).toBeDefined();
+		if (block && seg) {
+			nav.applyResolution(mock.editor, block, seg.lines);
+		}
 		expect(mock.lines).toEqual(['top', 'first choice', 'bottom']);
-	});
-});
-
-describe('UI configuration helpers', () => {
-	it('enforces Go NormalizeSyncResolution ordering invariants', () => {
-		expect(normalizeSyncResolutionRules([])).toEqual(['merge', 'keepNewest', 'manual']);
-		expect(
-			normalizeSyncResolutionRules(['manual', 'keepLocal', 'merge', 'keepLocal', 'keepDrive', 'keepOldest', 'keepNewest']),
-		).toEqual(['merge', 'keepLocal', 'keepDrive', 'keepOldest', 'manual']);
-		expect(normalizeSyncResolutionRules(['keepDrive'])).toEqual(['keepDrive', 'manual']);
-	});
-
-	it('orders log severities monotonically', () => {
-		expect(severityRank('DEBUG')).toBeLessThan(severityRank('INFO'));
-		expect(severityRank('INFO')).toBeLessThan(severityRank('WARNING'));
-		expect(severityRank('WARNING')).toBeLessThan(severityRank('ERROR'));
-	});
-
-	it('formats log entries on a single line separated by colon', () => {
-		expect(
-			formatLogMessage({
-				timestampMs: 1,
-				severity: 'INFO',
-				message: 'Full Scan completed',
-				detail: 'scanned=2',
-			}),
-		).toBe('Full Scan completed: scanned=2');
-		expect(
-			formatLogMessage({
-				timestampMs: 2,
-				severity: 'INFO',
-				message: 'Pushed local edit to Drive',
-				detail: 'Second note.md',
-			}),
-		).toBe('Pushed local edit to Drive: Second note.md');
-		expect(
-			formatLogMessage({
-				timestampMs: 3,
-				severity: 'WARNING',
-				message: 'Drive error',
-				detail: 'line 1\nline 2',
-			}),
-		).toBe('Drive error: line 1 line 2');
-		expect(
-			formatLogMessage({
-				timestampMs: 4,
-				severity: 'INFO',
-				message: 'Conflict resolution paused',
-			}),
-		).toBe('Conflict resolution paused');
-		expect(
-			formatLogLine({
-				timestampMs: 1700000000000,
-				severity: 'WARNING',
-				message: 'Drive mismatch',
-				detail: 'Welcome.md',
-			}),
-		).toMatch(/WARNING Drive mismatch: Welcome\.md$/);
 	});
 });

@@ -15,23 +15,10 @@ import (
 	"vaultshare/go/syncstate"
 )
 
-// logged reports whether dev's log holds a message containing text.
-func logged(dev *device, text string) bool {
-	for _, l := range dev.eng.GetLogs(settings.LogDebug) {
-		if strings.Contains(l.Message, text) {
-			return true
-		}
-	}
-	return false
-}
-
 type conflictCase struct {
 	id   string
 	name string
-	// enabledIn is empty when the case runs now; otherwise the plan item that
-	// enables it, and why it is skipped until then.
-	enabledIn string
-	run       func(t *testing.T)
+	run  func(t *testing.T)
 }
 
 var conflictCases = []conflictCase{
@@ -278,7 +265,9 @@ var conflictCases = []conflictCase{
 			if c := b.eng.ListConflicts(); len(c) != 1 || c[0].Kind != syncstate.ConflictMissing {
 				t.Fatalf("B should flag its edited file, got %+v", c)
 			}
-			_ = a
+			if _, ok := a.vault.GetText("Docs/n.md"); ok {
+				t.Fatalf("A's unchanged local copy should be removed after folder trash")
+			}
 		},
 	},
 	{
@@ -386,9 +375,6 @@ var conflictCases = []conflictCase{
 func TestConflictCatalogue(t *testing.T) {
 	for _, c := range conflictCases {
 		t.Run(c.id+" "+c.name, func(t *testing.T) {
-			if c.enabledIn != "" {
-				t.Skip("enabled in " + c.enabledIn)
-			}
 			c.run(t)
 		})
 	}

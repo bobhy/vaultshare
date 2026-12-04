@@ -4,17 +4,38 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"runtime"
 	"sync"
 	"testing"
 )
 
-func TestCacheDriveIDsAndMigrateFilePath(t *testing.T) {
-	ctx := context.Background()
+func newLoadedCache(t *testing.T) (*MemoryStore, *Cache) {
+	t.Helper()
 	store := NewMemoryStore()
+	return store, reloadCache(t, store)
+}
+
+func reloadCache(t *testing.T, store Store) *Cache {
+	t.Helper()
 	cache := NewCache(store)
-	if err := cache.LoadAll(ctx); err != nil {
+	if err := cache.LoadAll(context.Background()); err != nil {
 		t.Fatalf("LoadAll: %v", err)
 	}
+	return cache
+}
+
+type yieldingStore struct {
+	Store
+}
+
+func (s *yieldingStore) PutFile(ctx context.Context, rec FileRecord) error {
+	runtime.Gosched()
+	return s.Store.PutFile(ctx, rec)
+}
+
+func TestCacheDriveIDsAndMigrateFilePath(t *testing.T) {
+	ctx := context.Background()
+	_, cache := newLoadedCache(t)
 
 	rec := FileRecord{
 		Path:     "Notes/Old.md",
@@ -71,11 +92,7 @@ func TestCacheDriveIDsAndMigrateFilePath(t *testing.T) {
 
 func TestCacheDuplicateFoldersAndPathResolution(t *testing.T) {
 	ctx := context.Background()
-	store := NewMemoryStore()
-	cache := NewCache(store)
-	if err := cache.LoadAll(ctx); err != nil {
-		t.Fatalf("LoadAll: %v", err)
-	}
+	_, cache := newLoadedCache(t)
 
 	if err := cache.PutSyncRoot(ctx, SyncRootMeta{
 		VaultShareFolderID: "vs-id",
@@ -118,24 +135,25 @@ func TestCacheDuplicateFoldersAndPathResolution(t *testing.T) {
 
 func TestCacheMetaRoundTripAndResetSyncScope(t *testing.T) {
 	ctx := context.Background()
-	store := NewMemoryStore()
-	cache := NewCache(store)
-	_ = cache.LoadAll(ctx)
+	store, cache := newLoadedCache(t)
 
-	_ = cache.PutClientID(ctx, ClientIDMeta{ID: "client-uuid"})
-	_ = cache.PutEngineState(ctx, EngineStateMeta{Paused: true})
-	_ = cache.PutSyncRoot(ctx, SyncRootMeta{RootFolderID: "r1", RootFolderName: "VaultA"})
-	_ = cache.PutChangeToken(ctx, ChangeTokenMeta{StartPageToken: "tok-99", UpdatedAtMs: 1234})
-	_ = cache.PutFullScan(ctx, FullScanMeta{Initialized: true, LastStartedAtMs: 100, LastCompletedAtMs: 200})
-	_ = cache.PutDriveAccount(ctx, DriveAccountMeta{PermissionID: "perm-1"})
-	_ = cache.PutFile(ctx, FileRecord{Path: "a.md", Conflict: &ConflictState{Kind: ConflictMarkers}})
-	_ = cache.PutFolders(ctx, []FolderRecord{{DriveFolderID: "d1", ParentID: "r1", Name: "Sub", Path: "Sub"}})
+	for _, err := range []error{
+		cache.PutClientID(ctx, ClientIDMeta{ID: "client-uuid"}),
+		cache.PutEngineState(ctx, EngineStateMeta{Paused: true}),
+		cache.PutSyncRoot(ctx, SyncRootMeta{RootFolderID: "r1", RootFolderName: "VaultA"}),
+		cache.PutChangeToken(ctx, ChangeTokenMeta{StartPageToken: "tok-99", UpdatedAtMs: 1234}),
+		cache.PutFullScan(ctx, FullScanMeta{Initialized: true, LastStartedAtMs: 100, LastCompletedAtMs: 200}),
+		cache.PutDriveAccount(ctx, DriveAccountMeta{PermissionID: "perm-1"}),
+		cache.PutFile(ctx, FileRecord{Path: "a.md", Conflict: &ConflictState{Kind: ConflictMarkers}}),
+		cache.PutFolders(ctx, []FolderRecord{{DriveFolderID: "d1", ParentID: "r1", Name: "Sub", Path: "Sub"}}),
+	} {
+		if err != nil {
+			t.Fatalf("seed meta/records: %v", err)
+		}
+	}
 
 	// Reload fresh cache from same Store to verify persistence.
-	reloaded := NewCache(store)
-	if err := reloaded.LoadAll(ctx); err != nil {
-		t.Fatalf("reloaded.LoadAll: %v", err)
-	}
+	reloaded := reloadCache(t, store)
 	if reloaded.ClientID().ID != "client-uuid" || !reloaded.EngineState().Paused {
 		t.Fatalf("client/engine meta mismatch: %+v %+v", reloaded.ClientID(), reloaded.EngineState())
 	}
@@ -169,11 +187,8 @@ func TestCacheMetaRoundTripAndResetSyncScope(t *testing.T) {
 
 func TestCacheWriteGatePreventsStoreMemoryInversion(t *testing.T) {
 	ctx := context.Background()
-	store := NewMemoryStore()
-	cache := NewCache(store)
-	if err := cache.LoadAll(ctx); err != nil {
-		t.Fatalf("LoadAll: %v", err)
-	}
+	store := &yieldingStore{Store: NewMemoryStore()}
+	cache := reloadCache(t, store)
 
 	var wg sync.WaitGroup
 	for i := 0; i < 32; i++ {
@@ -198,10 +213,7 @@ func TestCacheWriteGatePreventsStoreMemoryInversion(t *testing.T) {
 	if !ok {
 		t.Fatal("expected shared.md in Cache")
 	}
-	reloaded := NewCache(store)
-	if err := reloaded.LoadAll(ctx); err != nil {
-		t.Fatalf("reloaded.LoadAll: %v", err)
-	}
+	reloaded := reloadCache(t, store)
 	persisted, ok := reloaded.GetFile("shared.md")
 	if !ok {
 		t.Fatal("expected shared.md in Store")
@@ -213,20 +225,21 @@ func TestCacheWriteGatePreventsStoreMemoryInversion(t *testing.T) {
 
 func TestClearAllKeepsDriveAccount(t *testing.T) {
 	ctx := context.Background()
-	store := NewMemoryStore()
-	cache := NewCache(store)
-	_ = cache.LoadAll(ctx)
-	_ = cache.PutDriveAccount(ctx, DriveAccountMeta{PermissionID: "perm-1", CheckPending: true})
-	_ = cache.PutClientID(ctx, ClientIDMeta{ID: "client-uuid"})
-	_ = cache.PutFile(ctx, FileRecord{Path: "a.md"})
+	store, cache := newLoadedCache(t)
+	for _, err := range []error{
+		cache.PutDriveAccount(ctx, DriveAccountMeta{PermissionID: "perm-1", CheckPending: true}),
+		cache.PutClientID(ctx, ClientIDMeta{ID: "client-uuid"}),
+		cache.PutFile(ctx, FileRecord{Path: "a.md"}),
+	} {
+		if err != nil {
+			t.Fatalf("seed ClearAll: %v", err)
+		}
+	}
 
 	if err := cache.ClearAll(ctx); err != nil {
 		t.Fatalf("ClearAll: %v", err)
 	}
-	reloaded := NewCache(store)
-	if err := reloaded.LoadAll(ctx); err != nil {
-		t.Fatalf("LoadAll: %v", err)
-	}
+	reloaded := reloadCache(t, store)
 	if got := reloaded.DriveAccount(); got.PermissionID != "perm-1" || !got.CheckPending {
 		t.Fatalf("driveAccount after ClearAll = %+v; it must survive in the same write", got)
 	}

@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -152,7 +151,7 @@ func (h *harness) AddDevice(name string) *device {
 	if err := dev.eng.Start(h.ctx, settings.DefaultSettings(), harnessVaultName, false); err != nil {
 		h.t.Fatalf("%s: Start: %v", name, err)
 	}
-	h.t.Cleanup(dev.eng.Stop)
+	h.t.Cleanup(dev.eng.Close)
 	h.Step(dev) // the first drain opens the gate
 	if dev.eng.gateClosedForTest() {
 		h.t.Fatalf("%s: the first poll didn't open the drain gate", name)
@@ -223,12 +222,16 @@ func (h *harness) Rename(dev *device, oldPath, newPath string) {
 	h.vaultEvent(dev, settings.VaultEventPayload{Kind: "rename", OldPath: oldPath, Path: newPath})
 }
 
-// assertAgree checks that every device holds the same files as Drive, without
-// requiring the absence of conflicts (for cases that end in one).
+// assertAgree checks that every device holds the same files as Drive and that
+// Drive holds no duplicate live items, without requiring the absence of
+// conflicts (for cases that end in one).
 func (h *harness) assertAgree() {
 	h.t.Helper()
 	h.Settle()
-	driveFiles, _ := h.liveSyncedTree()
+	driveFiles, dups := h.liveSyncedTree()
+	if len(dups) > 0 {
+		h.t.Errorf("Drive holds more than one live item at %v", dups)
+	}
 	for _, dev := range h.devices {
 		if got := dev.contents(); !maps.Equal(got, driveFiles) {
 			h.t.Errorf("%s vault differs from Drive:\n%s", dev.name, describeDiff(got, driveFiles))
@@ -404,7 +407,6 @@ func describeDiff(vault, drive map[string]string) string {
 		paths[p] = true
 	}
 	sorted := slices.Sorted(maps.Keys(paths))
-	sort.Strings(sorted)
 	var b strings.Builder
 	for _, p := range sorted {
 		v, inVault := vault[p]

@@ -6,36 +6,22 @@
  * @packageDocumentation
  */
 
-import { type App, TextFileView } from 'obsidian';
 import { describe, expect, it } from 'vitest';
+import { makeTextFileView, makeWorkspaceApp } from '../test-helpers';
 import { OpenPathsTracker } from './open-paths';
 
-/** A workspace whose shown files and active file the test sets directly. */
-class FakeWorkspace {
-	shown: string[] = [];
-	active = '';
-
-	app(): App {
-		return {
-			workspace: {
-				iterateAllLeaves: (cb: (leaf: { view: TextFileView }) => void) => {
-					for (const path of this.shown) {
-						const view = Object.assign(Object.create(TextFileView.prototype) as TextFileView, {
-							file: { path },
-						});
-						cb({ view });
-					}
-				},
-				getActiveFile: () => (this.active ? { path: this.active } : null),
-			},
-		} as unknown as App;
-	}
-}
-
-function setup(): { ws: FakeWorkspace; sent: [string[], string][]; tracker: OpenPathsTracker } {
-	const ws = new FakeWorkspace();
+function setup(): {
+	ws: { shown: string[]; active: string };
+	sent: [string[], string][];
+	tracker: OpenPathsTracker;
+} {
+	const ws = { shown: [] as string[], active: '' };
 	const sent: [string[], string][] = [];
-	const tracker = new OpenPathsTracker(ws.app(), (paths, active) => {
+	const app = makeWorkspaceApp({
+		getViews: () => ws.shown.map((path) => makeTextFileView({ path })),
+		getActiveFilePath: () => ws.active || null,
+	});
+	const tracker = new OpenPathsTracker(app, (paths, active) => {
 		sent.push([paths, active]);
 		return Promise.resolve();
 	});

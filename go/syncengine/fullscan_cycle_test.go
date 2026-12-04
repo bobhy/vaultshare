@@ -11,21 +11,6 @@ import (
 	"vaultshare/go/syncstate"
 )
 
-// seedCachedFolders creates Drive folders under the root and records them in
-// the cache, as earlier scans would have.
-func seedCachedFolders(t *testing.T, eng *Engine, d *fakeDrive, names ...string) []string {
-	t.Helper()
-	ids := make([]string, 0, len(names))
-	for _, n := range names {
-		f := d.SeedFolder(d.rootID, n)
-		if err := eng.cache.PutFolders(context.Background(), []syncstate.FolderRecord{{DriveFolderID: f.ID, ParentID: d.rootID, Name: n, Path: n}}); err != nil {
-			t.Fatal(err)
-		}
-		ids = append(ids, f.ID)
-	}
-	return ids
-}
-
 // listedFolders records the folder IDs Full Scan lists, in order.
 type listedFolders struct {
 	mu  sync.Mutex

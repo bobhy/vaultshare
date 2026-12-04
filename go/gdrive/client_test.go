@@ -5,52 +5,28 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"vaultshare/go/syncstate"
 )
 
-func newTestClient(t *testing.T, handler http.HandlerFunc) (*Client, *httptest.Server) {
-	t.Helper()
-	srv := httptest.NewServer(handler)
-	t.Cleanup(srv.Close)
-
-	tm := NewTokenManager(srv.Client(), &memorySecrets{token: "rt-1"}, srv.URL)
-	tm.now = func() time.Time { return time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC) }
-	_, _ = tm.LoadFromSecrets(context.Background())
-	// Pre-populate valid token on relay handler or let test handle /google/token/refresh.
-	retry := RetryOptions{
-		MaxAttempts: 3,
-		BaseDelay:   time.Millisecond,
-		MaxDelay:    5 * time.Millisecond,
-		Sleep:       func(_ context.Context, _ time.Duration) error { return nil },
-		Jitter:      func(_ time.Duration) time.Duration { return 0 },
-	}
-	client := NewClient(srv.Client(), tm, retry)
-	client.SetEndpoints(srv.URL+"/drive/v3", srv.URL+"/upload/drive/v3")
-	return client, srv
-}
-
-func writeTokenRefresh(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write([]byte(`{"access_token":"tok-1","expires_in":3600}`))
-}
-
 func TestClientRetry401And429AndRevision404(t *testing.T) {
 	ctx := context.Background()
-	var getCalls atomic.Int32
-	var refreshCalls atomic.Int32
 
-	client, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/google/token/refresh":
-			refreshCalls.Add(1)
-			writeTokenRefresh(w)
-		case r.URL.Path == "/drive/v3/files/f-1":
+	t.Run("retries 401 with refreshed token and retries 429", func(t *testing.T) {
+		var getCalls atomic.Int32
+		var authHeaders [3]string
+
+		client, _, refreshCalls := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/drive/v3/files/f-1" {
+				http.NotFound(w, r)
+				return
+			}
 			n := getCalls.Add(1)
+			if n <= 3 {
+				authHeaders[n-1] = r.Header.Get("Authorization")
+			}
 			if n == 1 {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
@@ -59,50 +35,55 @@ func TestClientRetry401And429AndRevision404(t *testing.T) {
 				http.Error(w, "rate limit", http.StatusTooManyRequests)
 				return
 			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"id":"f-1","name":"Note.md","mimeType":"text/markdown","size":"5","headRevisionId":"r-9"}`))
-		case r.URL.Path == "/drive/v3/files/f-1/revisions/rev-old":
-			http.Error(w, "not found", http.StatusNotFound)
-		default:
-			http.NotFound(w, r)
+			writeJSON(w, map[string]string{
+				"id": "f-1", "name": "Note.md", "mimeType": "text/markdown", "size": "5", "headRevisionId": "r-9",
+			})
+		})
+
+		meta, found, err := client.GetFileMeta(ctx, "f-1")
+		if err != nil || !found || meta.HeadRevisionID != "r-9" {
+			t.Fatalf("GetFileMeta = (%+v, %v, %v)", meta, found, err)
+		}
+		if refreshCalls.Load() != 2 {
+			t.Fatalf("expected 2 token refreshes (initial + after 401), got %d", refreshCalls.Load())
+		}
+		if authHeaders[0] != "Bearer tok-1" || authHeaders[1] != "Bearer tok-2" || authHeaders[2] != "Bearer tok-2" {
+			t.Fatalf("unexpected Authorization progression across retries: %v", authHeaders)
 		}
 	})
 
-	meta, found, err := client.GetFileMeta(ctx, "f-1")
-	if err != nil || !found || meta.HeadRevisionID != "r-9" {
-		t.Fatalf("GetFileMeta = (%+v, %v, %v)", meta, found, err)
-	}
-	if refreshCalls.Load() != 2 {
-		t.Fatalf("expected 2 token refreshes (initial + after 401), got %d", refreshCalls.Load())
-	}
+	t.Run("DownloadRevision 404 returns not found without error", func(t *testing.T) {
+		client, _, _ := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/drive/v3/files/f-1/revisions/rev-old" && r.URL.Query().Get("alt") == "media" {
+				http.Error(w, "not found", http.StatusNotFound)
+				return
+			}
+			http.NotFound(w, r)
+		})
 
-	revBytes, revFound, err := client.DownloadRevision(ctx, "f-1", "rev-old")
-	if err != nil || revFound || revBytes != nil {
-		t.Fatalf("DownloadRevision 404 = (%v, %v, %v)", revBytes, revFound, err)
-	}
+		revBytes, revFound, err := client.DownloadRevision(ctx, "f-1", "rev-old")
+		if err != nil || revFound || revBytes != nil {
+			t.Fatalf("DownloadRevision 404 = (%v, %v, %v)", revBytes, revFound, err)
+		}
+	})
 }
 
 func TestCreateFileIdempotent409(t *testing.T) {
 	ctx := context.Background()
 	var genCalls atomic.Int32
 
-	client, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+	client, _, _ := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/google/token/refresh":
-			writeTokenRefresh(w)
 		case r.URL.Path == "/drive/v3/files":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"files":[]}`))
+			writeJSON(w, map[string]any{"files": []any{}})
 		case r.URL.Path == "/drive/v3/files/generateIds":
 			genCalls.Add(1)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"ids":["gen-id-1"]}`))
+			writeJSON(w, map[string]any{"ids": []string{"gen-id-1"}})
 		case r.URL.Path == "/upload/drive/v3/files":
 			// Simulate retried create after earlier timed-out success.
 			http.Error(w, "duplicate id", http.StatusConflict)
 		case r.URL.Path == "/drive/v3/files/gen-id-1":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"id":"gen-id-1","name":"a.md","size":"5","headRevisionId":"r-1"}`))
+			writeJSON(w, map[string]string{"id": "gen-id-1", "name": "a.md", "size": "5", "headRevisionId": "r-1"})
 		default:
 			http.NotFound(w, r)
 		}
@@ -121,24 +102,24 @@ func TestCreateFileIdempotent409(t *testing.T) {
 // NewStartPageToken. (Resumable uploads: upload_test.go.)
 func TestChangesPaging(t *testing.T) {
 	ctx := context.Background()
-	client, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+	client, _, _ := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/google/token/refresh":
-			writeTokenRefresh(w)
 		case r.Method == http.MethodGet && r.URL.Path == "/drive/v3/changes/startPageToken":
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(startPageTokenResp{StartPageToken: "start-42"})
+			writeJSON(w, startPageTokenResp{StartPageToken: "start-42"})
 		case r.URL.Path == "/drive/v3/changes":
-			pt := r.URL.Query().Get("pageToken")
-			w.Header().Set("Content-Type", "application/json")
+			q := r.URL.Query()
+			if q.Get("includeRemoved") != "true" || q.Get("spaces") != "drive" {
+				t.Errorf("changes.list missing expected query params: %s", r.URL.RawQuery)
+			}
+			pt := q.Get("pageToken")
 			if pt == "p1" {
-				_ = json.NewEncoder(w).Encode(driveChangesResponse{
+				writeJSON(w, driveChangesResponse{
 					NextPageToken: "p2",
 					Changes:       []ChangeItem{{FileID: "f-1", File: &DriveFile{ID: "f-1", Name: "Note.md"}}},
 				})
 				return
 			}
-			_ = json.NewEncoder(w).Encode(driveChangesResponse{
+			writeJSON(w, driveChangesResponse{
 				NewStartPageToken: "p3",
 				Changes:           []ChangeItem{{FileID: "f-gone", Removed: true}},
 			})
@@ -194,10 +175,8 @@ func TestLockCreateContextCancelAndEviction(t *testing.T) {
 func TestAccountIDAndUntrashFile(t *testing.T) {
 	ctx := context.Background()
 	var untrashBody string
-	client, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+	client, _, _ := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.URL.Path == "/google/token/refresh":
-			writeTokenRefresh(w)
 		case r.URL.Path == "/drive/v3/about" && r.Method == http.MethodGet:
 			if got := r.URL.Query().Get("fields"); got != "user(permissionId)" {
 				http.Error(w, "fields="+got, http.StatusBadRequest)

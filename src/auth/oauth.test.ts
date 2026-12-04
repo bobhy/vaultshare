@@ -1,5 +1,12 @@
-import { describe, expect, it, vi } from 'vitest';
-import type { App } from 'obsidian';
+/**
+ * Unit tests for legacy V1 coexistence detection, refresh-token secret keys,
+ * and OAuth CSRF state handling.
+ *
+ * @packageDocumentation
+ */
+
+import { describe, expect, it } from 'vitest';
+import { makeVaultApp } from '../test-helpers';
 import {
 	LEGACY_VAULT_SHARE_PLUGIN_ID,
 	OAuthFlow,
@@ -7,82 +14,48 @@ import {
 	refreshTokenSecretKey,
 } from './oauth';
 
-function makeMockApp(options: {
-	vaultName?: string;
-	enabledPlugins?: string[];
-	omitRegistry?: boolean;
-	communityPluginsJson?: string;
-}): App {
-	return {
-		vault: {
-			configDir: '.obsidian',
-			getName: () => options.vaultName ?? 'My Vault',
-			adapter: {
-				exists: vi.fn((p: string) => Promise.resolve(p === '.obsidian/community-plugins.json' && options.communityPluginsJson !== undefined)),
-				read: vi.fn(() => Promise.resolve(options.communityPluginsJson ?? '[]')),
-			},
-		},
-		...(options.omitRegistry
-			? {}
-			: {
-				plugins: {
-					enabledPlugins: new Set(options.enabledPlugins ?? []),
-				},
-			}),
-	} as unknown as App;
-}
-
 describe('isLegacyVaultShareEnabled', () => {
-	it('returns false when vault-share is absent or installed-but-disabled', async () => {
-		const app = makeMockApp({ enabledPlugins: ['other-plugin'] });
-		expect(await isLegacyVaultShareEnabled(app)).toBe(false);
-	});
-
-	it('returns true when vault-share is active in enabledPlugins', async () => {
-		const app = makeMockApp({ enabledPlugins: [LEGACY_VAULT_SHARE_PLUGIN_ID] });
-		expect(await isLegacyVaultShareEnabled(app)).toBe(true);
-	});
-
-	it('falls back to community-plugins.json when internal registry is absent', async () => {
-		const disabledApp = makeMockApp({ omitRegistry: true, communityPluginsJson: '["obsidian-git"]' });
-		expect(await isLegacyVaultShareEnabled(disabledApp)).toBe(false);
-
-		const enabledApp = makeMockApp({ omitRegistry: true, communityPluginsJson: '["vault-share"]' });
-		expect(await isLegacyVaultShareEnabled(enabledApp)).toBe(true);
+	it.each([
+		{ name: 'absent in plugin registry', opts: { enabledPlugins: ['other-plugin'] }, want: false },
+		{ name: 'active in plugin registry', opts: { enabledPlugins: [LEGACY_VAULT_SHARE_PLUGIN_ID] }, want: true },
+		{ name: 'fallback json without vault-share', opts: { omitRegistry: true, communityPluginsJson: '["obsidian-git"]' }, want: false },
+		{ name: 'fallback json with vault-share', opts: { omitRegistry: true, communityPluginsJson: '["vault-share"]' }, want: true },
+	])('$name', async ({ opts, want }) => {
+		expect(await isLegacyVaultShareEnabled(makeVaultApp(opts))).toBe(want);
 	});
 });
 
 describe('refreshTokenSecretKey', () => {
-	it('sanitizes vault name into a vaultshare-prefixed key', () => {
-		expect(refreshTokenSecretKey('Test Vault 1!')).toBe('vaultshare-test-vault-1-refresh-token');
-		expect(refreshTokenSecretKey('   ')).toBe('vaultshare-default-refresh-token');
+	it.each([
+		{ name: 'sanitizes punctuation and casing', vaultName: 'Test Vault 1!', want: 'vaultshare-test-vault-1-refresh-token' },
+		{ name: 'falls back to default on whitespace', vaultName: '   ', want: 'vaultshare-default-refresh-token' },
+	])('$name', ({ vaultName, want }) => {
+		expect(refreshTokenSecretKey(vaultName)).toBe(want);
 	});
 });
 
 describe('OAuthFlow', () => {
-	it('verifies one-time CSRF state and extracts refresh token', () => {
+	it('builds an authorization URL with drive.file scope and non-empty state', () => {
 		const flow = new OAuthFlow();
-		expect(() => flow.handleAuthCallback({ state: 'any', refresh_token: 'rt' })).toThrow('No pending OAuth login flow');
-
-		const authUrl = flow.getAuthorizationUrl();
-		const parsed = new URL(authUrl);
+		const parsed = new URL(flow.getAuthorizationUrl());
 		expect(parsed.searchParams.get('scope')).toBe('https://www.googleapis.com/auth/drive.file');
-		const state = parsed.searchParams.get('state') ?? '';
-		expect(state).not.toBe('');
-
-		expect(() => flow.handleAuthCallback({ state: 'wrong-state', refresh_token: 'rt' })).toThrow('state mismatch');
-
-		const url2 = flow.getAuthorizationUrl();
-		const state2 = new URL(url2).searchParams.get('state') ?? '';
-		expect(flow.handleAuthCallback({ state: state2, refresh_token: '  refresh-abc  ' })).toBe('refresh-abc');
-
-		// State is one-shot; replaying the same callback fails.
-		expect(() => flow.handleAuthCallback({ state: state2, refresh_token: 'refresh-abc' })).toThrow('No pending OAuth login flow');
+		expect(parsed.searchParams.get('state') ?? '').not.toBe('');
 	});
 
-	it('rejects callbacks missing refresh_token', () => {
+	it('consumes CSRF state once and trims the returned refresh token', () => {
 		const flow = new OAuthFlow();
 		const state = new URL(flow.getAuthorizationUrl()).searchParams.get('state') ?? '';
-		expect(() => flow.handleAuthCallback({ state })).toThrow('Refresh token missing');
+		expect(flow.handleAuthCallback({ state, refresh_token: '  refresh-abc  ' })).toBe('refresh-abc');
+		expect(() => flow.handleAuthCallback({ state, refresh_token: 'refresh-abc' })).toThrow('No pending OAuth login flow');
+	});
+
+	it.each([
+		{ name: 'no pending flow', start: false, params: () => ({ state: 'any', refresh_token: 'rt' }), error: 'No pending OAuth login flow' },
+		{ name: 'mismatched state', start: true, params: () => ({ state: 'wrong-state', refresh_token: 'rt' }), error: 'state mismatch' },
+		{ name: 'missing refresh_token', start: true, params: (state: string) => ({ state }), error: 'Refresh token missing' },
+	])('rejects callback with $name', ({ start, params, error }) => {
+		const flow = new OAuthFlow();
+		const state = start ? (new URL(flow.getAuthorizationUrl()).searchParams.get('state') ?? '') : '';
+		expect(() => flow.handleAuthCallback(params(state))).toThrow(error);
 	});
 });

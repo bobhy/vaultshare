@@ -4,33 +4,9 @@
  * @packageDocumentation
  */
 
-import type { Plugin } from 'obsidian';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { registerSyncTriggers, reportVisibility, type SyncTriggerTarget } from './sync-triggers';
-
-type Handler = () => void;
-
-/** Records the handlers a plugin registers, by event name. */
-function fakePlugin(): { plugin: Plugin; fire: (event: string) => Promise<void> } {
-	const handlers = new Map<string, Handler>();
-	const plugin = {
-		registerDomEvent: (_el: unknown, type: string, cb: Handler) => handlers.set(type, cb),
-		registerEvent: () => undefined,
-		app: {
-			workspace: {
-				on: (name: string, cb: Handler) => {
-					handlers.set(name, cb);
-					return {};
-				},
-			},
-		},
-	} as unknown as Plugin;
-	const fire = async (event: string): Promise<void> => {
-		handlers.get(event)?.();
-		await new Promise((resolve) => setTimeout(resolve, 0)); // let the promise chains run
-	};
-	return { plugin, fire };
-}
+import { makeFakePlugin } from './test-helpers';
 
 function fakeEngine(): { engine: SyncTriggerTarget; calls: string[] } {
 	const calls: string[] = [];
@@ -67,7 +43,7 @@ describe('registerSyncTriggers', () => {
 		{ name: 'back online', event: 'online', state: 'visible', want: ['requestPoll(online)'] },
 		{ name: 'active editor changed', event: 'active-leaf-change', state: 'visible', want: ['requestPoll(focus)'] },
 	])('$name', async ({ event, state, want }) => {
-		const { plugin, fire } = fakePlugin();
+		const { plugin, fire } = makeFakePlugin();
 		const { engine, calls } = fakeEngine();
 		registerSyncTriggers(plugin, () => engine);
 		doc.visibilityState = state;
@@ -76,7 +52,7 @@ describe('registerSyncTriggers', () => {
 	});
 
 	it('reports hidden even when the flush fails', async () => {
-		const { plugin, fire } = fakePlugin();
+		const { plugin, fire } = makeFakePlugin();
 		const { engine, calls } = fakeEngine();
 		engine.flushHighPriority = () => Promise.reject(new Error('offline'));
 		registerSyncTriggers(plugin, () => engine);
@@ -85,26 +61,34 @@ describe('registerSyncTriggers', () => {
 		expect(calls).toEqual(['setVisible(false)']);
 	});
 
-	it.each(['hidden', 'visible'])(
-		'does nothing while the engine is not running, and reaches it once started (%s)',
-		async (state) => {
-			const { plugin, fire } = fakePlugin();
-			const { engine, calls } = fakeEngine();
-			let running = false;
-			registerSyncTriggers(plugin, () => (running ? engine : null));
-			doc.visibilityState = state;
-			const events = ['visibilitychange', 'online', 'active-leaf-change'];
-			for (const event of events) {
-				await fire(event);
-			}
-			expect(calls).toEqual([]);
-			running = true;
-			for (const event of events) {
-				await fire(event);
-			}
-			expect(calls).not.toEqual([]);
+	it.each([
+		{
+			name: 'hidden',
+			state: 'hidden',
+			wantAfterStart: ['setVisible(false)', 'flush', 'requestPoll(online)', 'requestPoll(focus)'],
 		},
-	);
+		{
+			name: 'visible',
+			state: 'visible',
+			wantAfterStart: ['requestPoll(visible)', 'requestPoll(online)', 'requestPoll(focus)'],
+		},
+	])('does nothing while not running, and reaches engine once started ($name)', async ({ state, wantAfterStart }) => {
+		const { plugin, fire } = makeFakePlugin();
+		const { engine, calls } = fakeEngine();
+		let running = false;
+		registerSyncTriggers(plugin, () => (running ? engine : null));
+		doc.visibilityState = state;
+		const events = ['visibilitychange', 'online', 'active-leaf-change'];
+		for (const event of events) {
+			await fire(event);
+		}
+		expect(calls).toEqual([]);
+		running = true;
+		for (const event of events) {
+			await fire(event);
+		}
+		expect(calls).toEqual(wantAfterStart);
+	});
 
 	it.each([
 		{ state: 'hidden', want: ['setVisible(false)'] },

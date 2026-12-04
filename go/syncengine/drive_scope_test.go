@@ -2,57 +2,15 @@ package syncengine
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 
 	"vaultshare/go/gdrive"
 	"vaultshare/go/settings"
 	"vaultshare/go/syncstate"
 )
-
-// faultyStore wraps a Store and fails PutFile for chosen paths and, when
-// set, ResetSyncScope (failReset) or MigrateFilePath (failMigrate).
-type faultyStore struct {
-	syncstate.Store
-	mu          sync.Mutex
-	failPut     map[string]bool
-	failReset   bool
-	failMigrate bool
-}
-
-func (s *faultyStore) MigrateFilePath(ctx context.Context, oldPath, newPath string, updated syncstate.FileRecord) error {
-	s.mu.Lock()
-	fail := s.failMigrate
-	s.mu.Unlock()
-	if fail {
-		return errors.New("injected MigrateFilePath failure")
-	}
-	return s.Store.MigrateFilePath(ctx, oldPath, newPath, updated)
-}
-
-func (s *faultyStore) PutFile(ctx context.Context, rec syncstate.FileRecord) error {
-	s.mu.Lock()
-	fail := s.failPut[rec.Path]
-	s.mu.Unlock()
-	if fail {
-		return errors.New("injected PutFile failure")
-	}
-	return s.Store.PutFile(ctx, rec)
-}
-
-func (s *faultyStore) ResetSyncScope(ctx context.Context) error {
-	s.mu.Lock()
-	fail := s.failReset
-	s.mu.Unlock()
-	if fail {
-		return errors.New("injected ResetSyncScope failure")
-	}
-	return s.Store.ResetSyncScope(ctx)
-}
 
 func TestForgettingRemovedFolderKeepsSameNamedTwin(t *testing.T) {
 	ctx := context.Background()

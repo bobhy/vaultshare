@@ -3,6 +3,7 @@ package syncengine
 import (
 	"context"
 	"regexp"
+	"strings"
 	"testing"
 
 	"vaultshare/go/gdrive"
@@ -11,24 +12,6 @@ import (
 )
 
 var uuidV4 = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
-
-// fileNamed returns the Drive file called name (trashed or not), failing the
-// test unless there is exactly one.
-func (d *fakeDrive) fileNamed(t *testing.T, name string) gdrive.DriveFile {
-	t.Helper()
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	var found []gdrive.DriveFile
-	for _, n := range d.nodes {
-		if n.file.Name == name {
-			found = append(found, n.file)
-		}
-	}
-	if len(found) != 1 {
-		t.Fatalf("want one Drive file named %q, found %d", name, len(found))
-	}
-	return found[0]
-}
 
 func TestEngineCreatesClientIDOnceAndKeepsIt(t *testing.T) {
 	ctx := context.Background()
@@ -170,4 +153,124 @@ func TestCrashAfterUploadRebaselines(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNoUploadOfContentDriveHas(t *testing.T) {
+	ctx := context.Background()
+	eng, v, d, _ := startedEngine(t, settings.DefaultSettings())
+	syncedNote(t, eng, v, d, d.rootID, "n.md", "same")
+	updates := 0
+	d.beforeUpdateHook = func(string) { updates++ }
+	v.SetFile("n.md", "same", 1_700_000_009_000)
+	if err := eng.resolvePath(ctx, "n.md"); err != nil {
+		t.Fatalf("resolvePath: %v", err)
+	}
+	if updates != 0 {
+		t.Fatalf("uploaded content Drive already has (%d updates)", updates)
+	}
+}
+
+func TestLostWriteDetection(t *testing.T) {
+	cases := []struct {
+		name string
+		path string
+		run  func(h *harness, a, b *device)
+		want []string // substrings every device's file must contain
+		warn bool     // whether A logs fetching buried revisions
+		lost bool     // whether A reports a lost write
+	}{
+		{
+			name: "binary edited twice by another device", path: "p.bin",
+			run: func(h *harness, a, b *device) {
+				h.Edit(a, "p.bin", "v1")
+				h.Settle()
+				h.Edit(a, "p.bin", "v2 by A")
+				h.Settle()
+				h.Edit(b, "p.bin", "v3 by B")
+				h.Step(b)
+				h.Edit(b, "p.bin", "v4 by B")
+				h.Step(b)
+			},
+			want: []string{"v4 by B"},
+		},
+		{
+			name: "text edited twice elsewhere while edited here", path: "n.md",
+			run: func(h *harness, a, b *device) {
+				h.Edit(a, "n.md", "1\n2\n3\n4\n5\n")
+				h.Settle()
+				h.Edit(a, "n.md", "1-A\n2\n3\n4\n5\n")
+				h.Settle()
+				h.Edit(b, "n.md", "1-A\n2\n3-B\n4\n5\n")
+				h.Step(b)
+				h.Edit(b, "n.md", "1-A\n2\n3-B\n4\n5-B\n")
+				h.Step(b)
+				h.Edit(a, "n.md", "1-A\n2-A\n3\n4\n5\n")
+			},
+			want: []string{"1-A", "2-A", "3-B", "5-B"}, warn: true,
+		},
+		{
+			name: "lost write buried under a later edit", path: "n.md",
+			run: func(h *harness, a, b *device) {
+				h.Edit(a, "n.md", "1\n2\n3\n4\n5\n")
+				h.Settle()
+				b.BeforeNextUpdate(func(string) {
+					h.Edit(a, "n.md", "1-A\n2\n3\n4\n5\n")
+					h.Step(a)
+				})
+				h.Edit(b, "n.md", "1\n2\n3\n4\n5-B\n")
+				h.Step(b)
+				h.Edit(b, "n.md", "1\n2\n3-B\n4\n5-B\n")
+				h.Step(b)
+			},
+			want: []string{"1-A", "3-B", "5-B"}, warn: true, lost: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, "A", "B")
+			a, b := h.Device("A"), h.Device("B")
+			tc.run(h, a, b)
+			h.Settle()
+			for _, dev := range []*device{a, b} {
+				got, _ := dev.vault.GetText(tc.path)
+				for _, w := range tc.want {
+					if !strings.Contains(got, w) {
+						t.Fatalf("%s lost %q: %q", dev.name, w, got)
+					}
+				}
+				if c := dev.eng.ListConflicts(); len(c) != 0 {
+					t.Fatalf("%s raised conflicts %+v", dev.name, c)
+				}
+			}
+			if got := logged(a, "replaced this device's edit"); got != tc.lost {
+				t.Fatalf("lost write reported = %v, want %v", got, tc.lost)
+			}
+			if got := logged(a, "Fetching earlier Drive revisions"); got != tc.warn {
+				t.Fatalf("buried-revision warning logged = %v, want %v", got, tc.warn)
+			}
+			h.assertAgree()
+		})
+	}
+
+	t.Run("pruned revision settles without false conflict", func(t *testing.T) {
+		h := newHarness(t, "A", "B")
+		a, b := h.Device("A"), h.Device("B")
+		h.Edit(a, "n.md", "1\n2\n3\n")
+		h.Settle()
+		h.Edit(a, "n.md", "1-A\n2\n3\n")
+		h.Settle()
+		h.Edit(b, "n.md", "1-A\n2-B\n3\n")
+		h.Step(b)
+		h.Edit(b, "n.md", "1-A\n2-B\n3-B\n")
+		h.Step(b)
+		h.drive.PruneRevisions(h.drive.fileNamed(t, "n.md").ID)
+		h.Settle()
+		if c := a.eng.ListConflicts(); len(c) != 0 {
+			t.Fatalf("a pruned revision raised conflicts %+v", c)
+		}
+		if !logged(a, "no longer available") {
+			t.Fatalf("the check didn't reach the pruned revision")
+		}
+		h.AssertConverged("1-A", "2-B", "3-B")
+	})
 }

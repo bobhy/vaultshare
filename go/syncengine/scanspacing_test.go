@@ -26,6 +26,12 @@ func (c *driveCalls) add(kind string) {
 	c.mu.Unlock()
 }
 
+func (c *driveCalls) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.kinds)
+}
+
 func (c *driveCalls) first(kind string) (time.Time, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -127,7 +133,7 @@ func TestResumeDrainsPromptly(t *testing.T) {
 		if err := eng.Pause(context.Background()); err != nil {
 			t.Fatalf("Pause: %v", err)
 		}
-		before := len(calls.kinds)
+		before := calls.count()
 		resumedAt := time.Now()
 		if err := eng.Resume(context.Background()); err != nil {
 			t.Fatalf("Resume: %v", err)

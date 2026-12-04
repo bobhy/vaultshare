@@ -12,39 +12,6 @@ import (
 	"vaultshare/go/syncstate"
 )
 
-// syncedNotes seeds and baseline-syncs n notes f00.md, f01.md, ... at the vault root.
-func syncedNotes(t *testing.T, eng *Engine, v *fakeVault, d *fakeDrive, n int) []gdrive.DriveFile {
-	t.Helper()
-	files := make([]gdrive.DriveFile, n)
-	for i := range files {
-		files[i] = syncedNote(t, eng, v, d, d.rootID, fmt.Sprintf("f%02d.md", i), fmt.Sprintf("content %d", i))
-	}
-	return files
-}
-
-// purgeDriveFiles deletes files from the fake Drive outright (Drive 404s from now on).
-func purgeDriveFiles(d *fakeDrive, files []gdrive.DriveFile) {
-	for _, f := range files {
-		d.PurgeFile(f.ID)
-	}
-}
-
-// removeLocalFiles makes local files vanish with no trash copy and no delete event.
-func removeLocalFiles(v *fakeVault, files []gdrive.DriveFile) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	for _, f := range files {
-		delete(v.files, f.Name)
-	}
-}
-
-// noticesOf joins the sink's Notices.
-func noticesOf(s *fakeSink) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return strings.Join(s.notices, "\n")
-}
-
 func TestMassDeletionGuardCountsMissingFiles(t *testing.T) {
 	type source struct {
 		name string
@@ -547,5 +514,123 @@ func TestFullScanQueuesGoneFilesWhenWalkStops(t *testing.T) {
 	}
 	if !eng.isQueuedForTest("Docs/gone.md") {
 		t.Fatalf("a file found gone before the walk stopped must still be queued")
+	}
+}
+
+func TestWouldBeMissingSeesLiveCopyAtPath(t *testing.T) {
+	cases := []struct {
+		name     string
+		liveTwin bool
+		missing  bool
+	}{
+		{name: "nothing at the path", liveTwin: false, missing: true},
+		{name: "a live copy at the path", liveTwin: true, missing: false},
+	}
+	for _, tc := range cases {
+		for _, cached := range []bool{false, true} {
+			name := tc.name + ", fresh lookup"
+			if cached {
+				name = tc.name + ", one listing per folder"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx := context.Background()
+				eng, v, d, _ := startedEngine(t, settings.DefaultSettings())
+				df := syncedNote(t, eng, v, d, d.rootID, "n.md", "one")
+				d.PurgeFile(df.ID)
+				if tc.liveTwin {
+					d.SeedFile(d.rootID, "n.md", "twin", 1_700_000_000_900, "")
+				}
+				var live *liveNames
+				if cached {
+					live = &liveNames{}
+				}
+				if got := eng.wouldBeMissing(ctx, "n.md", live); got != tc.missing {
+					t.Fatalf("wouldBeMissing = %v, want %v", got, tc.missing)
+				}
+			})
+		}
+	}
+}
+
+func TestTrashedSyncRootHold(t *testing.T) {
+	t.Run("expected hold is not logged or retried", func(t *testing.T) {
+		ctx := context.Background()
+		eng, v, d, _ := startedEngine(t, settings.DefaultSettings())
+		d.SetTrashed(d.rootID, true)
+		v.SetFile("new.md", "fresh", 1_700_000_000_900)
+		eng.enqueue("new.md", PriorityHigh, "test", 0)
+		task := eng.takeJobIgnoringHoldsForTest()
+		if task == nil {
+			t.Fatalf("expected new.md queued")
+		}
+		err := eng.executeTask(ctx, task)
+		eng.finishJob(ctx, task, err)
+		if n := eng.retryAttemptsForTest("new.md"); n != 0 {
+			t.Fatalf("a trashed-folder hold was put in the retry set (%d attempts)", n)
+		}
+		for _, l := range eng.GetLogs(settings.LogError) {
+			if strings.Contains(l.Message+l.Detail, "new.md") {
+				t.Fatalf("a trashed-folder hold was logged as a failure: %s", l.Message)
+			}
+		}
+	})
+
+	t.Run("restored sync root requeues held uploads", func(t *testing.T) {
+		ctx := context.Background()
+		eng, v, d, _ := startedEngine(t, settings.DefaultSettings())
+		d.SetTrashed(d.rootID, true)
+		eng.setSyncRootTrashed(true)
+		v.SetFile("new.md", "fresh", 1_700_000_000_900)
+		eng.enqueue("new.md", PriorityHigh, "test", 0)
+		task := eng.takeJobIgnoringHoldsForTest()
+		if task == nil {
+			t.Fatalf("expected new.md queued")
+		}
+		err := eng.executeTask(ctx, task)
+		eng.finishJob(ctx, task, err)
+		if eng.isQueuedForTest("new.md") {
+			t.Fatalf("setup: new.md should be held, not queued")
+		}
+		eng.setSyncRootTrashed(false)
+		if !eng.isQueuedForTest("new.md") {
+			t.Fatalf("new.md wasn't queued again when the sync folder was restored")
+		}
+	})
+}
+
+func TestListConflictsMergeable(t *testing.T) {
+	local := &syncstate.LocalFileState{MtimeMs: 1}
+	live := syncstate.DriveVersionState{FileID: "d1"}
+	live2 := syncstate.DriveVersionState{FileID: "d2"}
+	trashed := syncstate.DriveVersionState{FileID: "d3", Trashed: true}
+	cases := []struct {
+		name, path, kind string
+		local            *syncstate.LocalFileState
+		drive            []syncstate.DriveVersionState
+		want             bool
+	}{
+		{"text versions", "n.md", syncstate.ConflictVersions, local, []syncstate.DriveVersionState{live}, true},
+		{"text missing, live Drive copy", "m.md", syncstate.ConflictMissing, local, []syncstate.DriveVersionState{live}, true},
+		{"two Drive copies, no local", "d.md", syncstate.ConflictVersions, nil, []syncstate.DriveVersionState{live, live2}, true},
+		{"Drive copy trashed", "t.md", syncstate.ConflictMissing, local, []syncstate.DriveVersionState{trashed}, false},
+		{"local deleted", "x.md", syncstate.ConflictMissing, &syncstate.LocalFileState{DeletedAtMs: 5}, []syncstate.DriveVersionState{live}, false},
+		{"no Drive copy", "o.md", syncstate.ConflictMissing, local, nil, false},
+		{"text markers", "k.md", syncstate.ConflictMarkers, local, []syncstate.DriveVersionState{live}, false},
+		{"binary versions", "p.png", syncstate.ConflictVersions, local, []syncstate.DriveVersionState{live}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, _, _, _ := startedEngine(t, settings.DefaultSettings())
+			if err := eng.cache.PutFile(context.Background(), syncstate.FileRecord{
+				Path: tc.path, Local: tc.local, DriveVersions: tc.drive,
+				Conflict: &syncstate.ConflictState{Kind: tc.kind},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			items := eng.ListConflicts()
+			if len(items) != 1 || items[0].Mergeable != tc.want {
+				t.Fatalf("got %+v, want one item with mergeable=%v", items, tc.want)
+			}
+		})
 	}
 }

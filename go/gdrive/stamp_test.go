@@ -50,17 +50,29 @@ func (r *recordedMeta) last(t *testing.T) map[string]any {
 }
 
 // multipartMeta returns the first (metadata) part of a multipart/related body.
+// Called inside an HTTP handler goroutine, so it reports errors via t.Errorf
+// rather than t.Fatalf.
 func multipartMeta(t *testing.T, r *http.Request) []byte {
 	t.Helper()
-	_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil {
-		t.Fatalf("Content-Type: %v", err)
+		t.Errorf("Content-Type: %v", err)
+		return nil
+	}
+	if mediaType != "multipart/related" {
+		t.Errorf("Content-Type media type = %q, want multipart/related", mediaType)
+		return nil
 	}
 	part, err := multipart.NewReader(r.Body, params["boundary"]).NextPart()
 	if err != nil {
-		t.Fatalf("metadata part: %v", err)
+		t.Errorf("metadata part: %v", err)
+		return nil
 	}
-	b, _ := io.ReadAll(part)
+	b, err := io.ReadAll(part)
+	if err != nil {
+		t.Errorf("read metadata part: %v", err)
+		return nil
+	}
 	return b
 }
 

@@ -144,13 +144,21 @@ func TestNormalizeOpenLockTimeout(t *testing.T) {
 }
 
 func TestResolveSyncRootFolder(t *testing.T) {
-	if got := ResolveSyncRootFolder("My: Vault/1?", ""); got != "My- Vault-1-" {
-		t.Errorf("ResolveSyncRootFolder sanitized = %q", got)
+	cases := []struct {
+		name      string
+		vaultName string
+		custom    string
+		want      string
+	}{
+		{name: "sanitizes vault name", vaultName: "My: Vault/1?", custom: "", want: "My- Vault-1-"},
+		{name: "uses custom root", vaultName: "Ignored", custom: "CustomRoot", want: "CustomRoot"},
+		{name: "falls back to Vault", vaultName: "...", custom: "", want: "Vault"},
 	}
-	if got := ResolveSyncRootFolder("Ignored", "CustomRoot"); got != "CustomRoot" {
-		t.Errorf("ResolveSyncRootFolder custom = %q", got)
-	}
-	if got := ResolveSyncRootFolder("...", ""); got != "Vault" {
-		t.Errorf("ResolveSyncRootFolder fallback = %q", got)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ResolveSyncRootFolder(tc.vaultName, tc.custom); got != tc.want {
+				t.Errorf("ResolveSyncRootFolder(%q, %q) = %q, want %q", tc.vaultName, tc.custom, got, tc.want)
+			}
+		})
 	}
 }

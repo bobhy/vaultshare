@@ -1,5 +1,5 @@
 /**
- * Minimal Obsidian API mock for Vitest unit tests running in Node.js.
+ * Obsidian API mock for Vitest unit tests running in Node.js.
  *
  * @packageDocumentation
  */
@@ -8,85 +8,317 @@ import type { RequestUrlParam, RequestUrlResponse } from 'obsidian';
 
 /** Mirrors Obsidian's `Platform` flags for unit tests. */
 export const Platform = {
-	isIosApp: false,
+	isDesktop: true,
+	isDesktopApp: true,
 	isMobile: false,
+	isMobileApp: false,
+	isIosApp: false,
+	isAndroidApp: false,
 };
 
-/** Minimal `Notice` mock for unit tests. */
+/** Recorded notice entry for unit-test assertions. */
+export interface RecordedNotice {
+	/** Notice message text. */
+	message: string;
+	/** Duration argument passed to `new Notice(message, duration)`. */
+	duration?: number;
+}
+
+/** Minimal `Notice` mock that records constructed instances for assertions. */
 export class Notice {
-	readonly message: string;
-	readonly timeout?: number;
+	/** All notices constructed since the last `Notice.reset()`. */
+	static readonly instances: RecordedNotice[] = [];
+
+	/** Clears recorded notice instances. */
+	static reset(): void {
+		Notice.instances.length = 0;
+	}
+
+	message: string;
+	readonly duration?: number;
 
 	/** Records the notice message and optional duration. */
-	constructor(message: string, timeout?: number) {
+	constructor(message: string, duration?: number) {
 		this.message = message;
-		this.timeout = timeout;
+		this.duration = duration;
+		Notice.instances.push({ message, duration });
+	}
+
+	/** Updates the notice message. */
+	setMessage(message: string): this {
+		this.message = message;
+		return this;
+	}
+
+	/** No-op hide stub. */
+	hide(): void {
+		// no-op in unit tests
 	}
 }
 
-/** Mirrors Obsidian's `normalizePath` for flat and nested POSIX vault paths. */
+/** Mirrors Obsidian's `normalizePath` (NFC, NBSP replacement, POSIX slashes). */
 export function normalizePath(path: string): string {
 	return path
+		.normalize('NFC')
+		.replace(/[\u00A0\u202F]/g, ' ')
 		.replace(/\\/g, '/')
 		.replace(/\/+/g, '/')
 		.replace(/^\/+|\/+$/g, '');
 }
 
-/** Minimal `Events` mock supporting `on`, `offref`, and `trigger`. */
+type EventCallback = (...data: unknown[]) => unknown;
+
+interface RegisteredListener {
+	callback: EventCallback;
+	ctx?: unknown;
+}
+
+/** Minimal `Events` mock supporting `on`, `off`, `offref`, `trigger`, and `tryTrigger`. */
 export class Events {
-	private readonly listeners = new Map<string, Set<(...data: unknown[]) => unknown>>();
+	private readonly listeners = new Map<string, Set<RegisteredListener>>();
 
 	/** Registers a callback for the named event and returns an `EventRef` handle. */
-	on(name: string, callback: (...data: unknown[]) => unknown): { name: string; callback: (...data: unknown[]) => unknown } {
+	on(name: string, callback: EventCallback, ctx?: unknown): { name: string; callback: EventCallback; ctx?: unknown } {
 		let set = this.listeners.get(name);
 		if (!set) {
 			set = new Set();
 			this.listeners.set(name, set);
 		}
-		set.add(callback);
-		return { name, callback };
+		const entry: RegisteredListener = { callback, ctx };
+		set.add(entry);
+		return { name, callback, ctx };
+	}
+
+	/** Removes a callback registered for `name`. */
+	off(name: string, callback: EventCallback): void {
+		const set = this.listeners.get(name);
+		if (!set) {
+			return;
+		}
+		for (const entry of set) {
+			if (entry.callback === callback) {
+				set.delete(entry);
+			}
+		}
 	}
 
 	/** Removes a previously registered event reference. */
-	offref(ref: { name: string; callback: (...data: unknown[]) => unknown }): void {
-		this.listeners.get(ref.name)?.delete(ref.callback);
+	offref(ref: { name: string; callback: EventCallback }): void {
+		this.off(ref.name, ref.callback);
 	}
 
-	/** Invokes all listeners registered for the named event. */
+	/** Invokes all listeners for `name`, isolating exceptions as Obsidian does. */
 	trigger(name: string, ...data: unknown[]): void {
 		const set = this.listeners.get(name);
 		if (!set) {
 			return;
 		}
-		for (const cb of set) {
-			cb(...data);
+		for (const entry of [...set]) {
+			try {
+				entry.callback.apply(entry.ctx, data);
+			} catch {
+				// Obsidian isolates listener exceptions so remaining listeners run.
+			}
+		}
+	}
+
+	/** Invokes a single event reference with `args`. */
+	tryTrigger(evt: { callback: EventCallback; ctx?: unknown }, args: unknown[]): void {
+		try {
+			evt.callback.apply(evt.ctx, args);
+		} catch {
+			// Obsidian isolates listener exceptions.
 		}
 	}
 }
 
-/** Minimal `PluginSettingTab` stub for tests importing settings modules. */
+/** Minimal `Component` lifecycle base class. */
+export class Component {
+	/** Registers a cleanup callback. */
+	register(_cb: () => unknown): void {
+		// no-op in unit tests
+	}
+
+	/** Registers an event reference for cleanup. */
+	registerEvent(_eventRef: unknown): void {
+		// no-op in unit tests
+	}
+
+	/** Registers a DOM event listener for cleanup. */
+	registerDomEvent(_el: unknown, _type: string, _callback: (...args: unknown[]) => unknown): void {
+		// no-op in unit tests
+	}
+
+	/** Registers an interval handle for cleanup. */
+	registerInterval(id: number): number {
+		return id;
+	}
+}
+
+/** Minimal `Plugin` base class for tests importing `src/main.ts` or plugin helpers. */
+export class Plugin extends Component {
+	app: unknown;
+	manifest: unknown;
+
+	/** Stores `app` and `manifest` references. */
+	constructor(app?: unknown, manifest?: unknown) {
+		super();
+		this.app = app;
+		this.manifest = manifest;
+	}
+}
+
+/** Minimal `TAbstractFile` base class. */
+export class TAbstractFile {
+	path: string;
+	name: string;
+
+	/** Initializes path and basename. */
+	constructor(path = '') {
+		this.path = path;
+		const idx = path.lastIndexOf('/');
+		this.name = idx >= 0 ? path.slice(idx + 1) : path;
+	}
+}
+
+/** Minimal `TFile` mock extending `TAbstractFile`. */
+export class TFile extends TAbstractFile {
+	stat: { ctime: number; mtime: number; size: number };
+	basename: string;
+	extension: string;
+
+	/** Initializes file path, name, extension, and stat. */
+	constructor(path = '', stat = { ctime: 0, mtime: 0, size: 0 }) {
+		super(path);
+		this.stat = stat;
+		const dot = this.name.lastIndexOf('.');
+		this.basename = dot >= 0 ? this.name.slice(0, dot) : this.name;
+		this.extension = dot >= 0 ? this.name.slice(dot + 1) : '';
+	}
+}
+
+/** Minimal `TFolder` mock extending `TAbstractFile`. */
+export class TFolder extends TAbstractFile {
+	children: TAbstractFile[] = [];
+}
+
+/** Minimal `PluginSettingTab` stub supporting Obsidian 1.13+ declarative settings. */
 export class PluginSettingTab {
 	app: unknown;
 	plugin: unknown;
+	containerEl: unknown = {};
 
 	/** Stores references for mocked tab construction. */
 	constructor(app: unknown, plugin: unknown) {
 		this.app = app;
 		this.plugin = plugin;
 	}
+
+	/** Default declarative settings hook (overridden by subclasses). */
+	getSettingDefinitions(): unknown[] {
+		return [];
+	}
+
+	/** Default display stub. */
+	display(): void {
+		// no-op
+	}
+
+	/** Default hide stub. */
+	hide(): void {
+		// no-op
+	}
+
+	/** No-op declarative settings update stub. */
+	update(): void {
+		// no-op
+	}
+
+	/** No-op declarative settings DOM refresh stub. */
+	refreshDomState(): void {
+		// no-op
+	}
 }
 
-/** Minimal `ItemView` stub for unit tests. */
-export class ItemView {}
+/** Minimal `ItemView` stub extending `Component`. */
+export class ItemView extends Component {
+	leaf: unknown;
+	containerEl: unknown = {};
+	contentEl: unknown = {};
 
-/** Minimal `MarkdownView` stub for unit tests. */
-export class MarkdownView {}
+	/** Stores the workspace leaf. */
+	constructor(leaf?: unknown) {
+		super();
+		this.leaf = leaf;
+	}
+}
 
-/** Minimal `TextFileView` stub for unit tests. */
-export class TextFileView {}
+/** Minimal `TextFileView` stub extending `ItemView`. */
+export class TextFileView extends ItemView {
+	file: TFile | null = null;
 
-/** Minimal `TFile` stub for unit tests. */
-export class TFile {}
+	/** Default no-op save stub. */
+	save(): Promise<void> {
+		return Promise.resolve();
+	}
+}
+
+/** Minimal `MarkdownView` stub extending `TextFileView`. */
+export class MarkdownView extends TextFileView {
+	editor: unknown;
+}
+
+/** Minimal `ButtonComponent` stub for UI view imports. */
+export class ButtonComponent {
+	/** Stores container element. */
+	constructor(_containerEl?: unknown) {}
+
+	/** Sets button text. */
+	setButtonText(_name: string): this {
+		return this;
+	}
+
+	/** Marks button as CTA. */
+	setCta(): this {
+		return this;
+	}
+
+	/** Marks button as warning. */
+	setWarning(): this {
+		return this;
+	}
+
+	/** Disables or enables button. */
+	setDisabled(_disabled: boolean): this {
+		return this;
+	}
+
+	/** Registers click handler. */
+	onClick(_cb: () => unknown): this {
+		return this;
+	}
+}
+
+/** Minimal `DropdownComponent` stub for UI view imports. */
+export class DropdownComponent {
+	/** Stores container element. */
+	constructor(_containerEl?: unknown) {}
+
+	/** Adds an option. */
+	addOption(_value: string, _display: string): this {
+		return this;
+	}
+
+	/** Sets selected value. */
+	setValue(_value: string): this {
+		return this;
+	}
+
+	/** Registers change handler. */
+	onChange(_cb: (value: string) => unknown): this {
+		return this;
+	}
+}
 
 /** No-op `setIcon` mock setting a data attribute on the element when present. */
 export function setIcon(el: { setAttribute?: (k: string, v: string) => void }, icon: string): void {
@@ -94,6 +326,6 @@ export function setIcon(el: { setAttribute?: (k: string, v: string) => void }, i
 }
 
 /** Fallback stub for `requestUrl`; unit tests inject a mock requester directly. */
-export function requestUrl(_request: RequestUrlParam): Promise<RequestUrlResponse> {
+export function requestUrl(_request: RequestUrlParam | string): Promise<RequestUrlResponse> {
 	return Promise.reject(new Error('requestUrl mock not configured'));
 }

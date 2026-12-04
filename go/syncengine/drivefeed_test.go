@@ -8,13 +8,9 @@ import (
 	"testing"
 
 	"vaultshare/go/gdrive"
+	"vaultshare/go/settings"
 	"vaultshare/go/syncstate"
 )
-
-// storedToken returns the change token dev has committed.
-func storedToken(dev *device) string {
-	return dev.eng.cache.ChangeToken().StartPageToken
-}
 
 // TestFeedAppliedPageByPage covers rewrite plan P4.6: a path on the first page
 // is queued, and known as a pending remote change, before the next page is even
@@ -213,5 +209,120 @@ func TestIsRejectedToken(t *testing.T) {
 				t.Fatalf("isRejectedToken = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestBatchCommitGuards(t *testing.T) {
+	t.Run("not committed past unrun or canceled task", func(t *testing.T) {
+		for _, stopErr := range []error{errJobReturned, context.Canceled} {
+			t.Run(stopErr.Error(), func(t *testing.T) {
+				eng, _, _, _ := startedEngine(t, settings.DefaultSettings())
+				eng.addToBatch([]string{"a.md"})
+				task := eng.takeJobIgnoringHoldsForTest()
+				token := call(eng, func(r chan string) any { return msgJobDone{task: task, err: stopErr, reply: r} })
+				drained := call(eng, func(r chan string) any { return msgBatchDrained{newStartToken: "tok-new", reply: r} })
+				if token != "" || drained != "" {
+					t.Fatalf("token committed past an unrun task (done=%q drained=%q)", token, drained)
+				}
+			})
+		}
+	})
+
+	t.Run("waits for requeued path", func(t *testing.T) {
+		eng, _, _, _ := startedEngine(t, settings.DefaultSettings())
+		eng.addToBatch([]string{"a.md"})
+		first := eng.takeJobIgnoringHoldsForTest()
+		eng.addToBatch([]string{"a.md"}) // a later page, while the first task runs
+		if got := call(eng, func(r chan string) any { return msgBatchDrained{newStartToken: "tok-new", reply: r} }); got != "" {
+			t.Fatalf("drain committed %q with tasks outstanding", got)
+		}
+		if got := call(eng, func(r chan string) any { return msgJobDone{task: first, reply: r} }); got != "" {
+			t.Fatalf("the first task committed %q while the requeued one waits", got)
+		}
+		if !eng.isPendingRemote("a.md") {
+			t.Fatalf("the requeued path lost its pending mark")
+		}
+		second := eng.takeJobIgnoringHoldsForTest()
+		if got := call(eng, func(r chan string) any { return msgJobDone{task: second, reply: r} }); got != "tok-new" {
+			t.Fatalf("the last task should commit the drain's token, got %q", got)
+		}
+	})
+
+	t.Run("failed task keeps pending mark", func(t *testing.T) {
+		eng, _, _, _ := startedEngine(t, settings.DefaultSettings())
+		eng.addToBatch([]string{"a.md"})
+		task := eng.takeJobIgnoringHoldsForTest()
+		call(eng, func(r chan string) any { return msgJobDone{task: task, err: errors.New("download failed"), reply: r} })
+		if !eng.isPendingRemote("a.md") {
+			t.Fatalf("a failed task dropped the path's pending mark")
+		}
+	})
+}
+
+func TestFeedSkipsHeadAlreadySynced(t *testing.T) {
+	cases := []struct {
+		name     string
+		newHead  bool
+		affected bool
+	}{
+		{name: "own write echoed back", newHead: false, affected: false},
+		{name: "another device's write", newHead: true, affected: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			eng, v, d, _ := startedEngine(t, settings.DefaultSettings())
+			df := syncedNote(t, eng, v, d, d.rootID, "n.md", "one")
+			if tc.newHead {
+				d.UpdateRemoteFile(df.ID, "two", 1_700_000_000_900)
+			}
+			head := d.fileNamed(t, "n.md")
+			affected, missing := map[string]bool{}, map[string]bool{}
+			eng.applyFileChange(ctx, gdrive.ChangeItem{FileID: df.ID, File: &head}, ".obsidian", &foldIndex{}, affected, missing, true)
+			if affected["n.md"] != tc.affected {
+				t.Fatalf("n.md affected = %v, want %v", affected["n.md"], tc.affected)
+			}
+		})
+	}
+}
+
+func TestFeedChangeForUnsyncedCandidate(t *testing.T) {
+	ctx := context.Background()
+	eng, _, d, _ := startedEngine(t, settings.DefaultSettings())
+	df := d.SeedFile(d.rootID, "d.md", "dup", 1_700_000_000_100, "")
+	if err := eng.cache.PutFile(ctx, syncstate.FileRecord{
+		Path: "d.md", DriveFileIDs: []string{df.ID},
+		DriveVersions: []syncstate.DriveVersionState{{FileID: df.ID, ParentID: d.rootID, Name: "d.md"}},
+		Conflict:      &syncstate.ConflictState{Kind: syncstate.ConflictVersions},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	d.ExternalEdit(t, "d.md", "edited elsewhere")
+	head := d.fileNamed(t, "d.md")
+	affected := map[string]bool{}
+	eng.applyFileChange(ctx, gdrive.ChangeItem{FileID: df.ID, File: &head}, ".obsidian", &foldIndex{}, affected, map[string]bool{}, true)
+	if !affected["d.md"] {
+		t.Fatalf("the changed candidate's path wasn't queued")
+	}
+}
+
+func TestRestoredFromTrashIsResolved(t *testing.T) {
+	ctx := context.Background()
+	eng, v, d, _ := startedEngine(t, settings.DefaultSettings())
+	df := syncedNote(t, eng, v, d, d.rootID, "n.md", "one")
+	v.SetFile("n.md", "edited here", 1_700_000_009_000)
+	d.SetTrashed(df.ID, true)
+	if err := eng.resolvePath(ctx, "n.md"); err != nil {
+		t.Fatalf("resolvePath: %v", err)
+	}
+	if rec, _ := eng.cache.GetFile("n.md"); !hasMissingConflict(rec) {
+		t.Fatalf("setup: the trash should be held, got %+v", rec.Conflict)
+	}
+	d.SetTrashed(df.ID, false)
+	restored := d.fileNamed(t, "n.md")
+	affected := map[string]bool{}
+	eng.applyFileChange(ctx, gdrive.ChangeItem{FileID: df.ID, File: &restored}, ".obsidian", &foldIndex{}, affected, map[string]bool{}, true)
+	if !affected["n.md"] {
+		t.Fatalf("the restored file wasn't queued; its hold would never clear")
 	}
 }

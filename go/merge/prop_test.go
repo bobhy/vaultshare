@@ -104,6 +104,11 @@ func TestPropMerge(t *testing.T) {
 				note("self-merge-not-idempotent", base, local, remote)
 			}
 		}
+		if res.Kind == "clean" {
+			if again := ReconcileVersions(local, true, []string{res.Content, local}, style); again.Content != res.Content {
+				note("clean-merge-fast-forward-from-local", base, local, remote)
+			}
+		}
 
 		crlf := ReconcileVersions(toCRLF(base), true, []string{toCRLF(local), toCRLF(remote)}, style)
 		if crlf.Kind != res.Kind || crlf.Content != res.Content {

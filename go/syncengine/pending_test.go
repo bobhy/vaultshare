@@ -15,35 +15,6 @@ import (
 
 // Pending-work indicator and FlushAndPoll (rewrite plan P8.4).
 
-// lastStatus returns the last GlobalStatusEvent the sink received.
-func lastStatus(t *testing.T, s *fakeSink) settings.GlobalStatusEvent {
-	t.Helper()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.events) == 0 {
-		t.Fatal("no status pushed")
-	}
-	return s.events[len(s.events)-1]
-}
-
-func statusCount(s *fakeSink) int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.events)
-}
-
-// localEdit writes relPath in the vault and reports it, as Obsidian would.
-func localEdit(t *testing.T, eng *Engine, vault *fakeVault, relPath, content, kind string) {
-	t.Helper()
-	now := time.Now().UnixMilli()
-	vault.SetFile(relPath, content, now)
-	if err := eng.OnVaultEvent(context.Background(), settings.VaultEventPayload{
-		Kind: kind, Path: relPath, Size: int64(len(content)), MTimeMs: now,
-	}); err != nil {
-		t.Fatalf("vault event: %v", err)
-	}
-}
-
 // TestPendingWorkCountsEventWork: every kind of event-driven work counts once
 // per file; Full Scan (bulk) work doesn't.
 func TestPendingWorkCountsEventWork(t *testing.T) {

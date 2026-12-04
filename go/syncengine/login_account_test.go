@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"vaultshare/go/settings"
 	"vaultshare/go/syncstate"
@@ -50,10 +51,7 @@ func TestClearAllStateKeepsDriveAccount(t *testing.T) {
 	if rec, ok := eng.cache.GetFile("a.md"); ok && rec.LastSynced != nil {
 		t.Fatalf("an account switch after Clear all wasn't detected")
 	}
-	s.mu.Lock()
-	notified := strings.Contains(strings.Join(s.notices, "\n"), "different Google account")
-	s.mu.Unlock()
-	if !notified {
+	if !strings.Contains(noticesOf(s), "different Google account") {
 		t.Fatalf("expected the account-changed Notice")
 	}
 }
@@ -83,4 +81,60 @@ func TestStartWithFailedAccountResetNeedsLogin(t *testing.T) {
 	if got := eng.cache.DriveAccount().PermissionID; got != "acct-1" {
 		t.Fatalf("recorded account = %q; the new account must not be recorded before its reset succeeds", got)
 	}
+}
+
+// TestStartupAccountSwitchResetsAndRediffs: a different Google account found by
+// the startup job resets the sync scope, drops what the old scope queued, and
+// diffs the vault again against the empty scope.
+func TestStartupAccountSwitchResetsAndRediffs(t *testing.T) {
+	ctx := context.Background()
+	store := syncstate.NewMemoryStore()
+	if err := store.PutMeta(ctx, syncstate.MetaKeyDriveAccount, syncstate.DriveAccountMeta{PermissionID: "old-account"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PutFile(ctx, syncstate.FileRecord{Path: "a.md", LastSynced: &syncstate.SyncedBaseline{DriveFileID: "old-id", LastSyncedRevisionID: "r1"}}); err != nil {
+		t.Fatal(err)
+	}
+	eng, v, _, _, _ := newTestEngineWithStore(t, store) // the fake signs in as acct-1
+	v.SetFile("a.md", "hello", 1_700_000_000_100)
+	if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", false); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if rec, ok := eng.cache.GetFile("a.md"); ok && rec.LastSynced != nil {
+		t.Fatalf("the old account's baseline survived the switch: %+v", rec.LastSynced)
+	}
+	if eng.cache.DriveAccount().PermissionID != "acct-1" {
+		t.Fatalf("the new account wasn't recorded")
+	}
+	if !eng.isQueuedForTest("a.md") {
+		t.Fatalf("the vault wasn't diffed again after the reset")
+	}
+}
+
+// TestStartupJobStoppedQuietly: stopping the loops while the startup job waits
+// for the account-check lease shows no "can't confirm" notice: a cancelled wait
+// is not a failed check.
+func TestStartupJobStoppedQuietly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		store := syncstate.NewMemoryStore()
+		if err := store.PutMeta(ctx, syncstate.MetaKeyDriveAccount, syncstate.DriveAccountMeta{PermissionID: "acct-1", CheckPending: true}); err != nil {
+			t.Fatal(err)
+		}
+		eng, _, _, _, sink := newTestEngineWithStore(t, store)
+		// Hold the account-check lease, as a login in progress would.
+		release, err := eng.acquireLease(ctx, []string{accountLeaseKey})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", true); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		synctest.Wait() // wait until the startup job blocks on the lease
+		eng.Stop()      // cancels the startup job's wait
+		release()
+		if strings.Contains(noticesOf(sink), "can't yet confirm") {
+			t.Fatalf("stopping showed a false account notice: %q", noticesOf(sink))
+		}
+	})
 }

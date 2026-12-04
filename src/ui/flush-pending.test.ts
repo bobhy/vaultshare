@@ -5,24 +5,17 @@
  * @packageDocumentation
  */
 
-import { type App, TextFileView } from 'obsidian';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { App } from 'obsidian';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DRIVE_CHECK, type FlushResult, type GlobalStatusEvent } from '../settings.generated';
+import {
+	getRecordedNotices,
+	makeTextFileView,
+	makeWorkspaceApp,
+	resetRecordedNotices,
+} from '../test-helpers';
 import { FLUSH_NOTICES, flushPendingSync } from './flush-pending';
 import { describePendingWork, INITIAL_GLOBAL_STATUS } from './global-status-bar';
-
-const notices = vi.hoisted(() => [] as string[]);
-vi.mock('obsidian', async (importOriginal) => {
-	const mod = await importOriginal<typeof import('obsidian')>();
-	return {
-		...mod,
-		Notice: class {
-			constructor(message: string) {
-				notices.push(message);
-			}
-		},
-	};
-});
 
 const running: GlobalStatusEvent = { ...INITIAL_GLOBAL_STATUS, needsLogin: false };
 
@@ -43,23 +36,23 @@ describe('describePendingWork', () => {
 
 describe('flushPendingSync', () => {
 	beforeEach(() => {
-		notices.length = 0;
+		resetRecordedNotices();
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
 	});
 
 	/** An app with one open text view and an engine answering `result` (or failing), recording the order of calls. */
 	function setup(result: FlushResult | Error): { app: App; calls: string[]; engine: { flushAndPoll: () => Promise<FlushResult> } } {
 		const calls: string[] = [];
-		const view = Object.assign(Object.create(TextFileView.prototype) as TextFileView, {
+		const view = makeTextFileView({
 			save: () => {
 				calls.push('save');
 				return Promise.resolve();
 			},
 		});
-		const app = {
-			workspace: {
-				iterateAllLeaves: (cb: (leaf: { view: TextFileView }) => void) => cb({ view }),
-			},
-		} as unknown as App;
+		const app = makeWorkspaceApp({ getViews: () => [view] });
 		const engine = {
 			flushAndPoll: () => {
 				calls.push('flushAndPoll');
@@ -85,6 +78,6 @@ describe('flushPendingSync', () => {
 		vi.spyOn(console, 'error').mockImplementation(() => undefined);
 		expect(await flushPendingSync(s.app, noEngine ? null : s.engine, status)).toBe(ok);
 		expect(s.calls).toEqual(calls);
-		expect(notices).toEqual(notice ? [notice] : []);
+		expect(getRecordedNotices()).toEqual(notice ? [{ message: notice, duration: 0 }] : []);
 	});
 });
