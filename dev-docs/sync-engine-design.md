@@ -247,6 +247,13 @@ type EventSink interface {
 One goroutine, the **coordinator**, owns all scheduling state; workers do the I/O. Decided 2026-12-01 (plan D1); the message style
 (typed messages, not closures) and the 4a/4b split were decided 2026-12-02.
 
+- **Concurrency rule (standing)**: engine concurrency is message passing. Workers wait on channels, and the coordinator sends a job only
+  when it is safe to run it; results come back as messages. Don't write lock / do / unlock code in goroutines, and don't fix a race by
+  adding a mutex-guarded flag or counter: move the state into the coordinator and make the change a message. Locks are only for a
+  resource many goroutines genuinely share and call directly, such as `syncstate.Cache` (and the log ring and metrics counters below).
+  Why: in sub-batch 2a (2026-11-20), four review rounds kept finding races between independently locked state (login vs. heartbeat,
+  guard count vs. hold, flags not cleared on reset); this design replaced it.
+
 - **Goroutines**, all started by the engine:
   - **Coordinator** (one, for the engine's lifetime): a `select` loop over its inbox channel and its timers (poll cadence, heartbeat).
     It owns the lanes and the `queued` / `inFlight` maps, path leases, debounce entries, pending deletes and creates, the echo maps,

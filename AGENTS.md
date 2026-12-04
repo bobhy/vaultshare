@@ -53,6 +53,13 @@ standalone copy. See `.agents/README.md` for how to add skills and rules.
 - To try a change in a live Obsidian test vault (deploy, run commands, screenshot, read errors),
   use the `obsidian-dev-loop` skill.
 
+## Code review findings
+
+After a code review (such as `/code-review`), report the findings first: give your assessment of each,
+flag the ones that need the user's decision, and say where you would fix something differently from
+the reviewer. Then plan the fixes together with the user and wait for their go-ahead. Don't start
+fixing straight away, even if an active plan's workflow says to fix important findings before stopping.
+
 ## Engineering rules
 
 ### Go / WebAssembly
@@ -65,6 +72,9 @@ standalone copy. See `.agents/README.md` for how to add skills and rules.
   `src/*.generated.ts`; extend `gents` when it can't express a new field kind.
 - **Lifecycle**: don't instantiate Wasm in `onload()` (initialize lazily on first use), and tear it
   down completely in `onunload()`. Pair every `js.FuncOf(...)` with `Release()`.
+- **No `wasm_exec.js` internals**: don't read or modify the Go runtime's private JS state (e.g. the
+  Go instance's `_scheduledTimeouts`). Use Go-side changes or documented `syscall/js` APIs; if only
+  an internals-based fix exists, say so and let the user decide.
 - **Small binary**: keep `-ldflags="-s -w"` and prefer the standard library over heavy third-party
   dependencies.
 - **Docs**: every Go package has a package-level godoc overview, and every exported symbol has a
