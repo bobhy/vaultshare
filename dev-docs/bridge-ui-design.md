@@ -94,7 +94,7 @@ numeric bounds `NormalizeSettings` enforces, used as the settings controls' min/
 
 ## 4. Global Conflict Indicator (`src/ui/global-status-bar.ts`)
 
-- **Placement**: Single `addStatusBarItem()` on desktop; mirrored via a ribbon icon when `Platform.isMobile` (mobile hides the status bar).
+- **Placement**: Single `addStatusBarItem()` on desktop; when `Platform.isMobile`, rendered as a persistent floating pill (`vaultshare-mobile-pill`, positioned above the phone navbar on `.is-phone` and bottom-right on tablet, removed on `onunload`) in addition to the mobile ribbon menu actions (since modern Obsidian Mobile hides the left `.side-dock-ribbon`).
 - **Three-part layout**:
   - **Engine icon (left)**: shows **paused**, **running**, or **needs login** (Full Scan omitted to keep it clean). Click opens/focuses
     `SyncStatusView` (or Settings login when `NeedsLogin`).

@@ -41,18 +41,19 @@ export class GlobalStatusIndicator {
 	private statusBtnEl: HTMLElement | null = null;
 	private conflictBadgeEl: HTMLElement | null = null;
 	private mobileRibbonEl: HTMLElement | null = null;
+	private mobilePendingRibbonEl: HTMLElement | null = null;
 	private pendingEl: HTMLElement | null = null;
 	private currentState: GlobalStatusEvent = { ...INITIAL_GLOBAL_STATUS };
 
-	/** Mounts desktop status bar item or mobile ribbon icon on the given plugin. */
+	/** Mounts desktop status bar item or mobile floating pill + ribbon actions on the given plugin. */
 	constructor(plugin: Plugin, callbacks: GlobalIndicatorCallbacks) {
 		this.callbacks = callbacks;
 
 		if (Platform.isMobile) {
-			this.pendingEl = plugin.addRibbonIcon(PENDING_ICON, 'Pending Drive work', () => {
+			this.mobilePendingRibbonEl = plugin.addRibbonIcon(PENDING_ICON, 'Pending Drive work', () => {
 				this.callbacks.onFlush();
 			});
-			this.pendingEl.addClass('vaultshare-pending');
+			this.mobilePendingRibbonEl.addClass('vaultshare-pending');
 			this.mobileRibbonEl = plugin.addRibbonIcon(
 				'cloud-off',
 				'VaultShare status',
@@ -66,40 +67,53 @@ export class GlobalStatusIndicator {
 					}
 				},
 			);
+			const hostEl =
+				(typeof activeDocument !== 'undefined' ? activeDocument.body : null) ??
+				plugin.app?.workspace?.containerEl;
+			if (hostEl) {
+				const pill = hostEl.createDiv({ cls: 'vaultshare-status-bar vaultshare-mobile-pill' });
+				this.mountButtons(pill);
+				plugin.register(() => {
+					pill.remove();
+				});
+			}
 		} else {
 			const root = plugin.addStatusBarItem();
 			root.addClass('vaultshare-status-bar');
-
-			this.statusBtnEl = root.createEl('button', {
-				cls: 'vaultshare-status-btn clickable-icon',
-				attr: { 'aria-label': 'VaultShare sync status' },
-			});
-			this.statusBtnEl.addEventListener('click', () => {
-				if (this.currentState.needsLogin) {
-					this.callbacks.onOpenSettings();
-				} else {
-					this.callbacks.onOpenStatus();
-				}
-			});
-
-			this.pendingEl = root.createEl('button', {
-				cls: 'vaultshare-pending clickable-icon',
-				attr: { 'aria-label': 'Pending Drive work' },
-			});
-			this.pendingEl.addEventListener('click', () => {
-				this.callbacks.onFlush();
-			});
-
-			this.conflictBadgeEl = root.createEl('button', {
-				cls: 'vaultshare-conflict-pill',
-				attr: { 'aria-label': 'Reconcile conflicts' },
-			});
-			this.conflictBadgeEl.addEventListener('click', () => {
-				this.callbacks.onOpenReconcile();
-			});
+			this.mountButtons(root);
 		}
 
 		this.update(this.currentState);
+	}
+
+	private mountButtons(root: HTMLElement): void {
+		this.statusBtnEl = root.createEl('button', {
+			cls: 'vaultshare-status-btn clickable-icon',
+			attr: { 'aria-label': 'VaultShare sync status' },
+		});
+		this.statusBtnEl.addEventListener('click', () => {
+			if (this.currentState.needsLogin) {
+				this.callbacks.onOpenSettings();
+			} else {
+				this.callbacks.onOpenStatus();
+			}
+		});
+
+		this.pendingEl = root.createEl('button', {
+			cls: 'vaultshare-pending clickable-icon',
+			attr: { 'aria-label': 'Pending Drive work' },
+		});
+		this.pendingEl.addEventListener('click', () => {
+			this.callbacks.onFlush();
+		});
+
+		this.conflictBadgeEl = root.createEl('button', {
+			cls: 'vaultshare-conflict-pill',
+			attr: { 'aria-label': 'Reconcile conflicts' },
+		});
+		this.conflictBadgeEl.addEventListener('click', () => {
+			this.callbacks.onOpenReconcile();
+		});
 	}
 
 	/** Updates indicator icons, tooltips, and conflict pill visibility from `GlobalStatusEvent`. */
@@ -116,16 +130,19 @@ export class GlobalStatusIndicator {
 			this.statusBtnEl.addClass(cls);
 		}
 
-		if (this.pendingEl) {
-			const pending = describePendingWork(ev);
-			this.pendingEl.empty();
-			setIcon(this.pendingEl, PENDING_ICON);
-			if (pending.badge) {
-				this.pendingEl.createSpan({ cls: 'vaultshare-pending-count', text: pending.badge });
+		const pending = describePendingWork(ev);
+		for (const el of [this.pendingEl, this.mobilePendingRibbonEl]) {
+			if (!el) {
+				continue;
 			}
-			this.pendingEl.toggleClass('is-idle', !pending.active);
-			this.pendingEl.setAttribute('aria-label', pending.label);
-			this.pendingEl.setAttribute('title', pending.label);
+			el.empty();
+			setIcon(el, PENDING_ICON);
+			if (pending.badge) {
+				el.createSpan({ cls: 'vaultshare-pending-count', text: pending.badge });
+			}
+			el.toggleClass('is-idle', !pending.active);
+			el.setAttribute('aria-label', pending.label);
+			el.setAttribute('title', pending.label);
 		}
 
 		if (this.conflictBadgeEl) {

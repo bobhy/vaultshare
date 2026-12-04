@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [unreleased]
 
+### Fixed
+- **Mobile status & pending-work indicator**: on Obsidian Mobile (where the status bar and left ribbon are hidden), VaultShare now shows a floating status pill above the bottom navigation bar with the live engine status, pending-work count, and conflict badge.
+- **Phone bottom clearance**: added bottom padding to VaultShare workspace views (**Sync status**, **Sync log**, **Reconcile conflicts**) on phones so scrolled content clears the floating navigation bar and status pill.
+
 ## [2.0.0] - 2026-12-03
 An alpha release.  I have no idea whether this is stable enough to be a beta!
 
