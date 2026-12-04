@@ -4,16 +4,18 @@
  * @packageDocumentation
  */
 
-import { Platform, type Plugin } from 'obsidian';
+import type { Plugin } from 'obsidian';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setPlatformMode } from '../test-helpers';
 import { GlobalStatusIndicator, INITIAL_GLOBAL_STATUS } from './global-status-bar';
 
 describe('GlobalStatusIndicator', () => {
 	afterEach(() => {
-		Platform.isMobile = false;
+		setPlatformMode('desktop');
 	});
 
 	it('renders desktop status bar controls, updates conflict pill, and routes clicks', () => {
+		setPlatformMode('desktop');
 		const statusBar = document.createElement('div');
 		const plugin = {
 			addStatusBarItem: () => statusBar,
@@ -48,13 +50,18 @@ describe('GlobalStatusIndicator', () => {
 		expect(conflictBtn.textContent).toContain('2');
 	});
 
-	it('renders mobile ribbon icons and routes status ribbon by priority', () => {
-		Platform.isMobile = true;
+	it('renders mobile ribbon icons (no status bar), updates icons/badges, and routes by priority', () => {
+		setPlatformMode('mobile');
+		const addStatusBarItem = vi.fn();
+		const ribbonEls: HTMLElement[] = [];
 		const ribbonCallbacks: (() => void)[] = [];
 		const plugin = {
+			addStatusBarItem,
 			addRibbonIcon: (_icon: string, _title: string, cb: () => void) => {
+				const el = document.createElement('div');
+				ribbonEls.push(el);
 				ribbonCallbacks.push(cb);
-				return document.createElement('div');
+				return el;
 			},
 		} as unknown as Plugin;
 		const callbacks = {
@@ -65,6 +72,7 @@ describe('GlobalStatusIndicator', () => {
 		};
 
 		const indicator = new GlobalStatusIndicator(plugin, callbacks);
+		expect(addStatusBarItem).not.toHaveBeenCalled();
 		expect(ribbonCallbacks).toHaveLength(2);
 
 		// First ribbon is pending flush; second is status/reconcile/settings.
@@ -74,11 +82,15 @@ describe('GlobalStatusIndicator', () => {
 		ribbonCallbacks[1]?.();
 		expect(callbacks.onOpenSettings).toHaveBeenCalledTimes(1);
 
-		indicator.update({ ...INITIAL_GLOBAL_STATUS, needsLogin: false, conflictsTotal: 3 });
+		indicator.update({ ...INITIAL_GLOBAL_STATUS, needsLogin: false, conflictsTotal: 3, pendingWork: 2 });
+		expect(ribbonEls[0]?.textContent).toContain('2');
+		expect(ribbonEls[1]?.getAttribute('data-icon')).toBe('alert-triangle');
+		expect(ribbonEls[1]?.getAttribute('aria-label')).toMatch(/3 conflict/);
 		ribbonCallbacks[1]?.();
 		expect(callbacks.onOpenReconcile).toHaveBeenCalledTimes(1);
 
-		indicator.update({ ...INITIAL_GLOBAL_STATUS, needsLogin: false, conflictsTotal: 0 });
+		indicator.update({ ...INITIAL_GLOBAL_STATUS, needsLogin: false, conflictsTotal: 0, pendingWork: 0 });
+		expect(ribbonEls[1]?.getAttribute('data-icon')).not.toBe('alert-triangle');
 		ribbonCallbacks[1]?.();
 		expect(callbacks.onOpenStatus).toHaveBeenCalledTimes(1);
 	});

@@ -5,8 +5,31 @@
  * @packageDocumentation
  */
 
-import { type App, Notice, type Plugin, TFile, TextFileView } from 'obsidian';
+import { type App, Notice, Platform, type Plugin, TFile, TextFileView } from 'obsidian';
 import { vi } from 'vitest';
+
+/** Simulated Obsidian platform mode for unit tests. */
+export type PlatformMode = 'desktop' | 'mobile' | 'ios';
+
+/** Sets mocked `Platform` flags and `document.body`'s `.is-mobile` class. */
+export function setPlatformMode(mode: PlatformMode): void {
+	const isMobile = mode !== 'desktop';
+	const p = Platform as unknown as {
+		isDesktop: boolean;
+		isDesktopApp: boolean;
+		isMobile: boolean;
+		isMobileApp: boolean;
+		isIosApp: boolean;
+	};
+	p.isDesktop = !isMobile;
+	p.isDesktopApp = !isMobile;
+	p.isMobile = isMobile;
+	p.isMobileApp = isMobile;
+	p.isIosApp = mode === 'ios';
+	if (typeof window !== 'undefined' && window.document.body) {
+		window.document.body.classList.toggle('is-mobile', isMobile);
+	}
+}
 
 /** Recorded notice entry exposed by the `obsidian` Vitest mock. */
 export interface MockNoticeEntry {

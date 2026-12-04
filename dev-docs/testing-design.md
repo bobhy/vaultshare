@@ -95,6 +95,7 @@ Keep new tests in the matching topic file rather than creating numbered/review f
   - `makeVaultApp({ vaultName, configDir, enabledPlugins, omitRegistry, communityPluginsJson })` — defaults `configDir` to `'test-config'` (non-`.obsidian`) to prove production code respects `vault.configDir` and satisfy `obsidianmd/hardcoded-config-path`.
   - `makeFakePlugin()` — supports multiple listeners per event name and flushes chained microtasks in `fire(event)`.
   - `getRecordedNotices()` / `resetRecordedNotices()` — strict-typed access to mocked `Notice` calls.
+  - `setPlatformMode('desktop' | 'mobile' | 'ios')` — toggles `Platform` flags and `document.body`'s `.is-mobile` class (reset to `'desktop'` in `afterEach`).
 
 ### File Placement
 Mirror each production module with a sibling `*.test.ts`:

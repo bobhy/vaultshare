@@ -5,8 +5,10 @@
  */
 
 import type { Editor } from 'obsidian';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setPlatformMode } from '../test-helpers';
 import {
+	buildConflictBanner,
 	ConflictMarkerNavigator,
 	parseConflictBlocks,
 } from './conflict-marker-navigator';
@@ -139,5 +141,47 @@ describe('ConflictMarkerNavigator & parser', () => {
 			nav.applyResolution(mock.editor, block, seg.lines);
 		}
 		expect(mock.lines).toEqual(['top', 'first choice', 'bottom']);
+	});
+});
+
+describe('buildConflictBanner (desktop vs mobile)', () => {
+	afterEach(() => {
+		setPlatformMode('desktop');
+	});
+
+	const sampleBlock = {
+		startLine: 1,
+		endLine: 6,
+		segments: [
+			{ label: 'A1', lines: ['local'] },
+			{ label: 'A2', lines: ['drive'] },
+		],
+	};
+
+	it.each([
+		{ name: 'desktop docks at top', isMobile: false, wantTop: true },
+		{ name: 'mobile docks at bottom', isMobile: true, wantTop: false },
+	])('$name', ({ isMobile, wantTop }) => {
+		const onResolve = vi.fn();
+		const onNavigate = vi.fn();
+		const onClose = vi.fn();
+		const panel = buildConflictBanner(sampleBlock, 0, 2, isMobile, {
+			onResolve,
+			onNavigate,
+			onClose,
+		});
+		expect(panel.top).toBe(wantTop);
+		expect(panel.dom.textContent).toContain('Conflict 1 of 2');
+
+		const buttons = Array.from(panel.dom.querySelectorAll('button'));
+		buttons.find((b) => b.textContent === 'A2')?.click();
+		expect(onResolve).toHaveBeenCalledWith(['drive']);
+
+		const nextBtn = panel.dom.querySelector('button[aria-label="Next conflict"]');
+		nextBtn?.dispatchEvent(new Event('touchend', { cancelable: true }));
+		expect(onNavigate).toHaveBeenCalledWith('forward');
+
+		panel.dom.querySelector<HTMLButtonElement>('button[aria-label="Close"]')?.click();
+		expect(onClose).toHaveBeenCalledTimes(1);
 	});
 });
