@@ -50,12 +50,16 @@ describe('GlobalStatusIndicator', () => {
 		expect(conflictBtn.textContent).toContain('2');
 	});
 
-	it('renders mobile ribbon icons (no status bar), updates icons/badges, and routes by priority', () => {
+	it('renders mobile floating pill and ribbon icons (no status bar), updates badges, and cleans up on unload', () => {
 		setPlatformMode('mobile');
 		const addStatusBarItem = vi.fn();
+		const workspaceEl = document.createElement('div');
+		const cleanups: (() => void)[] = [];
 		const ribbonEls: HTMLElement[] = [];
 		const ribbonCallbacks: (() => void)[] = [];
 		const plugin = {
+			app: { workspace: { containerEl: workspaceEl } },
+			register: (cb: () => void) => cleanups.push(cb),
 			addStatusBarItem,
 			addRibbonIcon: (_icon: string, _title: string, cb: () => void) => {
 				const el = document.createElement('div');
@@ -74,6 +78,8 @@ describe('GlobalStatusIndicator', () => {
 		const indicator = new GlobalStatusIndicator(plugin, callbacks);
 		expect(addStatusBarItem).not.toHaveBeenCalled();
 		expect(ribbonCallbacks).toHaveLength(2);
+		const pill = workspaceEl.querySelector('.vaultshare-mobile-pill');
+		expect(pill).not.toBeNull();
 
 		// First ribbon is pending flush; second is status/reconcile/settings.
 		ribbonCallbacks[0]?.();
@@ -86,12 +92,23 @@ describe('GlobalStatusIndicator', () => {
 		expect(ribbonEls[0]?.textContent).toContain('2');
 		expect(ribbonEls[1]?.getAttribute('data-icon')).toBe('alert-triangle');
 		expect(ribbonEls[1]?.getAttribute('aria-label')).toMatch(/3 conflict/);
-		ribbonCallbacks[1]?.();
+		expect(pill?.querySelector('.vaultshare-pending')?.textContent).toContain('2');
+		expect(pill?.querySelector('.vaultshare-conflict-pill')?.textContent).toContain('3');
+		(pill?.querySelector('.vaultshare-conflict-pill') as HTMLButtonElement | null)?.click();
 		expect(callbacks.onOpenReconcile).toHaveBeenCalledTimes(1);
+
+		ribbonCallbacks[1]?.();
+		expect(callbacks.onOpenReconcile).toHaveBeenCalledTimes(2);
 
 		indicator.update({ ...INITIAL_GLOBAL_STATUS, needsLogin: false, conflictsTotal: 0, pendingWork: 0 });
 		expect(ribbonEls[1]?.getAttribute('data-icon')).not.toBe('alert-triangle');
+		expect(pill?.querySelector('.vaultshare-conflict-pill')?.classList.contains('is-hidden')).toBe(true);
 		ribbonCallbacks[1]?.();
 		expect(callbacks.onOpenStatus).toHaveBeenCalledTimes(1);
+
+		// Unload cleanup removes the floating mobile pill.
+		expect(cleanups).toHaveLength(1);
+		cleanups[0]?.();
+		expect(workspaceEl.querySelector('.vaultshare-mobile-pill')).toBeNull();
 	});
 });
