@@ -15,6 +15,30 @@ import {
 	parseSyncStatusSnapshot,
 } from './validators';
 
+const validSnapshot = {
+	paused: false,
+	needsLogin: false,
+	fullScan: { active: true, scanned: 12, total: 50, filesPerSec: 8.5 },
+	queued: { high: 1, bulk: 4 },
+	inFlight: 2,
+	pollIntervalMs: 5000,
+	highPriLatencyMs: { ewma: 15.2, last: 12.0, max: 40.0 },
+	startupCatchUp: { running: false, lastMs: 1250, maxMs: 4000 },
+	sessionResolutions: {
+		merged: 1,
+		keptNewer: 2,
+		keptOlder: 0,
+		keptLocal: 1,
+		keptDrive: 0,
+		pushed: 5,
+		pulled: 3,
+		trashed: 1,
+		renamed: 2,
+		manualFlagged: 1,
+	},
+	conflicts: { markers: 1, versions: 2, missing: 0, total: 3 },
+};
+
 describe('Wasm JSON validators', () => {
 	it('parses valid GlobalStatusEvent and FlushResult payloads', () => {
 		const status = { paused: false, needsLogin: true, conflictsTotal: 3, pendingWork: 2, catchingUp: true };
@@ -24,53 +48,83 @@ describe('Wasm JSON validators', () => {
 
 	it.each([
 		{ name: 'null payload', input: null, error: /Expected object/ },
-		{ name: 'wrong field type', input: { paused: 'no' }, error: /GlobalStatusEvent\.paused/ },
+		{ name: 'array payload', input: [], error: /Expected object/ },
+		{ name: 'wrong bool type', input: { paused: 'no' }, error: /GlobalStatusEvent\.paused/ },
+		{
+			name: 'NaN number field',
+			input: { paused: false, needsLogin: false, conflictsTotal: Number.NaN, pendingWork: 0, catchingUp: false },
+			error: /GlobalStatusEvent\.conflictsTotal/,
+		},
 	])('rejects malformed GlobalStatusEvent ($name)', ({ input, error }) => {
 		expect(() => parseGlobalStatusEvent(input)).toThrow(error);
 	});
 
+	it.each([
+		{ name: 'non-object', input: 'bad', error: /Expected object for FlushResult/ },
+		{ name: 'missing driveCheck', input: { drained: true }, error: /FlushResult\.driveCheck/ },
+	])('rejects malformed FlushResult ($name)', ({ input, error }) => {
+		expect(() => parseFlushResult(input)).toThrow(error);
+	});
+
 	it('parses SyncStatusSnapshot with all telemetry fields', () => {
-		const snap = parseSyncStatusSnapshot({
-			paused: false,
-			needsLogin: false,
-			fullScan: { active: true, scanned: 12, total: 50, filesPerSec: 8.5 },
-			queued: { high: 1, bulk: 4 },
-			inFlight: 2,
-			pollIntervalMs: 5000,
-			highPriLatencyMs: { ewma: 15.2, last: 12.0, max: 40.0 },
-			startupCatchUp: { running: false, lastMs: 1250, maxMs: 4000 },
-			sessionResolutions: {
-				merged: 1,
-				keptNewer: 2,
-				keptOlder: 0,
-				keptLocal: 1,
-				keptDrive: 0,
-				pushed: 5,
-				pulled: 3,
-				trashed: 1,
-				renamed: 2,
-				manualFlagged: 1,
-			},
-			conflicts: { markers: 1, versions: 2, missing: 0, total: 3 },
-		});
+		const snap = parseSyncStatusSnapshot(validSnapshot);
 		expect(snap.fullScan.filesPerSec).toBe(8.5);
 		expect(snap.conflicts.total).toBe(3);
 		expect(snap.pollIntervalMs).toBe(5000);
 		expect(snap.startupCatchUp).toEqual({ running: false, lastMs: 1250, maxMs: 4000 });
 	});
 
-	it('normalizes null slices to empty arrays for logs and conflicts', () => {
+	it.each([
+		{ name: 'bad fullScan', patch: { fullScan: null }, error: /FullScanStatus/ },
+		{ name: 'bad queued', patch: { queued: { high: 'x', bulk: 0 } }, error: /QueueCounts\.high/ },
+		{ name: 'bad highPriLatencyMs', patch: { highPriLatencyMs: [] }, error: /LatencyStats/ },
+		{ name: 'bad startupCatchUp', patch: { startupCatchUp: { running: 'no', lastMs: 0, maxMs: 0 } }, error: /CatchUpStatus\.running/ },
+		{ name: 'bad sessionResolutions', patch: { sessionResolutions: {} }, error: /ResolutionCounters\.merged/ },
+		{ name: 'bad conflicts', patch: { conflicts: null }, error: /ConflictCounts/ },
+	])('rejects malformed SyncStatusSnapshot ($name)', ({ patch, error }) => {
+		expect(() => parseSyncStatusSnapshot({ ...validSnapshot, ...patch })).toThrow(error);
+	});
+
+	it('normalizes null slices to empty arrays and rejects non-arrays for logs and conflicts', () => {
 		expect(parseLogEntries(null)).toEqual([]);
 		expect(parseConflictItems(null)).toEqual([]);
+		expect(() => parseLogEntries({})).toThrow(/Expected array for LogEntry/);
+		expect(() => parseConflictItems({})).toThrow(/Expected array for ConflictItem/);
 	});
 
-	it('parses ConflictItem.mergeable and rejects an item without it', () => {
-		const item = { path: 'n.md', kind: 'versions', summary: 's', detectedAtMs: 1, candidates: [] };
-		expect(parseConflictItems([{ ...item, mergeable: true }])[0]?.mergeable).toBe(true);
-		expect(() => parseConflictItems([item])).toThrow(/mergeable/);
+	it('parses ConflictItem and ConflictCandidate fields and rejects malformed entries', () => {
+		const candidate = {
+			source: 'drive',
+			fileId: 'f-1',
+			name: 'n.md',
+			mimeType: 'text/markdown',
+			modifiedTime: '2026-12-01T00:00:00Z',
+			size: 42,
+			trashed: false,
+			md5: 'abc123',
+		};
+		const item = {
+			path: 'n.md',
+			kind: 'versions',
+			summary: 's',
+			detectedAtMs: 1,
+			candidates: [candidate],
+			mergeable: true,
+		};
+		const parsed = parseConflictItems([item]);
+		expect(parsed).toEqual([item]);
+
+		expect(() => parseConflictItems([{ ...item, mergeable: undefined }])).toThrow(/mergeable/);
+		expect(() => parseConflictItems([{ ...item, candidates: 'bad' }])).toThrow(/ConflictItem\.candidates/);
+		expect(() => parseConflictItems([{ ...item, candidates: [{ ...candidate, trashed: 'no' }] }])).toThrow(
+			/ConflictCandidate\.trashed/,
+		);
+		expect(() => parseConflictItems([{ ...item, candidates: [{ ...candidate, md5: 123 }] }])).toThrow(
+			/ConflictCandidate\.md5/,
+		);
 	});
 
-	it('validates LogEntry and GetConflictContentResult', () => {
+	it('validates LogEntry and GetConflictContentResult (binary and text)', () => {
 		const entry = parseLogEntry({
 			timestampMs: 1700000000000,
 			severity: 'WARNING',
@@ -78,13 +132,27 @@ describe('Wasm JSON validators', () => {
 			detail: 'note.md',
 		});
 		expect(entry.severity).toBe('WARNING');
+		expect(() => parseLogEntry({ timestampMs: 1, severity: 'INFO', message: 'ok', detail: 42 })).toThrow(
+			/LogEntry\.detail/,
+		);
 
-		const preview = parseGetConflictContentResult({
+		const binPreview = parseGetConflictContentResult({
 			isBinary: true,
 			mimeType: 'image/png',
 			size: 2048,
 		});
-		expect(preview.isBinary).toBe(true);
-		expect(preview.text).toBeUndefined();
+		expect(binPreview.isBinary).toBe(true);
+		expect(binPreview.text).toBeUndefined();
+
+		const textPreview = parseGetConflictContentResult({
+			text: 'hello',
+			isBinary: false,
+			mimeType: 'text/markdown',
+			size: 5,
+		});
+		expect(textPreview.text).toBe('hello');
+		expect(() => parseGetConflictContentResult({ text: 99, isBinary: false, mimeType: 'text/plain', size: 1 })).toThrow(
+			/GetConflictContentResult\.text/,
+		);
 	});
 });

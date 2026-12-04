@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"vaultshare/go/syncstate"
 )
@@ -210,6 +212,262 @@ func TestAccountIDAndUntrashFile(t *testing.T) {
 		}
 		if meta.ID != "f-9" || meta.Trashed || meta.FirstParent() != "p-1" {
 			t.Fatalf("unexpected metadata %+v", meta)
+		}
+	})
+}
+
+func TestEnsureSyncRootAndFolderPath(t *testing.T) {
+	ctx := context.Background()
+	var created []string
+	client, _, _ := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/drive/v3/files":
+			q := r.URL.Query().Get("q")
+			switch {
+			case strings.Contains(q, "name='VaultShare'"):
+				// Return two same-named folders to verify smallest-ID canonical pick.
+				writeJSON(w, driveFileListResponse{Files: []DriveFile{
+					{ID: "vs-z", Name: "VaultShare", MimeType: FolderMimeType},
+					{ID: "vs-a", Name: "VaultShare", MimeType: FolderMimeType},
+				}})
+			case strings.Contains(q, "name='MyVault'"):
+				writeJSON(w, driveFileListResponse{Files: []DriveFile{
+					{ID: "root-1", Name: "MyVault", MimeType: FolderMimeType},
+				}})
+			case strings.Contains(q, "name='Docs'"):
+				writeJSON(w, driveFileListResponse{Files: []DriveFile{
+					{ID: "fld-docs", Name: "Docs", MimeType: FolderMimeType, ModifiedTime: "2026-11-01T00:00:00Z"},
+				}})
+			default:
+				writeJSON(w, driveFileListResponse{})
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/drive/v3/files":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode createFolder body: %v", err)
+			}
+			name, _ := body["name"].(string)
+			created = append(created, name)
+			writeJSON(w, DriveFile{
+				ID:           "fld-created-" + name,
+				Name:         name,
+				MimeType:     FolderMimeType,
+				ModifiedTime: "2026-11-02T00:00:00Z",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	t.Run("EnsureSyncRoot picks canonical smallest VaultShare ID", func(t *testing.T) {
+		ids, err := client.EnsureSyncRoot(ctx, "MyVault")
+		if err != nil {
+			t.Fatalf("EnsureSyncRoot: %v", err)
+		}
+		if ids.VaultShareFolderID != "vs-a" || ids.RootFolderID != "root-1" {
+			t.Fatalf("EnsureSyncRoot = %+v, want vs-a/root-1", ids)
+		}
+	})
+
+	t.Run("EnsureFolderPath returns existing and newly created segments", func(t *testing.T) {
+		leafID, recs, err := client.EnsureFolderPath(ctx, "root-1", "Docs/Sub")
+		if err != nil {
+			t.Fatalf("EnsureFolderPath: %v", err)
+		}
+		if leafID != "fld-created-Sub" || len(recs) != 2 {
+			t.Fatalf("leafID=%q recs=%+v", leafID, recs)
+		}
+		if recs[0].DriveFolderID != "fld-docs" || recs[0].Path != "Docs" || recs[1].Path != "Docs/Sub" {
+			t.Fatalf("unexpected records: %+v", recs)
+		}
+		if len(created) != 1 || created[0] != "Sub" {
+			t.Fatalf("created = %v, want [Sub]", created)
+		}
+	})
+}
+
+func TestListChildrenAndFindInParentsAndDownloadAndMove(t *testing.T) {
+	ctx := context.Background()
+	client, _, _ := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/drive/v3/files":
+			q := r.URL.Query().Get("q")
+			pt := r.URL.Query().Get("pageToken")
+			if strings.Contains(q, "'fld-1' in parents") && !strings.Contains(q, "name=") {
+				if pt == "" {
+					writeJSON(w, driveFileListResponse{
+						NextPageToken: "pg-2",
+						Files: []DriveFile{
+							{ID: "sub-1", Name: "Sub", MimeType: FolderMimeType},
+							{ID: "gdoc-1", Name: "Doc", MimeType: "application/vnd.google-apps.document"},
+						},
+					})
+					return
+				}
+				writeJSON(w, driveFileListResponse{
+					Files: []DriveFile{{ID: "file-1", Name: "a.md", MimeType: "text/markdown"}},
+				})
+				return
+			}
+			// FindInParents query
+			writeJSON(w, driveFileListResponse{
+				Files: []DriveFile{
+					{ID: "file-1", Name: "a.md", MimeType: "text/markdown"},
+					{ID: "gdoc-2", Name: "a.md", MimeType: "application/vnd.google-apps.spreadsheet"},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/drive/v3/files/file-1":
+			if r.URL.Query().Get("alt") != "media" {
+				t.Errorf("DownloadFile missing alt=media: %s", r.URL.RawQuery)
+			}
+			_, _ = w.Write([]byte("file-bytes"))
+		case r.Method == http.MethodPatch && r.URL.Path == "/drive/v3/files/file-1":
+			q := r.URL.Query()
+			if q.Get("addParents") != "p-new" || q.Get("removeParents") != "p-old" {
+				t.Errorf("MoveRenameFile parents query = %s", r.URL.RawQuery)
+			}
+			writeJSON(w, DriveFile{ID: "file-1", Name: "renamed.md", Parents: []string{"p-new"}})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	t.Run("ListChildren paginates and filters Google native docs", func(t *testing.T) {
+		folders, files, err := client.ListChildren(ctx, "fld-1")
+		if err != nil {
+			t.Fatalf("ListChildren: %v", err)
+		}
+		if len(folders) != 1 || folders[0].ID != "sub-1" || len(files) != 1 || files[0].ID != "file-1" {
+			t.Fatalf("folders=%+v files=%+v", folders, files)
+		}
+	})
+
+	t.Run("FindInParents deduplicates across parents and filters native docs", func(t *testing.T) {
+		got, err := client.FindInParents(ctx, []string{"p-1", "p-2"}, "a.md")
+		if err != nil {
+			t.Fatalf("FindInParents: %v", err)
+		}
+		if len(got) != 1 || got[0].ID != "file-1" {
+			t.Fatalf("FindInParents = %+v, want [file-1]", got)
+		}
+	})
+
+	t.Run("DownloadFile returns content", func(t *testing.T) {
+		b, err := client.DownloadFile(ctx, "file-1")
+		if err != nil || string(b) != "file-bytes" {
+			t.Fatalf("DownloadFile = (%q, %v)", string(b), err)
+		}
+	})
+
+	t.Run("MoveRenameFile sends parent diff and new name", func(t *testing.T) {
+		moved, err := client.MoveRenameFile(ctx, "file-1", "p-new", "p-old", "renamed.md")
+		if err != nil || moved.Name != "renamed.md" || moved.FirstParent() != "p-new" {
+			t.Fatalf("MoveRenameFile = (%+v, %v)", moved, err)
+		}
+	})
+}
+
+func TestRetryClassificationAndBackoff(t *testing.T) {
+	t.Run("isRetryableResponse", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			status int
+			body   string
+			want   bool
+		}{
+			{"429", http.StatusTooManyRequests, "", true},
+			{"500", http.StatusInternalServerError, "", true},
+			{"502", http.StatusBadGateway, "", true},
+			{"503", http.StatusServiceUnavailable, "", true},
+			{"504", http.StatusGatewayTimeout, "", true},
+			{"403 rateLimitExceeded", http.StatusForbidden, `{"error":{"errors":[{"reason":"rateLimitExceeded"}]}}`, true},
+			{"403 userRateLimitExceeded", http.StatusForbidden, `{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}`, true},
+			{"403 other reason", http.StatusForbidden, `{"error":{"errors":[{"reason":"forbidden"}]}}`, false},
+			{"400 bad request", http.StatusBadRequest, "", false},
+			{"404 not found", http.StatusNotFound, "", false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := isRetryableResponse(tc.status, []byte(tc.body)); got != tc.want {
+					t.Fatalf("isRetryableResponse(%d) = %v, want %v", tc.status, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("403 rateLimitExceeded triggers retry in Client", func(t *testing.T) {
+		var calls atomic.Int32
+		client, _, _ := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/drive/v3/files/f-rl" {
+				http.NotFound(w, r)
+				return
+			}
+			if calls.Add(1) == 1 {
+				writeDriveError(w, http.StatusForbidden, "userRateLimitExceeded", "slow down")
+				return
+			}
+			writeJSON(w, DriveFile{ID: "f-rl", Name: "ok.md"})
+		})
+		got, found, err := client.GetFileMeta(context.Background(), "f-rl")
+		if err != nil || !found || got.ID != "f-rl" || calls.Load() != 2 {
+			t.Fatalf("got=(%+v, %v, %v) calls=%d", got, found, err, calls.Load())
+		}
+	})
+
+	t.Run("parseRetryAfter and backoffDelay", func(t *testing.T) {
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		if d, ok := parseRetryAfter("3.5", now); !ok || d != 3500*time.Millisecond {
+			t.Fatalf("parseRetryAfter(3.5) = (%v, %v)", d, ok)
+		}
+		if d, ok := parseRetryAfter(now.Add(10*time.Second).Format(http.TimeFormat), now); !ok || d != 10*time.Second {
+			t.Fatalf("parseRetryAfter(HTTP-date) = (%v, %v)", d, ok)
+		}
+		if _, ok := parseRetryAfter("not-a-date", now); ok {
+			t.Fatal("expected invalid Retry-After rejected")
+		}
+
+		c := NewClient(nil, nil, RetryOptions{
+			BaseDelay: 10 * time.Millisecond,
+			MaxDelay:  25 * time.Millisecond,
+			Jitter:    func(time.Duration) time.Duration { return 0 },
+		})
+		if got := c.backoffDelay(1, nil); got != 10*time.Millisecond {
+			t.Fatalf("attempt 1 delay = %v, want 10ms", got)
+		}
+		if got := c.backoffDelay(2, nil); got != 20*time.Millisecond {
+			t.Fatalf("attempt 2 delay = %v, want 20ms", got)
+		}
+		if got := c.backoffDelay(3, nil); got != 25*time.Millisecond {
+			t.Fatalf("attempt 3 delay = %v, want capped 25ms", got)
+		}
+	})
+}
+
+func TestDriveHelpers(t *testing.T) {
+	t.Run("IsNotFound", func(t *testing.T) {
+		if !IsNotFound(&APIError{StatusCode: 404}) {
+			t.Fatal("expected 404 APIError to match IsNotFound")
+		}
+		if IsNotFound(&APIError{StatusCode: 500}) {
+			t.Fatal("expected 500 APIError not to match IsNotFound")
+		}
+	})
+
+	t.Run("IsGoogleNativeDoc", func(t *testing.T) {
+		if !IsGoogleNativeDoc("application/vnd.google-apps.document") {
+			t.Fatal("expected Google Doc MIME type recognized")
+		}
+		if IsGoogleNativeDoc(FolderMimeType) || IsGoogleNativeDoc("text/markdown") {
+			t.Fatal("folder and markdown must not be native docs")
+		}
+	})
+
+	t.Run("escapeQueryLiteral and splitFolderPath", func(t *testing.T) {
+		if got := escapeQueryLiteral(`a'b\c`); got != `a\'b\\c` {
+			t.Fatalf("escapeQueryLiteral = %q", got)
+		}
+		if got := splitFolderPath("/a//b/c/"); len(got) != 3 || got[0] != "a" || got[2] != "c" {
+			t.Fatalf("splitFolderPath = %v", got)
 		}
 	})
 }

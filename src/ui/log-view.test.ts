@@ -4,8 +4,10 @@
  * @packageDocumentation
  */
 
-import { describe, expect, it } from 'vitest';
-import { formatLogLine, formatLogMessage, severityRank } from './log-view';
+import { Events, type WorkspaceLeaf } from 'obsidian';
+import { describe, expect, it, vi } from 'vitest';
+import type VaultSharePlugin from '../main';
+import { formatLogLine, formatLogMessage, LogView, severityRank } from './log-view';
 
 describe('log-view formatting helpers', () => {
 	it('orders log severities monotonically', () => {
@@ -48,5 +50,43 @@ describe('log-view formatting helpers', () => {
 				detail: 'Welcome.md',
 			}),
 		).toMatch(/WARNING Drive mismatch: Welcome\.md$/);
+	});
+});
+
+describe('LogView', () => {
+	it('hydrates logs, enables stream, filters by severity, and disables stream on close', async () => {
+		const events = new Events();
+		const setLogStream = vi.fn(() => Promise.resolve());
+		const getLogs = vi.fn(() =>
+			Promise.resolve([
+				{ timestampMs: 1, severity: 'DEBUG', message: 'debug line' },
+				{ timestampMs: 2, severity: 'WARNING', message: 'warn line' },
+			]),
+		);
+		const plugin = {
+			isEngineStarted: () => true,
+			getCurrentStatus: () => ({ paused: false, needsLogin: false, conflictsTotal: 0, pendingWork: 0, catchingUp: false }),
+			getBridge: () => ({
+				on: (name: string, cb: (...data: unknown[]) => unknown) => events.on(name, cb),
+				getStatusSnapshot: () => Promise.resolve({ paused: false }),
+				getLogs,
+				setLogStream,
+			}),
+		} as unknown as VaultSharePlugin;
+
+		const view = new LogView({} as WorkspaceLeaf, plugin);
+		await view.onOpen();
+
+		expect(getLogs).toHaveBeenCalledTimes(1);
+		expect(setLogStream).toHaveBeenCalledWith(true);
+		// Default minSeverity is INFO, so DEBUG is filtered out.
+		expect(view.contentEl.textContent).toContain('warn line');
+		expect(view.contentEl.textContent).not.toContain('debug line');
+
+		events.trigger('logEntry', { timestampMs: 3, severity: 'ERROR', message: 'live error' });
+		expect(view.contentEl.textContent).toContain('live error');
+
+		await view.onClose();
+		expect(setLogStream).toHaveBeenCalledWith(false);
 	});
 });

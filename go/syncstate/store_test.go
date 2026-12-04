@@ -2,6 +2,7 @@ package syncstate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"runtime"
@@ -249,4 +250,128 @@ func TestClearAllKeepsDriveAccount(t *testing.T) {
 	if reloaded.ClientID().ID != "" || len(reloaded.ListFiles()) != 0 {
 		t.Fatalf("ClearAll must still clear everything else")
 	}
+}
+
+type failingStore struct {
+	Store
+	err error
+}
+
+func (f *failingStore) PutFile(context.Context, FileRecord) error    { return f.err }
+func (f *failingStore) DeleteFile(context.Context, string) error     { return f.err }
+func (f *failingStore) PutFolders(context.Context, []FolderRecord) error { return f.err }
+func (f *failingStore) DeleteFolder(context.Context, string) error   { return f.err }
+
+func TestCacheQueriesDeletesAndWriteThroughRollback(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("ListDescendantFiles respects folder prefix boundaries", func(t *testing.T) {
+		_, cache := newLoadedCache(t)
+		for _, p := range []string{"Notes/a.md", "Notes/sub/b.md", "Notes2/c.md", "root.md"} {
+			if err := cache.PutFile(ctx, FileRecord{Path: p}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := cache.ListDescendantFiles("Notes")
+		if len(got) != 2 || got[0].Path != "Notes/a.md" || got[1].Path != "Notes/sub/b.md" {
+			t.Fatalf("ListDescendantFiles(Notes) = %+v", got)
+		}
+	})
+
+	t.Run("DeleteFile, ListConflicts, GetFolder, DeleteFolder", func(t *testing.T) {
+		_, cache := newLoadedCache(t)
+		if err := cache.PutFile(ctx, FileRecord{
+			Path:         "c.md",
+			DriveFileIDs: []string{"d-1"},
+			Conflict:     &ConflictState{Kind: ConflictMissing},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if conflicts := cache.ListConflicts(); len(conflicts) != 1 || conflicts[0].Path != "c.md" {
+			t.Fatalf("ListConflicts = %+v", conflicts)
+		}
+		if counts := cache.ConflictCounts(); counts.Missing != 1 || counts.Total != 1 {
+			t.Fatalf("ConflictCounts = %+v", counts)
+		}
+		if err := cache.DeleteFile(ctx, "c.md"); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := cache.GetFile("c.md"); ok {
+			t.Fatal("c.md still present after DeleteFile")
+		}
+		if _, ok := cache.GetFileByDriveID("d-1"); ok {
+			t.Fatal("d-1 still indexed after DeleteFile")
+		}
+		if len(cache.ListConflicts()) != 0 {
+			t.Fatal("conflict still listed after DeleteFile")
+		}
+
+		if err := cache.PutFolders(ctx, []FolderRecord{{DriveFolderID: "fld-1", ParentID: "root", Name: "Sub", Path: "Sub"}}); err != nil {
+			t.Fatal(err)
+		}
+		if f, ok := cache.GetFolder("fld-1"); !ok || f.Name != "Sub" {
+			t.Fatalf("GetFolder = (%+v, %v)", f, ok)
+		}
+		if err := cache.DeleteFolder(ctx, "fld-1"); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := cache.GetFolder("fld-1"); ok {
+			t.Fatal("fld-1 still present after DeleteFolder")
+		}
+	})
+
+	t.Run("MigrateFilePath cleans stale indexes on overwritten destination", func(t *testing.T) {
+		_, cache := newLoadedCache(t)
+		if err := cache.PutFile(ctx, FileRecord{Path: "old.md", DriveFileIDs: []string{"id-old"}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := cache.PutFile(ctx, FileRecord{Path: "new.md", DriveFileIDs: []string{"id-stale"}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := cache.MigrateFilePath(ctx, "old.md", "new.md", FileRecord{Path: "new.md", DriveFileIDs: []string{"id-old"}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := cache.GetFileByDriveID("id-stale"); ok {
+			t.Fatal("overwritten destination's DriveFileID remained indexed")
+		}
+	})
+
+	t.Run("ResolveFolderPath guards against empty syncRoot and parent cycles", func(t *testing.T) {
+		_, cache := newLoadedCache(t)
+		if _, ok := cache.ResolveFolderPath("any"); ok {
+			t.Fatal("expected false when syncRoot is empty")
+		}
+		if err := cache.PutSyncRoot(ctx, SyncRootMeta{RootFolderID: "root"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := cache.PutFolders(ctx, []FolderRecord{
+			{DriveFolderID: "a", ParentID: "b", Name: "A", Path: "A"},
+			{DriveFolderID: "b", ParentID: "a", Name: "B", Path: "B"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := cache.ResolveFolderPath("a"); ok {
+			t.Fatal("expected cycle to resolve as out-of-scope")
+		}
+	})
+
+	t.Run("write-through failure leaves in-memory cache unchanged", func(t *testing.T) {
+		mem := NewMemoryStore()
+		if err := mem.PutFile(ctx, FileRecord{Path: "keep.md", DriveFileIDs: []string{"id-1"}}); err != nil {
+			t.Fatal(err)
+		}
+		cache := reloadCache(t, &failingStore{Store: mem, err: errors.New("idb write failed")})
+		if err := cache.PutFile(ctx, FileRecord{Path: "new.md"}); err == nil {
+			t.Fatal("expected PutFile error")
+		}
+		if _, ok := cache.GetFile("new.md"); ok {
+			t.Fatal("failed PutFile mutated in-memory cache")
+		}
+		if err := cache.DeleteFile(ctx, "keep.md"); err == nil {
+			t.Fatal("expected DeleteFile error")
+		}
+		if _, ok := cache.GetFile("keep.md"); !ok {
+			t.Fatal("failed DeleteFile removed record from in-memory cache")
+		}
+	})
 }

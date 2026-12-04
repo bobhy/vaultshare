@@ -1,6 +1,6 @@
 # Testing Architecture & Shared Helpers (Agent Spec)
 
-Compact reference for VaultShare's Go and TypeScript test suites (`go/**/*_test.go`, `src/**/*.test.ts`), shared test doubles (`go/syncengine/fakes_test.go`, `src/__mocks__/obsidian.ts`), and test helpers (`go/syncengine/helpers_test.go`, `go/syncengine/harness_test.go`, `go/gdrive/testutil_test.go`, `src/test-helpers.ts`, `vitest.config.ts`).
+Compact reference for VaultShare's Go and TypeScript test suites (`go/**/*_test.go`, `src/**/*.test.ts`), shared test doubles (`go/syncengine/fakes_test.go`, `src/__mocks__/obsidian.ts`), and test helpers (`go/syncengine/helpers_test.go`, `go/syncengine/harness_test.go`, `go/gdrive/testutil_test.go`, `src/test-helpers.ts`, `src/test-setup.ts`, `vitest.config.ts`).
 
 ## 1. Universal Conventions
 
@@ -47,6 +47,7 @@ Choose the lightest execution model that fits the behavior under test:
 ### Topic File Layout (`go/syncengine/*_test.go`)
 Keep new tests in the matching topic file rather than creating numbered/review files:
 - `engine_test.go` — core resolver, rename correlation, pre-upload recheck, echo suppression, conflict markers, epoch reset
+- `api_manual_test.go` — RPC entrypoints (`UpdateSettings`, `GetConflictContent`, `ClearMarkerConflict`, `ResolveVersionConflict`), download-before-lock ordering, resolution policies & plain markers
 - `conflicts_test.go` — multi-device conflict catalogue (C1–C16)
 - `deletion_safety_test.go`, `trust_trash_test.go`, `drive_scope_test.go` — deletion confirmation, mass-deletion guard, trashed sync root, folder scope
 - `drivefeed_test.go` — `changes.list` paging, batch token commit guards, restored/unsynced candidates
@@ -57,30 +58,36 @@ Keep new tests in the matching topic file rather than creating numbered/review f
 
 ---
 
-## 3. Go Core Packages (`go/gdrive/`, `go/syncstate/`, `go/merge/`, `go/settings/`)
+## 3. Go Core Packages (`go/gdrive/`, `go/syncstate/`, `go/merge/`, `go/settings/`, `go/cmd/gents/`)
 
 - **`go/gdrive/testutil_test.go`**:
   - Prefer `newTestClientWithAuth(t, handler)` over `newTestClient`: it automatically serves `/google/token/refresh` with incrementing Bearer tokens (`tok-1`, `tok-2`, …), returns a refresh counter, and asserts `Authorization: Bearer ...` on every `/drive/` and `/upload/` request.
-  - Use `writeJSON(w, v)` for JSON responses.
+  - Use `writeJSON(w, v)` for JSON responses and `writeDriveError(w, status, reason, message)` for Drive v3 JSON error envelopes (e.g., `403 userRateLimitExceeded`).
   - Verify Drive API query/header contracts (`includeRemoved=true`, `spaces=drive`, `alt=media`, `multipart/related`, `Content-Range`) rather than matching only URL paths.
 - **`go/syncstate/store_test.go`**:
   - Use `newLoadedCache(t)` and `reloadCache(t, store)` (both check `LoadAll` errors via `t.Helper()`).
-  - Use `yieldingStore` (calls `runtime.Gosched()` inside `PutFile`) when testing write-gate serialization under concurrency.
+  - Use `yieldingStore` (calls `runtime.Gosched()` inside `PutFile`) for write-gate concurrency tests and `failingStore` for write-through rollback invariants.
 - **`go/merge/`**:
   - Deterministic unit cases live in `nway_test.go`; randomized invariants live in `prop_test.go`.
 - **`go/settings/`**:
   - Table-driven subtests in `settings_test.go` covering normalization, clamping, and folder-name sanitization.
+- **`go/cmd/gents/`**:
+  - Unit and smoke tests in `main_test.go` covering JSON tag parsing, Go→TS type mapping, literal escaping, nested interface ordering, and full `rootTypes` generation.
 
 ---
 
 ## 4. TypeScript Test Architecture (`src/`)
 
-`vitest.config.ts` aliases `'obsidian'` to `src/__mocks__/obsidian.ts` and runs `src/**/*.test.ts`.
+`vitest.config.ts` runs `src/**/*.test.ts` under `environment: 'happy-dom'` with:
+- `alias`: `'obsidian'` → `src/__mocks__/obsidian.ts`.
+- `plugins`: `mock-wasm-binary` (`enforce: 'pre'`) intercepts `.wasm` imports and returns `export default new Uint8Array([0, 97, 115, 109])`, preventing Vite from parsing Go's `plugin.wasm` `"gojs"` import as ESM Wasm. This allows `src/wasm/bridge.test.ts` and `src/main.test.ts` to import production modules directly.
+- `setupFiles`: `src/test-setup.ts` installs Obsidian's `HTMLElement` prototype helpers (`createEl`, `createDiv`, `createSpan`, `empty`, `setText`, `addClass`, `removeClass`, `toggleClass`, `setAttr`, `show`, `hide`, `toggle`) and global `createEl`/`createDiv`/`createSpan` on `happy-dom`.
 
 ### Shared Mock & Helpers
 - **`src/__mocks__/obsidian.ts`** — Module-level Obsidian API mock:
   - Preserves real Obsidian class inheritance: `MarkdownView extends TextFileView extends ItemView extends Component`, `Plugin extends Component`, `TFile extends TAbstractFile`, `TFolder extends TAbstractFile`.
-  - Includes `PluginSettingTab` (Obsidian 1.13+ declarative methods), `ButtonComponent`, `DropdownComponent`, `Platform`, `normalizePath` (NFC + NBSP), `Events` (`on`/`off`/`offref`/`trigger`/`tryTrigger` with exception isolation), `setIcon`, and `requestUrl`.
+  - DOM-backed UI primitives: `ItemView` initializes real `containerEl`/`contentEl` `<div>` nodes; `ButtonComponent` renders `<button>` (`setButtonText`, `setTooltip`, `setCta`, `setWarning`, `setDestructive`, `setDisabled`, `onClick`); `DropdownComponent` renders `<select>` (`addOption`, `addOptions`, `setValue`, `onChange`).
+  - Includes `PluginSettingTab` (Obsidian 1.13+ declarative methods), `Platform`, `normalizePath` (NFC + NBSP), `Events` (`on`/`off`/`offref`/`trigger`/`tryTrigger` with exception isolation), `setIcon`, and `requestUrl`.
   - `Notice` records `{ message, duration }` in `Notice.instances` (cleared by `Notice.reset()`), so tests never need `vi.mock('obsidian')` just to capture notices and can assert persistent `duration === 0`.
 - **`src/test-helpers.ts`** — Typed builders compatible with `tsc -noEmit` against real `node_modules/obsidian/obsidian.d.ts`:
   - `makeTFile(path)` and `makeTextFileView({ path, save, extra })` — centralizes `TextFileView` construction (abstract in `obsidian.d.ts`).
@@ -91,14 +98,14 @@ Keep new tests in the matching topic file rather than creating numbered/review f
 
 ### File Placement
 Mirror each production module with a sibling `*.test.ts`:
-- `src/wasm/validators.test.ts` (validator parsing/rejection; keep separate from future `GoWasmBridge` tests in `src/wasm/bridge.test.ts`)
-- `src/settings.test.ts` (`fullScanSpacingError`, `normalizeSyncResolutionRules`, declarative settings)
-- `src/ui/log-view.test.ts`, `src/ui/conflict-marker-navigator.test.ts`, `src/ui/flush-pending.test.ts`, `src/ui/open-file-lock.test.ts`, `src/ui/open-paths.test.ts`
-- `src/auth/oauth.test.ts`, `src/sync-triggers.test.ts`
+- `src/main.test.ts`, `src/settings.test.ts`, `src/sync-triggers.test.ts`
+- `src/wasm/validators.test.ts`, `src/wasm/bridge.test.ts`
+- `src/auth/oauth.test.ts`
+- `src/ui/{global-status-bar,sync-status-view,log-view,reconcile-view,conflict-marker-navigator,flush-pending,open-file-lock,open-paths}.test.ts`
 
 ---
 
 ## 5. Boundaries & Live Verification
 
-- **DOM-heavy UI views** (`GlobalStatusIndicator`, `SyncStatusView`, `LogView`, `ReconcileView`, `VaultShareSettingTab`): Vitest currently runs in the `node` environment. When adding full DOM view tests in the next phase, add `happy-dom` (as a `devDependency`) plus an Obsidian `HTMLElement` helper shim (`createEl`, `createDiv`, `createSpan`, `addClass`, `empty`, `setText`) and update §4 above.
-- **Wasm & real Obsidian integration**: Unit tests run pure Go (`go test ./go/...`) and Node Vitest (`npm test`) separately. End-to-end Wasm bridge, IndexedDB, and live Obsidian UI verification uses the `obsidian-dev-loop` skill against a test vault.
+- Unit tests run pure Go (`go test -race -count=1 ./go/...`) and `happy-dom` Vitest (`npm test`) separately.
+- End-to-end Go Wasm execution, real IndexedDB persistence, CodeMirror editor layout, and live Obsidian UI verification use the `obsidian-dev-loop` skill against a test vault.

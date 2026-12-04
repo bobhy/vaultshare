@@ -26,6 +26,7 @@
 		"eslint-plugin-obsidianmd": "^0.5.1",
 		"fake-indexeddb": "^6.2.8",
 		"globals": "^17.14.0",
+		"happy-dom": "^21.0.4",
 		"jiti": "^2.6.1",
 		"obsidian": "^1.14.4",
 		"typescript": "^6.0.3",

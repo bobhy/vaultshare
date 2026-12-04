@@ -243,13 +243,21 @@ export class PluginSettingTab {
 /** Minimal `ItemView` stub extending `Component`. */
 export class ItemView extends Component {
 	leaf: unknown;
-	containerEl: unknown = {};
-	contentEl: unknown = {};
+	containerEl: HTMLElement;
+	contentEl: HTMLElement;
 
-	/** Stores the workspace leaf. */
+	/** Stores the workspace leaf and initializes real DOM containers when available. */
 	constructor(leaf?: unknown) {
 		super();
 		this.leaf = leaf;
+		if (typeof document !== 'undefined') {
+			this.containerEl = document.createElement('div');
+			this.contentEl = document.createElement('div');
+			this.containerEl.appendChild(this.contentEl);
+		} else {
+			this.containerEl = {} as HTMLElement;
+			this.contentEl = {} as HTMLElement;
+		}
 	}
 }
 
@@ -268,54 +276,114 @@ export class MarkdownView extends TextFileView {
 	editor: unknown;
 }
 
-/** Minimal `ButtonComponent` stub for UI view imports. */
+/** Minimal `ButtonComponent` stub rendering a real `<button>` in DOM tests. */
 export class ButtonComponent {
-	/** Stores container element. */
-	constructor(_containerEl?: unknown) {}
+	readonly buttonEl: HTMLButtonElement | null = null;
+
+	/** Creates and appends a `<button>` when `containerEl` is a DOM element. */
+	constructor(containerEl?: unknown) {
+		if (typeof document !== 'undefined' && containerEl instanceof HTMLElement) {
+			this.buttonEl = document.createElement('button');
+			containerEl.appendChild(this.buttonEl);
+		}
+	}
 
 	/** Sets button text. */
-	setButtonText(_name: string): this {
+	setButtonText(name: string): this {
+		if (this.buttonEl) {
+			this.buttonEl.textContent = name;
+		}
+		return this;
+	}
+
+	/** Sets button tooltip (`aria-label` / `title`). */
+	setTooltip(tooltip: string): this {
+		if (this.buttonEl) {
+			this.buttonEl.setAttribute('aria-label', tooltip);
+			this.buttonEl.title = tooltip;
+		}
 		return this;
 	}
 
 	/** Marks button as CTA. */
 	setCta(): this {
+		this.buttonEl?.classList.add('mod-cta');
 		return this;
 	}
 
 	/** Marks button as warning. */
 	setWarning(): this {
+		this.buttonEl?.classList.add('mod-warning');
+		return this;
+	}
+
+	/** Marks button as destructive. */
+	setDestructive(): this {
+		this.buttonEl?.classList.add('mod-warning');
 		return this;
 	}
 
 	/** Disables or enables button. */
-	setDisabled(_disabled: boolean): this {
+	setDisabled(disabled: boolean): this {
+		if (this.buttonEl) {
+			this.buttonEl.disabled = disabled;
+		}
 		return this;
 	}
 
 	/** Registers click handler. */
-	onClick(_cb: () => unknown): this {
+	onClick(cb: () => unknown): this {
+		this.buttonEl?.addEventListener('click', () => {
+			void cb();
+		});
 		return this;
 	}
 }
 
-/** Minimal `DropdownComponent` stub for UI view imports. */
+/** Minimal `DropdownComponent` stub rendering a real `<select>` in DOM tests. */
 export class DropdownComponent {
-	/** Stores container element. */
-	constructor(_containerEl?: unknown) {}
+	readonly selectEl: HTMLSelectElement | null = null;
 
-	/** Adds an option. */
-	addOption(_value: string, _display: string): this {
+	/** Creates and appends a `<select>` when `containerEl` is a DOM element. */
+	constructor(containerEl?: unknown) {
+		if (typeof document !== 'undefined' && containerEl instanceof HTMLElement) {
+			this.selectEl = document.createElement('select');
+			containerEl.appendChild(this.selectEl);
+		}
+	}
+
+	/** Adds a single option. */
+	addOption(value: string, display: string): this {
+		if (this.selectEl) {
+			const opt = document.createElement('option');
+			opt.value = value;
+			opt.textContent = display;
+			this.selectEl.appendChild(opt);
+		}
+		return this;
+	}
+
+	/** Adds multiple options from a value-to-label map. */
+	addOptions(options: Record<string, string>): this {
+		for (const [value, display] of Object.entries(options)) {
+			this.addOption(value, display);
+		}
 		return this;
 	}
 
 	/** Sets selected value. */
-	setValue(_value: string): this {
+	setValue(value: string): this {
+		if (this.selectEl) {
+			this.selectEl.value = value;
+		}
 		return this;
 	}
 
 	/** Registers change handler. */
-	onChange(_cb: (value: string) => unknown): this {
+	onChange(cb: (value: string) => unknown): this {
+		this.selectEl?.addEventListener('change', () => {
+			void cb(this.selectEl?.value ?? '');
+		});
 		return this;
 	}
 }
