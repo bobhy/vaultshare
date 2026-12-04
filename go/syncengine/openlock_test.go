@@ -3,10 +3,10 @@ package syncengine
 import (
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"vaultshare/go/settings"
@@ -83,40 +83,42 @@ func TestOpenFileEarlyLock(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := settings.DefaultSettings()
-			cfg.OpenLockTimeoutMs = tc.limitMs
-			eng, v, d, _ := startedEngine(t, cfg)
-			df := syncedNote(t, eng, v, d, d.rootID, "n.md", "one\n")
-			if tc.remoteChange {
-				d.UpdateRemoteFile(df.ID, "two\n", 1_700_000_000_900)
-			}
-			if tc.alreadyOpen {
-				eng.SetOpenPaths([]string{"n.md"}, "n.md")
-			}
-			w := newLockWatch(v)
-			var lockedDuringDownload atomic.Bool
-			d.onDownloadFile = func(string) {
-				// Give an early lock time to be entered before the content arrives.
-				if waitFor(w.entered, 200*time.Millisecond) {
-					lockedDuringDownload.Store(true)
+			synctest.Test(t, func(t *testing.T) {
+				cfg := settings.DefaultSettings()
+				cfg.OpenLockTimeoutMs = tc.limitMs
+				eng, v, d, _ := startedEngine(t, cfg)
+				df := syncedNote(t, eng, v, d, d.rootID, "n.md", "one\n")
+				if tc.remoteChange {
+					d.UpdateRemoteFile(df.ID, "two\n", 1_700_000_000_900)
 				}
-			}
-			if err := openAndRun(t, eng, "n.md"); err != nil {
-				t.Fatalf("opened task: %v", err)
-			}
-			if !tc.remoteChange && w.enters.Load() != 0 {
-				t.Fatalf("an open with nothing to sync took the lock %d times", w.enters.Load())
-			}
-			if got := lockedDuringDownload.Load(); got != tc.wantEarlyLock {
-				t.Fatalf("lock held during the download = %v, want %v", got, tc.wantEarlyLock)
-			}
-			want := "one\n"
-			if tc.remoteChange {
-				want = "two\n"
-			}
-			if got, _ := v.GetText("n.md"); got != want {
-				t.Fatalf("n.md = %q, want %q", got, want)
-			}
+				if tc.alreadyOpen {
+					eng.SetOpenPaths([]string{"n.md"}, "n.md")
+				}
+				w := newLockWatch(v)
+				var lockedDuringDownload atomic.Bool
+				d.onDownloadFile = func(string) {
+					// Give an early lock time to be entered before the content arrives.
+					if waitFor(w.entered, 200*time.Millisecond) {
+						lockedDuringDownload.Store(true)
+					}
+				}
+				if err := openAndRun(t, eng, "n.md"); err != nil {
+					t.Fatalf("opened task: %v", err)
+				}
+				if !tc.remoteChange && w.enters.Load() != 0 {
+					t.Fatalf("an open with nothing to sync took the lock %d times", w.enters.Load())
+				}
+				if got := lockedDuringDownload.Load(); got != tc.wantEarlyLock {
+					t.Fatalf("lock held during the download = %v, want %v", got, tc.wantEarlyLock)
+				}
+				want := "one\n"
+				if tc.remoteChange {
+					want = "two\n"
+				}
+				if got, _ := v.GetText("n.md"); got != want {
+					t.Fatalf("n.md = %q, want %q", got, want)
+				}
+			})
 		})
 	}
 }
@@ -125,39 +127,41 @@ func TestOpenFileEarlyLock(t *testing.T) {
 // limit releases the lock with the file untouched; what the user types after
 // the release is merged with the Drive version, not overwritten.
 func TestOpenFileLockReleasedAtLimit(t *testing.T) {
-	ctx := context.Background()
-	cfg := settings.DefaultSettings()
-	cfg.OpenLockTimeoutMs = 50
-	eng, v, d, _ := startedEngine(t, cfg)
-	df := syncedNote(t, eng, v, d, d.rootID, "n.md", "1\n2\n3\n")
-	d.UpdateRemoteFile(df.ID, "1-D\n2\n3\n", 1_700_000_000_900)
-	w := newLockWatch(v)
-	var releasedFirst atomic.Bool
-	d.onDownloadFile = func(string) {
-		if !waitFor(w.left, 2*time.Second) {
-			return
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		cfg := settings.DefaultSettings()
+		cfg.OpenLockTimeoutMs = 50
+		eng, v, d, _ := startedEngine(t, cfg)
+		df := syncedNote(t, eng, v, d, d.rootID, "n.md", "1\n2\n3\n")
+		d.UpdateRemoteFile(df.ID, "1-D\n2\n3\n", 1_700_000_000_900)
+		w := newLockWatch(v)
+		var releasedFirst atomic.Bool
+		d.onDownloadFile = func(string) {
+			if !waitFor(w.left, 2*time.Second) {
+				return
+			}
+			releasedFirst.Store(true)
+			if got, _ := v.GetText("n.md"); got != "1\n2\n3\n" {
+				t.Errorf("the file changed before the download finished: %q", got)
+			}
+			v.SetFile("n.md", "1\n2\n3-U\n", 1_700_000_009_000) // typed after the release
 		}
-		releasedFirst.Store(true)
-		if got, _ := v.GetText("n.md"); got != "1\n2\n3\n" {
-			t.Errorf("the file changed before the download finished: %q", got)
+		err := openAndRun(t, eng, "n.md")
+		if err != nil && !errors.Is(err, errLocalChangedDuringPull) {
+			t.Fatalf("opened task: %v", err)
 		}
-		v.SetFile("n.md", "1\n2\n3-U\n", 1_700_000_009_000) // typed after the release
-	}
-	err := openAndRun(t, eng, "n.md")
-	if err != nil && !errors.Is(err, errLocalChangedDuringPull) {
-		t.Fatalf("opened task: %v", err)
-	}
-	if !releasedFirst.Load() {
-		t.Fatalf("the lock wasn't released at the wait limit before the download finished")
-	}
-	d.onDownloadFile = nil
-	if err := eng.resolvePath(ctx, "n.md"); err != nil {
-		t.Fatalf("follow-up resolve: %v", err)
-	}
-	got, _ := v.GetText("n.md")
-	if !strings.Contains(got, "1-D") || !strings.Contains(got, "3-U") {
-		t.Fatalf("the edit typed after the release wasn't merged with Drive's: %q", got)
-	}
+		if !releasedFirst.Load() {
+			t.Fatalf("the lock wasn't released at the wait limit before the download finished")
+		}
+		d.onDownloadFile = nil
+		if err := eng.resolvePath(ctx, "n.md"); err != nil {
+			t.Fatalf("follow-up resolve: %v", err)
+		}
+		got, _ := v.GetText("n.md")
+		if !strings.Contains(got, "1-D") || !strings.Contains(got, "3-U") {
+			t.Fatalf("the edit typed after the release wasn't merged with Drive's: %q", got)
+		}
+	})
 }
 
 // TestOpenedFileGateCheck covers the gate exception: before the drain, an opened
@@ -333,26 +337,5 @@ func TestStartupPendingSurvivesOldStartupJob(t *testing.T) {
 				t.Fatalf("startupPending = %v, want %v", c.startupPending, tc.wantPending)
 			}
 		})
-	}
-}
-
-// TestRequeueKeepsOpenedPriority covers Phase 6 review finding 7: an opened task
-// sent back onto a path queued again at a lower priority keeps its place in
-// the interactive lane.
-func TestRequeueKeepsOpenedPriority(t *testing.T) {
-	q := newWorkQueue()
-	now := time.Now()
-	q.Enqueue("n.md", PriorityInteractive, sourceOpen, now, 0)
-	q.MarkOpened("n.md", now)
-	task, _ := q.PopNext(false)
-	q.FinishTask(task)
-	q.Enqueue("n.md", PriorityHigh, "drive-change", now, 7) // queued again by the drain
-	q.Requeue(task)
-	got := q.queued["n.md"]
-	if got.Priority != PriorityInteractive || !slices.Contains(q.interactiveLane, "n.md") || slices.Contains(q.highLane, "n.md") {
-		t.Fatalf("priority %v, interactive %v, high %v: want the interactive lane only", got.Priority, q.interactiveLane, q.highLane)
-	}
-	if !slices.Contains(got.BatchIDs, 7) || got.OpenedAt.IsZero() {
-		t.Fatalf("merge lost the batch or the open time: %+v", got)
 	}
 }

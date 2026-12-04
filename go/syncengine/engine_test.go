@@ -6,57 +6,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"vaultshare/go/gdrive"
 	"vaultshare/go/settings"
 	"vaultshare/go/syncstate"
 )
-
-func TestWorkQueuePriorityAndInFlightSerialization(t *testing.T) {
-	q := newWorkQueue()
-	now := time.Unix(1000, 0)
-
-	q.Enqueue("bulk-a.md", PriorityBulk, "fullscan", now, 0)
-	q.Enqueue("bulk-b.md", PriorityBulk, "fullscan", now, 0)
-	q.Enqueue("high-1.md", PriorityHigh, "file-open", now, 0)
-
-	t1, ok := q.PopNext(false)
-	if !ok || t1.Path != "high-1.md" || t1.Priority != PriorityHigh {
-		t.Fatalf("expected PriorityHigh task first, got %+v (ok=%v)", t1, ok)
-	}
-	q.Finish(t1.Path)
-
-	t2, ok := q.PopNext(false)
-	if !ok || t2.Path != "bulk-a.md" {
-		t.Fatalf("expected bulk-a.md, got %+v", t2)
-	}
-	// While bulk-a.md is in-flight AND re-queued at PriorityHigh, PopNext holds
-	// bulk-b.md because PriorityHigh strictly preempts PriorityBulk, while
-	// another unrelated PriorityHigh path CAN run concurrently.
-	q.Enqueue("bulk-a.md", PriorityHigh, "modify", now, 0)
-	q.Enqueue("high-2.md", PriorityHigh, "open", now, 0)
-	t3, ok := q.PopNext(false)
-	if !ok || t3.Path != "high-2.md" {
-		t.Fatalf("expected concurrent high-2.md while bulk-a.md is in-flight, got %+v", t3)
-	}
-	q.Finish("high-2.md")
-	if _, ok := q.PopNext(false); ok {
-		t.Fatalf("expected neither re-queued bulk-a.md (in-flight) nor bulk-b.md (preempted by highLane) to pop")
-	}
-
-	q.Finish("bulk-a.md")
-	t4, ok := q.PopNext(false)
-	if !ok || t4.Path != "bulk-a.md" || t4.Priority != PriorityHigh {
-		t.Fatalf("expected re-queued bulk-a.md at PriorityHigh after Finish, got %+v", t4)
-	}
-	q.Finish("bulk-a.md")
-	t5, ok := q.PopNext(false)
-	if !ok || t5.Path != "bulk-b.md" {
-		t.Fatalf("expected bulk-b.md after highLane emptied, got %+v", t5)
-	}
-	q.Finish("bulk-b.md")
-}
 
 func TestFileOpenSkipsDebounceAndResolvesImmediately(t *testing.T) {
 	eng, v, d, _ := startedEngine(t, settings.DefaultSettings())

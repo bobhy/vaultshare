@@ -53,7 +53,7 @@ Keep new tests in the matching topic file rather than creating numbered/review f
 - `drivefeed_test.go` — `changes.list` paging, batch token commit guards, restored/unsynced candidates
 - `stamps_test.go` — client IDs, write/trash stamps, lost-write detection, no-op upload skip
 - `cadence_test.go`, `fullscan_test.go` — poll cadence, adaptive backoff, Full Scan spacing & cycling
-- `gate_test.go`, `openlock_test.go`, `interactive_test.go`, `pending_test.go` — drain gate, open-file lock, interactive priority, pending-work indicator
+- `queue_test.go`, `gate_test.go`, `openlock_test.go`, `interactive_test.go`, `pending_test.go` — work queue lanes, drain gate, open-file lock, interactive priority, pending-work indicator
 - `login_account_test.go`, `rename_edit_test.go`, `lineendings_test.go`, `loops_test.go` — account switching/startup jobs, rename+edit races, CRLF handling, live loop smoke tests
 
 ---

@@ -1,9 +1,11 @@
 package gdrive
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -263,15 +265,34 @@ func TestRotatedTokenKeptWhenSaveFails(t *testing.T) {
 	}
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 // TestLoadFromSecretsDuringRotation: a load that read the token just before a
 // rotation was saved can't leave the old token in memory: memory and storage
 // end up holding the same token.
 func TestLoadFromSecretsDuringRotation(t *testing.T) {
 	ctx := context.Background()
 	relayStarted, relayHold := make(chan struct{}), make(chan struct{})
-	srv, _ := rotatingRelay(t, relayStarted, relayHold)
+	httpClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var req tokenRefreshRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		close(relayStarted)
+		<-relayHold
+		body, _ := json.Marshal(tokenRefreshResponse{
+			AccessToken:  "acc-" + req.RefreshToken,
+			ExpiresIn:    3600,
+			RefreshToken: "rt-rotated",
+		})
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(bytes.NewReader(body)),
+		}, nil
+	})}
 	secrets := &lockedSecrets{token: "rt-old"}
-	tm := NewTokenManager(srv.Client(), secrets, srv.URL)
+	tm := NewTokenManager(httpClient, secrets, "https://relay.test")
 	if _, err := tm.LoadFromSecrets(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -298,8 +319,9 @@ func TestLoadFromSecretsDuringRotation(t *testing.T) {
 
 	close(relayHold) // the rotation arrives while the load is in progress
 	select {
-	case <-refreshed: // only without ordering: the rotation lands first
-	case <-time.After(200 * time.Millisecond): // ordered: it waits for the load
+	case <-refreshed: // only without persistMu ordering: the rotation lands first
+		t.Fatalf("rotation completed while LoadFromSecrets still held persistMu")
+	case <-time.After(15 * time.Millisecond): // ordered: finishRefresh waits for LoadFromSecrets
 	}
 	close(loadHold)
 	<-loaded
