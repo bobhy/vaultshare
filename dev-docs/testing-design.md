@@ -109,4 +109,9 @@ Mirror each production module with a sibling `*.test.ts`:
 ## 5. Boundaries & Live Verification
 
 - Unit tests run pure Go (`go test -race -count=1 ./go/...`) and `happy-dom` Vitest (`npm test`) separately.
-- End-to-end Go Wasm execution, real IndexedDB persistence, CodeMirror editor layout, and live Obsidian UI verification use the `obsidian-dev-loop` skill against a test vault.
+- **Opt-in local live suite (`npm run test:live`)**:
+  - Configured by `vitest.live.config.ts` (`environment: 'node'`, `fileParallelism: false`), excluded from `npm test` and GitHub CI (and guarded with `assertNotCI()`).
+  - `tests/live/obsidian-cli.ts` drives `~/obsidian-test/<vault>` (default `test1`, override via `OBSIDIAN_LIVE_VAULT`; set `OBSIDIAN_LIVE_NO_BUILD=1` to skip rebuilding) via `obsidian-testvault` (which auto-launches Obsidian if closed) and `.agents/skills/obsidian-dev-loop/scripts/deploy.sh`.
+  - `tests/live/ui.live.test.ts` verifies plugin load, Go Wasm startup, workspace views, real CodeMirror conflict navigation, and mobile phone (`390×844`) + tablet (`820×1180`) layout.
+  - `tests/live/drive-e2e.live.test.ts` runs create → modify → rename → trash + Full Scan end-to-end against `test1`'s signed-in test account inside an isolated `_live-e2e-<ts>` scratch folder (skips cleanly if signed out or paused).
+- Ad-hoc interactive debugging and visual screenshots use the `obsidian-dev-loop` skill.

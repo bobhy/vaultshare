@@ -5,7 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-[unreleased]
+## [unreleased]
+
+### Added
+- **`npm run test:live`**: runs obsidian live in test1 vault.  (Must be logged in with test google account)
+
+### Fixed
+- **Clean plugin unload & reload**: disabling or reloading VaultShare no longer triggers uncaught `Go program has already exited` JavaScript errors from pending Wasm promises or idle runtime timers.
 
 ## [2.0.1] - 2026-12-04
 

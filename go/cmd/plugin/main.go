@@ -8,6 +8,7 @@ import (
 	"errors"
 	"sync"
 	"syscall/js"
+	"time"
 )
 
 const globalNamespace = "__vaultshare"
@@ -15,6 +16,7 @@ const globalNamespace = "__vaultshare"
 func main() {
 	done := make(chan struct{})
 	var closeOnce sync.Once
+	var inFlightInvokes sync.WaitGroup
 	svc := newSyncService()
 
 	invokeFn := js.FuncOf(func(_ js.Value, args []js.Value) any {
@@ -24,7 +26,9 @@ func main() {
 		method := args[0].String()
 		payload := args[1].String()
 
+		inFlightInvokes.Add(1)
 		return newJSPromise(func() (any, error) {
+			defer inFlightInvokes.Done()
 			return svc.invoke(method, payload)
 		})
 	})
@@ -36,7 +40,15 @@ func main() {
 			js.Global().Delete(globalNamespace)
 			go func() {
 				svc.shutdown()
+				inFlightInvokes.Wait()
+				pendingPromises.Wait()
 				resetHostCache()
+				// Go's js/wasm runtime (runtime/lock_js.go) only clears its
+				// idleTimeout JS setTimeout when a timer fires (not on
+				// wasmExit). Sleeping briefly replaces any long idle timeout
+				// and lets it fire cleanly before main() exits, avoiding a
+				// post-exit "Go program has already exited" error on reload.
+				time.Sleep(2 * time.Millisecond)
 				close(done)
 			}()
 		})

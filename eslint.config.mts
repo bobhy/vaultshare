@@ -11,6 +11,8 @@ export default defineConfig(
 		'eslint.config.mts',
 		'version-bump.mjs',
 		'vitest.config.ts',
+		'vitest.live.config.ts',
+		'tests/live',
 		'versions.json',
 		'main.js',
 		'package.json',

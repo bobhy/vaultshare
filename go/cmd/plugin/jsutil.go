@@ -28,8 +28,9 @@ type hostHandles struct {
 }
 
 var (
-	hostMu     sync.Mutex
-	cachedHost *hostHandles
+	hostMu          sync.Mutex
+	cachedHost      *hostHandles
+	pendingPromises sync.WaitGroup
 )
 
 func resetHostCache() {
@@ -92,10 +93,12 @@ func awaitPromise(ctx context.Context, promise js.Value) (js.Value, error) {
 
 	var resolveFn, rejectFn js.Func
 	var once sync.Once
+	pendingPromises.Add(1)
 	release := func() {
 		once.Do(func() {
 			resolveFn.Release()
 			rejectFn.Release()
+			pendingPromises.Done()
 		})
 	}
 

@@ -12,6 +12,7 @@
 		"version": "node version-bump.mjs && git add manifest.json versions.json CHANGES.md",
 		"lint": "eslint .",
 		"test": "vitest run",
+		"test:live": "vitest run --config vitest.live.config.ts",
 		"test:go": "go test ./go/..."
 	},
 	"keywords": [],
