@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [unreleased]
 
+### Changed
+- **Restructured test code**: refactored fake drive and many other test helpers to make the test code better structured while still testing the same functionality. 
+Also added ability to do live tests in Obsidian Mobile (phone and tablet), which uncovered some code bugs.
+
 ### Fixed
 - **Mobile status & pending-work indicator**: on Obsidian Mobile (where the status bar and left ribbon are hidden), VaultShare now shows a floating status pill above the bottom navigation bar with the live engine status, pending-work count, and conflict badge.
 - **Phone bottom clearance**: added bottom padding to VaultShare workspace views (**Sync status**, **Sync log**, **Reconcile conflicts**) on phones so scrolled content clears the floating navigation bar and status pill.
