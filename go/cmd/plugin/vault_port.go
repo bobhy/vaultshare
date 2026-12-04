@@ -201,20 +201,20 @@ func (jsVaultPort) ExistsInTrash(ctx context.Context, relPath string, size int64
 	if adapter.IsNull() || adapter.IsUndefined() {
 		return false, nil
 	}
-	trashPath := ".trash/" + strings.TrimPrefix(relPath, "/")
+	base := syncengine.TrashBaseName(relPath)
+	if base == "" {
+		return false, nil
+	}
+	trashPath := ".trash/" + base
 	stVal, err := awaitPromise(ctx, adapter.Call("stat", trashPath))
-	if err == nil && !stVal.IsNull() && !stVal.IsUndefined() {
+	if err == nil && !stVal.IsNull() && !stVal.IsUndefined() && stVal.Get("type").String() == "file" {
 		if size < 0 || int64(stVal.Get("size").Float()) == size {
 			return true, nil
 		}
 	}
 
-	// Obsidian appends " 1", " 2" on repeated trash collisions inside .trash/.
-	trashDir := path.Dir(trashPath)
-	base := path.Base(trashPath)
-	ext := path.Ext(base)
-	stem := strings.TrimSuffix(base, ext)
-	listed, listErr := awaitPromise(ctx, adapter.Call("list", trashDir))
+	// Obsidian's .trash/ is flat and appends " 1", " 2", ... on basename collisions.
+	listed, listErr := awaitPromise(ctx, adapter.Call("list", ".trash"))
 	if listErr != nil || listed.IsNull() || listed.IsUndefined() {
 		return false, nil
 	}
@@ -225,7 +225,7 @@ func (jsVaultPort) ExistsInTrash(ctx context.Context, relPath string, size int64
 	for i := 0; i < filesVal.Length(); i++ {
 		cand := filesVal.Index(i).String()
 		candBase := path.Base(cand)
-		if !strings.HasPrefix(candBase, stem+" ") || path.Ext(candBase) != ext {
+		if candBase == base || !syncengine.MatchesTrashBase(candBase, base) {
 			continue
 		}
 		if size < 0 {

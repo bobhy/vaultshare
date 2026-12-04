@@ -158,12 +158,15 @@ func writeInterface(buf *bytes.Buffer, name, doc string, t reflect.Type) error {
 			return fmt.Errorf("field %s: %w", field.Name, err)
 		}
 		opt := ""
-		if omitempty && field.Type.Kind() == reflect.Ptr {
-			opt = "?"
-		} else if omitempty && field.Type.Kind() == reflect.Slice {
-			opt = "?"
-		} else if omitempty && (field.Type.Kind() == reflect.String || field.Type.Kind() == reflect.Bool || isNumericKind(field.Type.Kind())) {
-			opt = "?"
+		if omitempty {
+			switch field.Type.Kind() {
+			case reflect.Ptr, reflect.Slice, reflect.Map, reflect.String, reflect.Bool:
+				opt = "?"
+			default:
+				if isNumericKind(field.Type.Kind()) {
+					opt = "?"
+				}
+			}
 		}
 		fmt.Fprintf(buf, "\t%s%s: %s;\n", jsonName, opt, tsType)
 	}
@@ -296,9 +299,14 @@ func goTypeToTS(t reflect.Type) (string, error) {
 func tsLiteral(val any) (string, error) {
 	switch v := val.(type) {
 	case string:
-		escaped := strings.ReplaceAll(v, `\`, `\\`)
-		escaped = strings.ReplaceAll(escaped, `'`, `\'`)
-		return "'" + escaped + "'", nil
+		r := strings.NewReplacer(
+			`\`, `\\`,
+			`'`, `\'`,
+			"\n", `\n`,
+			"\r", `\r`,
+			"\t", `\t`,
+		)
+		return "'" + r.Replace(v) + "'", nil
 	case []string:
 		parts := make([]string, len(v))
 		for i, item := range v {

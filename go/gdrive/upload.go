@@ -3,6 +3,8 @@ package gdrive
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -116,7 +118,10 @@ func (c *Client) CreateFile(
 	if status == http.StatusConflict {
 		got, found, getErr := c.GetFileMeta(ctx, generatedID)
 		if getErr == nil && found && !got.Trashed && got.ByteSize() == int64(len(data)) {
-			return got, nil
+			sum := md5.Sum(data)
+			if strings.EqualFold(got.MD5Checksum, hex.EncodeToString(sum[:])) {
+				return got, nil
+			}
 		}
 	}
 	if err := checkStatus(status, respBody); err != nil {

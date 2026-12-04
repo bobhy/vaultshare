@@ -72,31 +72,101 @@ func TestClientRetry401And429AndRevision404(t *testing.T) {
 
 func TestCreateFileIdempotent409(t *testing.T) {
 	ctx := context.Background()
-	var genCalls atomic.Int32
+	const helloMD5 = "5d41402abc4b2a76b9719d911017c592"
 
-	client, _, _ := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/drive/v3/files":
-			writeJSON(w, map[string]any{"files": []any{}})
-		case r.URL.Path == "/drive/v3/files/generateIds":
-			genCalls.Add(1)
-			writeJSON(w, map[string]any{"ids": []string{"gen-id-1"}})
-		case r.URL.Path == "/upload/drive/v3/files":
-			// Simulate retried create after earlier timed-out success.
-			http.Error(w, "duplicate id", http.StatusConflict)
-		case r.URL.Path == "/drive/v3/files/gen-id-1":
-			writeJSON(w, map[string]string{"id": "gen-id-1", "name": "a.md", "size": "5", "headRevisionId": "r-1"})
-		default:
-			http.NotFound(w, r)
+	t.Run("recovers when size and md5 match non-trashed file", func(t *testing.T) {
+		var genCalls atomic.Int32
+		client, _, _ := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/drive/v3/files":
+				writeJSON(w, map[string]any{"files": []any{}})
+			case r.URL.Path == "/drive/v3/files/generateIds":
+				genCalls.Add(1)
+				writeJSON(w, map[string]any{"ids": []string{"gen-id-1"}})
+			case r.URL.Path == "/upload/drive/v3/files":
+				// Simulate retried create after earlier timed-out success.
+				http.Error(w, "duplicate id", http.StatusConflict)
+			case r.URL.Path == "/drive/v3/files/gen-id-1":
+				writeJSON(w, map[string]string{
+					"id": "gen-id-1", "name": "a.md", "size": "5",
+					"md5Checksum": helloMD5, "headRevisionId": "r-1",
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		})
+
+		created, err := client.CreateFile(ctx, "parent-1", "a.md", "text/markdown", 1700000000000, []byte("hello"), syncstate.Stamp{Client: "c1"})
+		if err != nil {
+			t.Fatalf("CreateFile 409 idempotent recovery failed: %v", err)
+		}
+		if created.ID != "gen-id-1" || genCalls.Load() != 1 {
+			t.Fatalf("created = %+v, genCalls=%d", created, genCalls.Load())
 		}
 	})
 
-	created, err := client.CreateFile(ctx, "parent-1", "a.md", "text/markdown", 1700000000000, []byte("hello"), syncstate.Stamp{Client: "c1"})
-	if err != nil {
-		t.Fatalf("CreateFile 409 idempotent recovery failed: %v", err)
-	}
-	if created.ID != "gen-id-1" || genCalls.Load() != 1 {
-		t.Fatalf("created = %+v, genCalls=%d", created, genCalls.Load())
+	t.Run("recovers when md5 differs only by hex case", func(t *testing.T) {
+		client, _, _ := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/drive/v3/files":
+				writeJSON(w, map[string]any{"files": []any{}})
+			case r.URL.Path == "/drive/v3/files/generateIds":
+				writeJSON(w, map[string]any{"ids": []string{"gen-id-1"}})
+			case r.URL.Path == "/upload/drive/v3/files":
+				http.Error(w, "duplicate id", http.StatusConflict)
+			case r.URL.Path == "/drive/v3/files/gen-id-1":
+				writeJSON(w, map[string]string{
+					"id": "gen-id-1", "name": "a.md", "size": "5",
+					"md5Checksum": strings.ToUpper(helloMD5), "headRevisionId": "r-1",
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		})
+
+		created, err := client.CreateFile(ctx, "parent-1", "a.md", "text/markdown", 1700000000000, []byte("hello"), syncstate.Stamp{Client: "c1"})
+		if err != nil || created.ID != "gen-id-1" {
+			t.Fatalf("CreateFile 409 uppercase md5 = (%+v, %v)", created, err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		meta map[string]any
+	}{
+		{
+			name: "rejects same-size md5 mismatch",
+			meta: map[string]any{"id": "gen-id-1", "name": "a.md", "size": "5", "md5Checksum": "00000000000000000000000000000000"},
+		},
+		{
+			name: "rejects missing md5Checksum",
+			meta: map[string]any{"id": "gen-id-1", "name": "a.md", "size": "5"},
+		},
+		{
+			name: "rejects trashed file even when md5 matches",
+			meta: map[string]any{"id": "gen-id-1", "name": "a.md", "size": "5", "md5Checksum": helloMD5, "trashed": true},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, _, _ := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/drive/v3/files":
+					writeJSON(w, map[string]any{"files": []any{}})
+				case r.URL.Path == "/drive/v3/files/generateIds":
+					writeJSON(w, map[string]any{"ids": []string{"gen-id-1"}})
+				case r.URL.Path == "/upload/drive/v3/files":
+					http.Error(w, "duplicate id", http.StatusConflict)
+				case r.URL.Path == "/drive/v3/files/gen-id-1":
+					writeJSON(w, tc.meta)
+				default:
+					http.NotFound(w, r)
+				}
+			})
+
+			if _, err := client.CreateFile(ctx, "parent-1", "a.md", "text/markdown", 1700000000000, []byte("hello"), syncstate.Stamp{Client: "c1"}); err == nil {
+				t.Fatalf("expected 409 recovery to fail for %s, got nil error", tc.name)
+			}
+		})
 	}
 }
 

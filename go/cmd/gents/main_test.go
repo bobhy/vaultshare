@@ -84,6 +84,7 @@ func TestTSLiteral(t *testing.T) {
 	}{
 		{"plain string", "hello", "'hello'"},
 		{"escaped quotes and backslash", `a'b\c`, `'a\'b\\c'`},
+		{"escaped control characters", "a\nb\rc\td", `'a\nb\rc\td'`},
 		{"string slice", []string{"a", "b'c"}, `['a', 'b\'c']`},
 		{"int", 42, "42"},
 		{"bool", true, "true"},
@@ -107,10 +108,11 @@ func TestEmitTypeTreeAndCodegenSmoke(t *testing.T) {
 			ID string `json:"id"`
 		}
 		type Parent struct {
-			Skip  string  `json:"-"`
-			First Child   `json:"first"`
-			List  []Child `json:"list,omitempty"`
-			Note  string  `json:"note,omitempty"`
+			Skip  string            `json:"-"`
+			First Child             `json:"first"`
+			List  []Child           `json:"list,omitempty"`
+			Note  string            `json:"note,omitempty"`
+			Meta  map[string]string `json:"meta,omitempty"`
 		}
 		var buf bytes.Buffer
 		emitted := make(map[reflect.Type]bool)
@@ -129,7 +131,9 @@ func TestEmitTypeTreeAndCodegenSmoke(t *testing.T) {
 		if strings.Contains(out, "Skip") {
 			t.Fatalf("expected json:\"-\" field omitted:\n%s", out)
 		}
-		if !strings.Contains(out, "\tlist?: Child[];\n") || !strings.Contains(out, "\tnote?: string;\n") {
+		if !strings.Contains(out, "\tlist?: Child[];\n") ||
+			!strings.Contains(out, "\tnote?: string;\n") ||
+			!strings.Contains(out, "\tmeta?: Record<string, string>;\n") {
 			t.Fatalf("expected optional fields for omitempty:\n%s", out)
 		}
 	})

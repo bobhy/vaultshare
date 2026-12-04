@@ -185,8 +185,7 @@ func flatTrashName(trashed map[string]fakeFileEntry, base string) string {
 	if _, taken := trashed[base]; !taken {
 		return base
 	}
-	ext := path.Ext(base)
-	stem := strings.TrimSuffix(base, ext)
+	stem, ext := splitTrashStemExt(base)
 	for n := 1; ; n++ {
 		name := fmt.Sprintf("%s %d%s", stem, n, ext)
 		if _, taken := trashed[name]; !taken {
@@ -200,19 +199,13 @@ func flatTrashName(trashed map[string]fakeFileEntry, base string) string {
 func (v *fakeVault) ExistsInTrash(_ context.Context, relPath string, size int64) (bool, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	base := path.Base(normalizeRelPath(relPath))
-	ext := path.Ext(base)
-	stem := strings.TrimSuffix(base, ext)
+	base := TrashBaseName(relPath)
+	if base == "" {
+		return false, nil
+	}
 	for name, e := range v.trashed {
-		if name != base {
-			mid, ok := strings.CutPrefix(name, stem+" ")
-			if !ok {
-				continue
-			}
-			mid, ok = strings.CutSuffix(mid, ext)
-			if _, err := strconv.Atoi(mid); !ok || err != nil {
-				continue
-			}
+		if !MatchesTrashBase(name, base) {
+			continue
 		}
 		if size < 0 || int64(len(e.data)) == size {
 			return true, nil

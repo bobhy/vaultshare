@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - **Mobile status & pending-work indicator**: on Obsidian Mobile (where the status bar and left ribbon are hidden), VaultShare now shows a floating status pill above the bottom navigation bar with the live engine status, pending-work count, and conflict badge.
 - **Phone bottom clearance**: added bottom padding to VaultShare workspace views (**Sync status**, **Sync log**, **Reconcile conflicts**) on phones so scrolled content clears the floating navigation bar and status pill.
+- **Local trash detection for notes in subfolders**: trash confirmation now checks Obsidian's flat `.trash/` folder by basename with strict numeric collision suffixes (`" 1"`, `" 2"`, ...) instead of nested subfolder paths or loose prefix matches.
+- **Duplicate-upload recovery check**: idempotent `409 Conflict` recovery on file creation now verifies both file size and MD5 checksum before treating an existing Drive file as the completed upload.
 
 ## [2.0.0] - 2026-12-03
 An alpha release.  I have no idea whether this is stable enough to be a beta!
