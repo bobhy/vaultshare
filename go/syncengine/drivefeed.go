@@ -67,8 +67,8 @@ func (e *Engine) pollDriveChangesOnce(ctx context.Context) error {
 			e.handleIOError(err, "ListChanges")
 			return err
 		}
-		affected, missing := e.applyChangePage(ctx, page, deferred)
-		if len(affected) > 0 || e.peerWroteIn(page) {
+		affected, missing, external := e.applyChangePage(ctx, page, deferred)
+		if external || e.peerWroteIn(page) {
 			// Sent before the cycle ends, on the same channel: it counts for
 			// this cycle's next interval (adaptive polling).
 			e.noteActivity(activityFeedWork)
@@ -84,7 +84,10 @@ func (e *Engine) pollDriveChangesOnce(ctx context.Context) error {
 		e.addToBatch(now)
 		if page.NextPageToken == "" {
 			// Every folder change of the drain is applied now; judge the rest.
-			affected, missing := e.applyDeferred(ctx, deferred)
+			affected, missing, deferredExternal := e.applyDeferred(ctx, deferred)
+			if deferredExternal {
+				e.noteActivity(activityFeedWork)
+			}
 			for p := range affected {
 				if missing[p] {
 					heldMissing[p] = true
@@ -187,11 +190,27 @@ func (e *Engine) finishDrain(ctx context.Context, oldToken, newToken string, mis
 	return e.cache.PutChangeToken(ctx, syncstate.ChangeTokenMeta{StartPageToken: commit, UpdatedAtMs: e.now().UnixMilli()})
 }
 
+// ownFileEcho reports whether ch is a content write or trash stamped by this
+// client itself (for example an upload or trash that landed on Drive before
+// this worker committed the updated FileRecord to the cache).
+func (e *Engine) ownFileEcho(ch gdrive.ChangeItem) bool {
+	if ch.Removed || ch.File == nil {
+		return false
+	}
+	me := e.cache.ClientID().ID
+	if ch.File.Trashed {
+		return ch.File.Trash != nil && ch.File.Trash.Client == me
+	}
+	return ch.File.Write != nil && ch.File.Write.Client == me
+}
+
 // applyChangePage applies one page of the feed: folder transitions first, then
-// files. It returns the paths to resolve and, among them, those found gone
-// without a trash signal (for the mass-deletion guard). A file change whose
-// parent folder isn't known yet goes into deferred (see applyDeferred).
-func (e *Engine) applyChangePage(ctx context.Context, page gdrive.ChangePage, deferred map[string]gdrive.ChangeItem) (affectedPaths, missing map[string]bool) {
+// files. It returns the paths to resolve, those found gone without a trash
+// signal (for the mass-deletion guard), and whether any affected work was
+// external (not solely this client's own stamped write/trash echoing back).
+// A file change whose parent folder isn't known yet goes into deferred (see
+// applyDeferred).
+func (e *Engine) applyChangePage(ctx context.Context, page gdrive.ChangePage, deferred map[string]gdrive.ChangeItem) (affectedPaths, missing map[string]bool, externalWork bool) {
 	rootID := e.cache.SyncRoot().RootFolderID
 	cfgDir := e.vault.ConfigDir()
 	fold := &foldIndex{}
@@ -254,6 +273,10 @@ func (e *Engine) applyChangePage(ctx context.Context, page gdrive.ChangePage, de
 		}
 	}
 
+	if len(affectedPaths) > 0 {
+		externalWork = true
+	}
+
 	// Pass 2: Process file changes.
 	for _, ch := range page.Changes {
 		if _, isFolder := e.cache.GetFolder(ch.FileID); isFolder || ch.FileID == rootID {
@@ -276,32 +299,40 @@ func (e *Engine) applyChangePage(ctx context.Context, page gdrive.ChangePage, de
 		}
 
 		delete(deferred, ch.FileID) // this entry supersedes an earlier deferred one
-		if e.applyFileChange(ctx, ch, cfgDir, fold, affectedPaths, missing, false) {
+		deferIt, ext := e.applyFileChange(ctx, ch, cfgDir, fold, affectedPaths, missing, false)
+		if deferIt {
 			deferred[ch.FileID] = ch
+		}
+		if ext {
+			externalWork = true
 		}
 	}
 
-	return affectedPaths, missing
+	return affectedPaths, missing, externalWork
 }
 
 // applyDeferred judges, at the end of a drain, the file changes whose parent
 // folder wasn't known on their page: by now every folder change is applied, so a
 // file moved into a folder created later in the drain is a rename, not a loss.
-func (e *Engine) applyDeferred(ctx context.Context, deferred map[string]gdrive.ChangeItem) (affectedPaths, missing map[string]bool) {
+func (e *Engine) applyDeferred(ctx context.Context, deferred map[string]gdrive.ChangeItem) (affectedPaths, missing map[string]bool, externalWork bool) {
 	affectedPaths, missing = make(map[string]bool), make(map[string]bool)
 	cfgDir := e.vault.ConfigDir()
 	fold := &foldIndex{}
 	for _, id := range slices.Sorted(maps.Keys(deferred)) {
-		e.applyFileChange(ctx, deferred[id], cfgDir, fold, affectedPaths, missing, true)
+		if _, ext := e.applyFileChange(ctx, deferred[id], cfgDir, fold, affectedPaths, missing, true); ext {
+			externalWork = true
+		}
 	}
-	return affectedPaths, missing
+	return affectedPaths, missing, externalWork
 }
 
 // applyFileChange applies one file entry of the feed, adding the paths to
 // resolve to affectedPaths and those gone without a trash signal to missing. If
 // the file's parent folder isn't known and final is false, it does nothing and
-// returns true: the caller defers the entry to the end of the drain.
-func (e *Engine) applyFileChange(ctx context.Context, ch gdrive.ChangeItem, cfgDir string, fold *foldIndex, affectedPaths, missing map[string]bool, final bool) (deferIt bool) {
+// returns deferIt=true: the caller defers the entry to the end of the drain.
+// externalWork is true when the change is not solely this client's own stamped
+// write or trash echoing back.
+func (e *Engine) applyFileChange(ctx context.Context, ch gdrive.ChangeItem, cfgDir string, fold *foldIndex, affectedPaths, missing map[string]bool, final bool) (deferIt, externalWork bool) {
 	if prevRec, known := e.cache.GetFileByDriveID(ch.FileID); known {
 		if ch.Removed || ch.File == nil || ch.File.Trashed {
 			affectedPaths[prevRec.Path] = true
@@ -309,19 +340,19 @@ func (e *Engine) applyFileChange(ctx context.Context, ch gdrive.ChangeItem, cfgD
 			if (ch.File == nil || !ch.File.Trashed) && isGuardCandidate(prevRec) {
 				missing[prevRec.Path] = true
 			}
-			return false
+			return false, !e.ownFileEcho(ch)
 		}
 		parentRel, inScope := e.cache.ResolveFolderPath(ch.File.FirstParent())
 		if !inScope {
 			if !final {
-				return true
+				return true, false
 			}
 			// Moved out of sync root: missing from the vault's point of view.
 			affectedPaths[prevRec.Path] = true
 			if isGuardCandidate(prevRec) {
 				missing[prevRec.Path] = true
 			}
-			return false
+			return false, true
 		}
 		newPath := ch.File.Name
 		if parentRel != "" {
@@ -331,10 +362,11 @@ func (e *Engine) applyFileChange(ctx context.Context, ch gdrive.ChangeItem, cfgD
 		// own write echoed back, or a metadata-only change. Nothing to resolve.
 		// A record with a conflict, or whose Drive copy was trashed (now restored),
 		// still needs resolving.
+		wasTrashed := recordedTrashed(prevRec, ch.FileID)
 		if newPath == prevRec.Path && prevRec.LastSynced != nil && prevRec.Conflict == nil &&
 			prevRec.LastSynced.DriveFileID == ch.FileID && ch.File.HeadRevisionID == prevRec.LastSynced.LastSyncedRevisionID &&
-			!recordedTrashed(prevRec, ch.FileID) {
-			return false
+			!wasTrashed {
+			return false, false
 		}
 		if ch.File.Write == nil && prevRec.LastSynced != nil && ch.File.HeadRevisionID != prevRec.LastSynced.LastSyncedRevisionID {
 			// TODO(C14): content changed by something other than VaultShare (no
@@ -349,22 +381,24 @@ func (e *Engine) applyFileChange(ctx context.Context, ch gdrive.ChangeItem, cfgD
 				if prevRec.LastSynced == nil || ch.File.HeadRevisionID != prevRec.LastSynced.LastSyncedRevisionID {
 					affectedPaths[newPath] = true
 				}
-				return false
+				return false, true
 			}
 			// Not mirrored (for example the new path is taken locally): resolve both
 			// paths; two files then share the new path and resolve like C4 (C9).
 			affectedPaths[newPath] = true
+			affectedPaths[prevRec.Path] = true
+			return false, true
 		}
 		affectedPaths[prevRec.Path] = true
-		return false
+		return false, wasTrashed || !e.ownFileEcho(ch)
 	}
 
 	if ch.Removed || ch.File == nil || ch.File.Trashed {
-		return false
+		return false, false
 	}
 	parentRel, inScope := e.cache.ResolveFolderPath(ch.File.FirstParent())
 	if !inScope {
-		return !final
+		return !final, false
 	}
 	relPath := ch.File.Name
 	if parentRel != "" {
@@ -377,8 +411,9 @@ func (e *Engine) applyFileChange(ctx context.Context, ch gdrive.ChangeItem, cfgD
 			e.log(settings.LogWarning, "Drive has files whose names differ only by case", relPath+" / "+other)
 		}
 		affectedPaths[relPath] = true
+		return false, !e.ownFileEcho(ch)
 	}
-	return false
+	return false, false
 }
 
 // recordedTrashed reports whether rec remembers Drive file fileID as trashed.

@@ -326,3 +326,72 @@ func TestRestoredFromTrashIsResolved(t *testing.T) {
 		t.Fatalf("the restored file wasn't queued; its hold would never clear")
 	}
 }
+
+func TestApplyFileChangeExternalWorkClassification(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("own in-flight write and trash echoes queue path without externalWork", func(t *testing.T) {
+		eng, v, d, _ := startedEngine(t, settings.DefaultSettings())
+		df := syncedNote(t, eng, v, d, d.rootID, "n.md", "v1")
+		me := eng.cache.ClientID().ID
+
+		// Simulate our own UpdateFile landing on Drive before PutFile updates LastSynced.
+		ownWrite := df
+		ownWrite.HeadRevisionID = "rev-own-next"
+		ownWrite.Write = &syncstate.Stamp{Client: me}
+		affected := map[string]bool{}
+		_, ext := eng.applyFileChange(ctx, gdrive.ChangeItem{FileID: df.ID, File: &ownWrite}, ".obsidian", &foldIndex{}, affected, map[string]bool{}, true)
+		if !affected["n.md"] || ext {
+			t.Fatalf("own write echo: affected=%v externalWork=%v, want affected=true externalWork=false", affected["n.md"], ext)
+		}
+
+		// Simulate our own TrashFile landing on Drive before cache clears the record.
+		ownTrash := df
+		ownTrash.Trashed = true
+		ownTrash.Trash = &syncstate.Stamp{Client: me}
+		affected = map[string]bool{}
+		_, ext = eng.applyFileChange(ctx, gdrive.ChangeItem{FileID: df.ID, File: &ownTrash}, ".obsidian", &foldIndex{}, affected, map[string]bool{}, true)
+		if !affected["n.md"] || ext {
+			t.Fatalf("own trash echo: affected=%v externalWork=%v, want affected=true externalWork=false", affected["n.md"], ext)
+		}
+	})
+
+	t.Run("peer write, unstamped edit, and restore from trash report externalWork", func(t *testing.T) {
+		eng, v, d, _ := startedEngine(t, settings.DefaultSettings())
+		df := syncedNote(t, eng, v, d, d.rootID, "n.md", "v1")
+		me := eng.cache.ClientID().ID
+
+		peerWrite := df
+		peerWrite.HeadRevisionID = "rev-peer"
+		peerWrite.Write = &syncstate.Stamp{Client: "other-client"}
+		affected := map[string]bool{}
+		_, ext := eng.applyFileChange(ctx, gdrive.ChangeItem{FileID: df.ID, File: &peerWrite}, ".obsidian", &foldIndex{}, affected, map[string]bool{}, true)
+		if !affected["n.md"] || !ext {
+			t.Fatalf("peer write: affected=%v externalWork=%v, want true/true", affected["n.md"], ext)
+		}
+
+		webEdit := df
+		webEdit.HeadRevisionID = "rev-web"
+		webEdit.Write = nil
+		affected = map[string]bool{}
+		_, ext = eng.applyFileChange(ctx, gdrive.ChangeItem{FileID: df.ID, File: &webEdit}, ".obsidian", &foldIndex{}, affected, map[string]bool{}, true)
+		if !affected["n.md"] || !ext {
+			t.Fatalf("unstamped web edit: affected=%v externalWork=%v, want true/true", affected["n.md"], ext)
+		}
+
+		// Restored from trash when cache recorded it trashed (even if Write.Client == me).
+		rec, _ := eng.cache.GetFile("n.md")
+		rec.DriveVersions = []syncstate.DriveVersionState{{FileID: df.ID, Trashed: true}}
+		if err := eng.cache.PutFile(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+		restored := df
+		restored.Trashed = false
+		restored.Write = &syncstate.Stamp{Client: me}
+		affected = map[string]bool{}
+		_, ext = eng.applyFileChange(ctx, gdrive.ChangeItem{FileID: df.ID, File: &restored}, ".obsidian", &foldIndex{}, affected, map[string]bool{}, true)
+		if !affected["n.md"] || !ext {
+			t.Fatalf("restored from trash: affected=%v externalWork=%v, want true/true", affected["n.md"], ext)
+		}
+	})
+}
