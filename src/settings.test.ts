@@ -448,7 +448,7 @@ describe('VaultShareSettingTab', () => {
 		expect(fx.settings.syncResolution).toEqual(['keepNewest', 'manual']);
 
 		const fallbackHarness = makeFakeSetting();
-		fx.findCustomItem('When conflict remains')(fallbackHarness.setting);
+		fx.findCustomItem('Non-text conflict handling')(fallbackHarness.setting);
 		const select = fallbackHarness.dropdowns[0]!.selectEl;
 		expect(select.value).toBe('keepNewest');
 

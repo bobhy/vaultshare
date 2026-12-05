@@ -145,9 +145,9 @@ Path A (`minAppVersion: "1.13.0"`): implement `getSettingDefinitions()` only (no
   - `syncRootFolder` (default sanitized vault name → `My Drive/VaultShare/<syncRootFolder>`; changing resets local sync history after confirmation).
   - **Trash safety check**: visible warning notice row when Obsidian's trash setting is not `.trash`. Because `Vault.getConfig` and `trashOption` are not public in `obsidian.d.ts`, defensively read `${app.vault.configDir}/app.json` via `vault.adapter.read` (treating missing `trashOption` as system trash).
   - `maxPendingRequests` slider (`SETTINGS_LIMITS`).
-- **Sync conflict handling**:
+- **Sync conflict handling** (*When both local and Drive file have changed since last sync*):
   - **Merge text files** toggle: controls `'merge'` first in `syncResolution` and keeps `disableTextMerge` in sync.
-  - **When conflict remains** dropdown: `None (manual only)`, `Keep newest`, `Keep oldest`, `Keep local`, or `Keep Drive` (single fallback rule in `syncResolution` before `'manual'`).
+  - **Non-text conflict handling** dropdown: `None (manual only)`, `Keep newest`, `Keep oldest`, `Keep local`, or `Keep Drive` (single fallback rule in `syncResolution` before `'manual'`, used for non-text files or when text merge is disabled).
   - **Manual resolution** read-only row (`Always enabled` badge) reminding the user unresolved conflicts always go to **Reconcile conflicts**.
 - **Timers**: `localDebounceMs`, `localMaxWaitMs`, `openLockTimeoutMs`, `drivePollActiveMs`, `drivePollIdleMs`, `fullScanMinSpacingMin`, `fullScanIntervalMin`. Bounds come from `SETTINGS_LIMITS`. Declarative definitions only: `minAppVersion` is 1.13.0, so there is no `display()` fallback.
   - `openLockTimeoutMs` (**Open file wait limit**; default 5000, `0` = never make the user wait, max 60000): the

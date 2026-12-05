@@ -274,6 +274,12 @@ export class VaultShareSettingTab extends PluginSettingTab {
 				heading: 'Sync conflict handling',
 				items: [
 					{
+						name: '',
+						desc: 'When both local and Drive file have changed since last sync.',
+						searchable: false,
+						render: () => {},
+					},
+					{
 						name: 'Merge text files',
 						desc: 'For text files: try automatic three-way merge, but may leave conflict markers for manual resolution.',
 						render: (setting) => {
@@ -292,8 +298,8 @@ export class VaultShareSettingTab extends PluginSettingTab {
 						},
 					},
 					{
-						name: 'When conflict remains',
-						desc: 'Strategy used when a file cannot be merged (or for binary files).',
+						name: 'Non-text conflict handling',
+						desc: 'Handling non-text files (and text files if "Merge" above is disabled).',
 						render: (setting) => {
 							const current = readConflictHandling(this.plugin.settings);
 							setting.addDropdown((dropdown) =>
