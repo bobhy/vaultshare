@@ -38,6 +38,8 @@ const (
 	MaxMiddleResolutions    = 2
 	// MaxOpenLockTimeoutMs caps OpenLockTimeoutMs (one minute).
 	MaxOpenLockTimeoutMs = 60000
+	// MaxQuitFlushTimeoutMs caps QuitFlushTimeoutMs (one minute).
+	MaxQuitFlushTimeoutMs = 60000
 )
 
 // PluginSettings holds all user-configurable VaultShare settings shared between
@@ -60,6 +62,9 @@ type PluginSettings struct {
 	// not "unset": a key missing from saved settings gets its default on the
 	// TypeScript side, before Go sees it.
 	OpenLockTimeoutMs int `json:"openLockTimeoutMs"`
+	// QuitFlushTimeoutMs bounds how long Obsidian waits on quit to poll Drive,
+	// save open files, and flush high-priority work. 0 disables flushing on quit.
+	QuitFlushTimeoutMs int `json:"quitFlushTimeoutMs"`
 	// FullScanMinSpacingMin is the shortest time, in minutes, between the starts
 	// of two automatic Full Scans, across sessions too: a session started right
 	// after another waits that long for its first scan. A scan the user asks for
@@ -82,6 +87,7 @@ func DefaultSettings() PluginSettings {
 		LogMinSeverity:        LogInfo,
 		LogHorizon:            500,
 		OpenLockTimeoutMs:     5000,
+		QuitFlushTimeoutMs:    5000,
 		FullScanMinSpacingMin: 10,
 	}
 }
@@ -138,6 +144,12 @@ func NormalizeSettings(cfg PluginSettings) PluginSettings {
 		cfg.OpenLockTimeoutMs = def.OpenLockTimeoutMs
 	} else if cfg.OpenLockTimeoutMs > MaxOpenLockTimeoutMs {
 		cfg.OpenLockTimeoutMs = MaxOpenLockTimeoutMs
+	}
+
+	if cfg.QuitFlushTimeoutMs < 0 {
+		cfg.QuitFlushTimeoutMs = def.QuitFlushTimeoutMs
+	} else if cfg.QuitFlushTimeoutMs > MaxQuitFlushTimeoutMs {
+		cfg.QuitFlushTimeoutMs = MaxQuitFlushTimeoutMs
 	}
 
 	if cfg.LogHorizon <= 0 {

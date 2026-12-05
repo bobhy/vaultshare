@@ -325,6 +325,7 @@ describe('VaultShareSettingTab', () => {
 			'localDebounceMs',
 			'localMaxWaitMs',
 			'openLockTimeoutMs',
+			'quitFlushTimeoutMs',
 			'drivePollActiveMs',
 			'drivePollIdleMs',
 			'fullScanMinSpacingMin',

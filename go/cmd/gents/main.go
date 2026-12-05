@@ -210,6 +210,7 @@ func writeLimits(buf *bytes.Buffer) {
 		{"minLogHorizon", settings.MinLogHorizon},
 		{"maxLogHorizon", settings.MaxLogHorizon},
 		{"maxOpenLockTimeoutMs", settings.MaxOpenLockTimeoutMs},
+		{"maxQuitFlushTimeoutMs", settings.MaxQuitFlushTimeoutMs},
 	} {
 		fmt.Fprintf(buf, "\t%s: %d,\n", l.name, l.value)
 	}

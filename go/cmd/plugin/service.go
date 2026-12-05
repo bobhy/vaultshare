@@ -97,6 +97,11 @@ func (s *syncService) handleStart(payload string) (settings.GlobalStatusEvent, e
 	if err := json.Unmarshal([]byte(payload), &cfg); err != nil {
 		return settings.GlobalStatusEvent{}, err
 	}
+	var startMeta struct {
+		PrevQuitLogs  []settings.LogEntry `json:"prevQuitLogs"`
+		PluginVersion string              `json:"pluginVersion"`
+	}
+	_ = json.Unmarshal([]byte(payload), &startMeta)
 	cfg = settings.NormalizeSettings(cfg)
 
 	h, err := getHostHandles()
@@ -134,6 +139,9 @@ func (s *syncService) handleStart(payload string) (settings.GlobalStatusEvent, e
 	s.secret = secret
 	s.engine = eng
 	s.mu.Unlock()
+
+	eng.ReplayLogs(startMeta.PrevQuitLogs)
+	eng.LogWelcome(startMeta.PluginVersion)
 
 	if err := eng.Start(s.ctx, cfg, vaultName, true); err != nil {
 		return settings.GlobalStatusEvent{}, err
@@ -222,7 +230,19 @@ func (s *syncService) invoke(method, payload string) (any, error) {
 		return settings.FlushResult{Drained: drained}, nil
 
 	case "flushAndPoll":
-		flushCtx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
+		timeout := 15 * time.Second
+		if payload != "" && payload != "{}" {
+			var req struct {
+				TimeoutMs int `json:"timeoutMs"`
+			}
+			if err := json.Unmarshal([]byte(payload), &req); err != nil {
+				return nil, err
+			}
+			if req.TimeoutMs > 0 {
+				timeout = time.Duration(req.TimeoutMs) * time.Millisecond
+			}
+		}
+		flushCtx, cancel := context.WithTimeout(s.ctx, timeout)
 		defer cancel()
 		return eng.FlushAndPoll(flushCtx), nil
 

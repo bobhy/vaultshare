@@ -254,3 +254,21 @@ func TestResolutionPoliciesAndPlainMarkers(t *testing.T) {
 		}
 	})
 }
+
+func TestReplayLogsAndWelcomeOrder(t *testing.T) {
+	eng, _, _, _, _ := newTestEngine(t)
+	eng.ReplayLogs([]settings.LogEntry{
+		{TimestampMs: 1000, Severity: settings.LogWarning, Message: "prev quit warning", Detail: "timeout"},
+	})
+	eng.LogWelcome("2.0.2")
+	eng.log(settings.LogInfo, "sync started", "")
+	got := eng.GetLogs(settings.LogDebug)
+	if len(got) != 3 {
+		t.Fatalf("GetLogs returned %d entries, want 3: %+v", len(got), got)
+	}
+	if got[0].Message != "prev quit warning" ||
+		got[1].Message != "Welcome to VaultShare v2.0.2" ||
+		got[2].Message != "sync started" {
+		t.Fatalf("unexpected log order: %+v", got)
+	}
+}

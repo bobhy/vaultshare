@@ -29,11 +29,12 @@ func TestNormalizeSettings(t *testing.T) {
 		check func(t *testing.T, got PluginSettings)
 	}{
 		{
-			name: "zero values receive defaults, except open lock timeout where 0 means off",
+			name: "zero values receive defaults, except open lock and quit flush timeouts where 0 means off",
 			in:   PluginSettings{},
 			check: func(t *testing.T, got PluginSettings) {
 				def := DefaultSettings()
 				def.OpenLockTimeoutMs = 0
+				def.QuitFlushTimeoutMs = 0
 				if !reflect.DeepEqual(got, def) {
 					t.Fatalf("got %+v, want %+v", got, def)
 				}
@@ -153,6 +154,29 @@ func TestNormalizeOpenLockTimeout(t *testing.T) {
 			cfg.OpenLockTimeoutMs = tc.in
 			if got := NormalizeSettings(cfg).OpenLockTimeoutMs; got != tc.want {
 				t.Fatalf("OpenLockTimeoutMs %d normalizes to %d, want %d", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNormalizeQuitFlushTimeout(t *testing.T) {
+	cases := []struct {
+		name string
+		in   int
+		want int
+	}{
+		{"default kept", 5000, 5000},
+		{"zero means off and stays zero", 0, 0},
+		{"negative gets the default", -1, DefaultSettings().QuitFlushTimeoutMs},
+		{"maximum kept", MaxQuitFlushTimeoutMs, MaxQuitFlushTimeoutMs},
+		{"above the maximum is clamped", MaxQuitFlushTimeoutMs + 1, MaxQuitFlushTimeoutMs},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultSettings()
+			cfg.QuitFlushTimeoutMs = tc.in
+			if got := NormalizeSettings(cfg).QuitFlushTimeoutMs; got != tc.want {
+				t.Fatalf("QuitFlushTimeoutMs %d normalizes to %d, want %d", tc.in, got, tc.want)
 			}
 		})
 	}

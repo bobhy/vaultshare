@@ -87,7 +87,7 @@ function flushNotice(res: FlushResult): string | null {
  * Saves every open text view, so typing still in Obsidian's 2 s save buffer
  * reaches the vault (and the engine) before the flush.
  */
-async function saveOpenEditors(app: App): Promise<void> {
+export async function saveOpenEditors(app: App): Promise<void> {
 	const saves: Promise<void>[] = [];
 	app.workspace.iterateAllLeaves((leaf) => {
 		if (leaf.view instanceof TextFileView) {

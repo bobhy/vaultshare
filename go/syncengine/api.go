@@ -276,6 +276,21 @@ func (e *Engine) GetLogs(minSeverity string) []settings.LogEntry {
 	return e.logs.Snapshot(minSeverity)
 }
 
+// ReplayLogs appends prior-session log entries (such as the tail captured during
+// the previous Obsidian quit hook) into the log buffer before startup begins.
+func (e *Engine) ReplayLogs(entries []settings.LogEntry) {
+	e.logs.AppendEntries(entries)
+}
+
+// LogWelcome records the opening banner entry for a new VaultShare session.
+func (e *Engine) LogWelcome(version string) {
+	msg := "Welcome to VaultShare"
+	if version != "" {
+		msg = "Welcome to VaultShare v" + version
+	}
+	e.log(settings.LogInfo, msg, "")
+}
+
 // SetLogStream enables or disables live EmitLog push updates for LogView.
 func (e *Engine) SetLogStream(enabled bool) {
 	e.logs.SetStream(enabled)

@@ -371,6 +371,17 @@ export class VaultShareSettingTab extends PluginSettingTab {
 						},
 					},
 					{
+						name: 'Quit flush timeout (ms)',
+						desc: 'Max time to wait for Drive when quitting Obsidian. 0 skips flushing on quit.',
+						control: {
+							type: 'number',
+							key: 'quitFlushTimeoutMs',
+							min: 0,
+							max: SETTINGS_LIMITS.maxQuitFlushTimeoutMs,
+							step: 1000,
+						},
+					},
+					{
 						name: 'Drive active poll interval (ms)',
 						desc: 'Polling interval for Google Drive changes while Obsidian is active.',
 						control: {

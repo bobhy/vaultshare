@@ -85,6 +85,18 @@ func (l *logRing) Log(sev, msg, detail string, now time.Time) {
 	}
 }
 
+func (l *logRing) AppendEntries(entries []settings.LogEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	l.mu.Lock()
+	l.entries = append(l.entries, entries...)
+	if len(l.entries) > l.horizon {
+		l.entries = slices.Clone(l.entries[len(l.entries)-l.horizon:])
+	}
+	l.mu.Unlock()
+}
+
 func (l *logRing) Snapshot(minSev string) []settings.LogEntry {
 	l.mu.Lock()
 	defer l.mu.Unlock()

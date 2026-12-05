@@ -81,8 +81,12 @@ export class GoWasmBridge {
 	}
 
 	/** Initializes the Wasm runtime, loads persisted state, and starts the Go sync engine. */
-	async start(settings: PluginSettings): Promise<GlobalStatusEvent> {
-		return parseGlobalStatusEvent(await this.invoke('start', settings));
+	async start(
+		settings: PluginSettings,
+		options?: { prevQuitLogs?: LogEntry[]; pluginVersion?: string },
+	): Promise<GlobalStatusEvent> {
+		const payload = options ? { ...settings, ...options } : settings;
+		return parseGlobalStatusEvent(await this.invoke('start', payload));
 	}
 
 	/** Pushes updated plugin settings to the running Go engine. */
@@ -113,9 +117,11 @@ export class GoWasmBridge {
 	/**
 	 * Flushes local debounces, asks for a Drive poll and waits for it, then waits
 	 * for High-priority work (including what the poll found) to drain.
+	 * Pass `timeoutMs` to override the default 15 s server-side deadline.
 	 */
-	async flushAndPoll(): Promise<FlushResult> {
-		return parseFlushResult(await this.invoke('flushAndPoll', {}));
+	async flushAndPoll(timeoutMs?: number): Promise<FlushResult> {
+		const payload = timeoutMs && timeoutMs > 0 ? { timeoutMs } : {};
+		return parseFlushResult(await this.invoke('flushAndPoll', payload));
 	}
 
 	/** Pauses conflict resolution and persists pause state in IndexedDB. */

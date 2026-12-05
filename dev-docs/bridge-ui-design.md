@@ -149,9 +149,13 @@ Path A (`minAppVersion: "1.13.0"`): implement `getSettingDefinitions()` only (no
   - **Merge text files** toggle: controls `'merge'` first in `syncResolution` and keeps `disableTextMerge` in sync.
   - **Non-text conflict handling** dropdown: `None (manual only)`, `Keep newest`, `Keep oldest`, `Keep local`, or `Keep Drive` (single fallback rule in `syncResolution` before `'manual'`, used for non-text files or when text merge is disabled).
   - **Manual resolution** read-only row (`Always enabled` badge) reminding the user unresolved conflicts always go to **Reconcile conflicts**.
-- **Timers**: `localDebounceMs`, `localMaxWaitMs`, `openLockTimeoutMs`, `drivePollActiveMs`, `drivePollIdleMs`, `fullScanMinSpacingMin`, `fullScanIntervalMin`. Bounds come from `SETTINGS_LIMITS`. Declarative definitions only: `minAppVersion` is 1.13.0, so there is no `display()` fallback.
+- **Timers**: `localDebounceMs`, `localMaxWaitMs`, `openLockTimeoutMs`, `quitFlushTimeoutMs`, `drivePollActiveMs`, `drivePollIdleMs`, `fullScanMinSpacingMin`, `fullScanIntervalMin`. Bounds come from `SETTINGS_LIMITS`. Declarative definitions only: `minAppVersion` is 1.13.0, so there is no `display()` fallback.
   - `openLockTimeoutMs` (**Open file wait limit**; default 5000, `0` = never make the user wait, max 60000): the
     longest the **Synchronizing...** overlay holds a newly opened file while a known Drive change is fetched.
+  - `quitFlushTimeoutMs` (**Quit flush timeout**; default 5000, `0` = skip flushing on quit, max 60000): max time `workspace.on('quit', tasks)`
+    waits to save open editors, poll `changes.list`, and flush high-priority work (`flushAndPoll(timeoutMs)`). In `finally`, captures the
+    last 5 s of `LogEntry` records (plus any timeout/error entry) into vault `localStorage` (`vaultshare:prevQuitLogs`); on the next
+    `start()`, the engine replays them into the fresh log, writes `Welcome to VaultShare v<version>`, and continues initializing.
   - `fullScanMinSpacingMin` (**Minimum time between full scans**; default 10 minutes, capped at
     `fullScanIntervalMin`, and the control's `validate` rejects a larger value): automatic Full Scans start at least this far apart,
     across sessions too; **Scan now** isn't held back.

@@ -139,21 +139,38 @@ export function makeVaultApp(options: {
 	} as unknown as App;
 }
 
-type EventHandler = () => void;
+type EventHandler = (...args: unknown[]) => void;
 
 /** Creates a mock `Plugin` recording multiple listeners per event name with a microtask-flushing `fire`. */
-export function makeFakePlugin(): { plugin: Plugin; fire: (event: string) => Promise<void> } {
+export function makeFakePlugin(views: TextFileView[] = []): {
+	plugin: Plugin;
+	fire: (event: string, ...args: unknown[]) => Promise<void>;
+} {
 	const handlers = new Map<string, EventHandler[]>();
 	const add = (name: string, cb: EventHandler): void => {
 		const list = handlers.get(name) ?? [];
 		list.push(cb);
 		handlers.set(name, list);
 	};
+	const storage = new Map<string, unknown>();
 	const plugin = {
 		registerDomEvent: (_el: unknown, type: string, cb: EventHandler) => add(type, cb),
 		registerEvent: () => undefined,
 		app: {
+			loadLocalStorage: (key: string) => storage.get(key) ?? null,
+			saveLocalStorage: (key: string, data: unknown) => {
+				if (data === null) {
+					storage.delete(key);
+				} else {
+					storage.set(key, data);
+				}
+			},
 			workspace: {
+				iterateAllLeaves: (cb: (leaf: { view: TextFileView }) => void) => {
+					for (const view of views) {
+						cb({ view });
+					}
+				},
 				on: (name: string, cb: EventHandler) => {
 					add(name, cb);
 					return {};
@@ -161,9 +178,9 @@ export function makeFakePlugin(): { plugin: Plugin; fire: (event: string) => Pro
 			},
 		},
 	} as unknown as Plugin;
-	const fire = async (event: string): Promise<void> => {
+	const fire = async (event: string, ...args: unknown[]): Promise<void> => {
 		for (const cb of handlers.get(event) ?? []) {
-			cb();
+			cb(...args);
 		}
 		// Drain chained microtasks (e.g. setVisible().finally(() => flushHighPriority())).
 		for (let i = 0; i < 4; i++) {

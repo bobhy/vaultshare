@@ -9,10 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **`npm run test:live`**: runs obsidian live in test1 vault.  (Must be logged in with test google account)
+- **Flush on quit**: when quitting Obsidian, VaultShare now saves open editors, polls Drive, and flushes pending sync work up to the configurable **Quit flush timeout (ms)** setting (default 5 s; `0` disables flushing on quit).
 
 ### Changed
 - **Reorganized Settings page**: grouped settings into **Drive**, **Sync conflict handling**, **Timers**, **Logging**, and **Initial synchronization**; simplified conflict handling settings
 - **Reorganized Sync status page**: matched Settings typography and card styling, moved **Scan now** and **Flush and sync now** into the top right of the **Full scan** and **Queues and latency** cards.
+- **Log quit Obsidian handling**: Plugin log for next session starts off with last 5 seconds of events at end of previous plugin obsidian session.  
+This allows capturing errors in quit handling of previous session, if any.
 
 ### Fixed
 - **Clean plugin unload & reload**: disabling or reloading VaultShare no longer triggers uncaught `Go program has already exited` JavaScript errors from pending Wasm promises or idle runtime timers.

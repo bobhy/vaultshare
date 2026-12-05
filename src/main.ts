@@ -17,7 +17,7 @@ import {
 	ConflictMarkerNavigator,
 	conflictHighlightExtension,
 } from './ui/conflict-marker-navigator';
-import { registerSyncTriggers, reportVisibility } from './sync-triggers';
+import { registerSyncTriggers, reportVisibility, takePreviousQuitLogs } from './sync-triggers';
 import { GlobalStatusIndicator, INITIAL_GLOBAL_STATUS } from './ui/global-status-bar';
 import { LogView, VIEW_TYPE_LOG_VIEW } from './ui/log-view';
 import { OpenFileLocker, openFileLockExtension } from './ui/open-file-lock';
@@ -103,8 +103,10 @@ export default class VaultSharePlugin extends Plugin {
 		this.addSettingTab(new VaultShareSettingTab(this.app, this));
 		this.registerCommands();
 
-		registerSyncTriggers(this, () =>
-			this.engineStarted && !this.dormant ? this.wasmBridge : null,
+		registerSyncTriggers(
+			this,
+			() => (this.engineStarted && !this.dormant ? this.wasmBridge : null),
+			() => this.settings.quitFlushTimeoutMs,
 		);
 
 		this.app.workspace.onLayoutReady(() => {
@@ -341,7 +343,11 @@ export default class VaultSharePlugin extends Plugin {
 			return;
 		}
 		try {
-			const status = await this.wasmBridge.start(this.settings);
+			const prevQuitLogs = takePreviousQuitLogs(this.app);
+			const status = await this.wasmBridge.start(this.settings, {
+				prevQuitLogs,
+				pluginVersion: this.manifest.version,
+			});
 			this.engineStarted = true;
 			this.applyGlobalStatus(status);
 			this.registerVaultWatchers();
