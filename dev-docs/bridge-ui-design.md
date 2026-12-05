@@ -138,16 +138,16 @@ numeric bounds `NormalizeSettings` enforces, used as the settings controls' min/
 ## 6. Declarative Settings Tab (`src/settings.ts`)
 
 Path A (`minAppVersion: "1.13.0"`): implement `getSettingDefinitions()` only (no `display()`). Sentence case on all UI strings.
-- **Account**: Auth status + **Log in** / **Log out** button (`render`); visible `drive.file` limitation note.
-- **Sync**: `syncRootFolder` (default sanitized vault name → `My Drive/VaultShare/<syncRootFolder>`; changing resets state after confirmation),
-  `disableTextMerge` toggle, and `syncResolution` (`Merge (text only)` toggle pinned first + up/down controls for up to 2 middle rules +
-  pinned `Manual resolution` always last).
-- **Trash warning**: Visible warning notice row when Obsidian's trash setting is not `.trash`. Because `Vault.getConfig` and `trashOption` are not
-  public in `obsidian.d.ts`, defensively read `${app.vault.configDir}/app.json` via `vault.adapter.read` (treating missing `trashOption` as
-  system trash).
-- **Advanced (Timers & Concurrency)**: `localDebounceMs`, `localMaxWaitMs`, `drivePollActiveMs`, `drivePollIdleMs`, `fullScanIntervalMin`,
-  `maxPendingRequests` (slider), `logMinSeverity`, `logHorizon`. Bounds come from `SETTINGS_LIMITS`. Declarative definitions only:
-  `minAppVersion` is 1.13.0, so there is no `display()` fallback.
+- **Drive**:
+  - Auth status + **Log in** / **Log out** button (`render`); visible `drive.file` limitation note.
+  - `syncRootFolder` (default sanitized vault name → `My Drive/VaultShare/<syncRootFolder>`; changing resets local sync history after confirmation).
+  - **Trash safety check**: visible warning notice row when Obsidian's trash setting is not `.trash`. Because `Vault.getConfig` and `trashOption` are not public in `obsidian.d.ts`, defensively read `${app.vault.configDir}/app.json` via `vault.adapter.read` (treating missing `trashOption` as system trash).
+  - `maxPendingRequests` slider (`SETTINGS_LIMITS`).
+- **Sync conflict handling**:
+  - **Merge text files** toggle: controls `'merge'` first in `syncResolution` and keeps `disableTextMerge` in sync.
+  - **When conflict remains** dropdown: `None (manual only)`, `Keep newest`, `Keep oldest`, `Keep local`, or `Keep Drive` (single fallback rule in `syncResolution` before `'manual'`).
+  - **Manual resolution** read-only row (`Always enabled` badge) reminding the user unresolved conflicts always go to **Reconcile conflicts**.
+- **Timers**: `localDebounceMs`, `localMaxWaitMs`, `openLockTimeoutMs`, `drivePollActiveMs`, `drivePollIdleMs`, `fullScanMinSpacingMin`, `fullScanIntervalMin`. Bounds come from `SETTINGS_LIMITS`. Declarative definitions only: `minAppVersion` is 1.13.0, so there is no `display()` fallback.
   - `openLockTimeoutMs` (**Open file wait limit**; default 5000, `0` = never make the user wait, max 60000): the
     longest the **Synchronizing...** overlay holds a newly opened file while a known Drive change is fetched.
   - `fullScanMinSpacingMin` (**Minimum time between full scans**; default 10 minutes, capped at
@@ -156,6 +156,8 @@ Path A (`minAppVersion: "1.13.0"`): implement `getSettingDefinitions()` only (no
   - No other new setting: `drivePollActiveMs` caps the timer interval while the user is editing and `drivePollIdleMs` otherwise;
     polls that find other devices' changes speed the timer up to a fixed 5 s, and empty ones slow it again (sync-engine-design.md §2,
     Cadence). Event-triggered polls and the fast interval are not configurable.
+- **Logging**: `logMinSeverity` dropdown, `logHorizon` number (`SETTINGS_LIMITS`).
+- **Initial synchronization**: **Reset sync history** two-click destructive button (`clearAllState()`). **Pause**, **Resume**, and **Scan now** live on **Sync status** rather than Settings.
 - **Sync status view**: also shows the startup catch-up (local diff plus first drain): its last and longest duration, or that it is
   running (`SyncStatusSnapshot.startupCatchUp`; done 2026-12-02), and the Drive check interval in use
   (`SyncStatusSnapshot.pollIntervalMs`; rewrite plan P8.5).

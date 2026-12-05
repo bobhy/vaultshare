@@ -10,8 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **`npm run test:live`**: runs obsidian live in test1 vault.  (Must be logged in with test google account)
 
+### Changed
+- **Reorganized Settings page**: grouped settings into **Drive**, **Sync conflict handling**, **Timers**, **Logging**, and **Initial synchronization**; simplified conflict handling settings
+
 ### Fixed
 - **Clean plugin unload & reload**: disabling or reloading VaultShare no longer triggers uncaught `Go program has already exited` JavaScript errors from pending Wasm promises or idle runtime timers.
+
+### Removed
+- **Sync pause/resume from settings page**: These controls can be found on the Sync Status page.
 
 ## [2.0.1] - 2026-12-04
 

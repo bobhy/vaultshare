@@ -30,21 +30,23 @@ export const MIDDLE_RESOLUTION_OPTIONS = [
 	'keepDrive',
 ] as const;
 
-const RULE_LABELS: Record<string, string> = {
-	merge: 'Auto three-way merge (text files)',
+/** Fallback strategy selection exposed by the simplified conflict-handling dropdown. */
+export type FallbackResolutionOption = 'none' | (typeof MIDDLE_RESOLUTION_OPTIONS)[number];
+
+const FALLBACK_LABELS: Record<FallbackResolutionOption, string> = {
+	none: 'None (manual only)',
 	keepNewest: 'Keep newest',
 	keepOldest: 'Keep oldest',
 	keepLocal: 'Keep local',
 	keepDrive: 'Keep Drive',
-	manual: 'Manual resolution (always last)',
 };
 
-const MAX_MIDDLE_RULES = 3;
+const MAX_MIDDLE_RULES = 2;
 
 /**
  * Normalizes a `syncResolution` rule list using the same invariants as Go's
  * `settings.NormalizeSyncResolution`: deduplicates, pins `merge` first if
- * present, caps middle strategies at 3, and pins `manual` last.
+ * present, caps middle strategies at 2, and pins `manual` last.
  */
 export function normalizeSyncResolutionRules(rules: readonly string[]): string[] {
 	let hasMerge = false;
@@ -76,6 +78,40 @@ export function normalizeSyncResolutionRules(rules: readonly string[]): string[]
 }
 
 /**
+ * Derives the simplified conflict-handling UI values (`mergeText` toggle and
+ * `fallback` dropdown) from persisted `PluginSettings`.
+ */
+export function readConflictHandling(
+	cfg: Pick<PluginSettings, 'syncResolution' | 'disableTextMerge'>,
+): { mergeText: boolean; fallback: FallbackResolutionOption } {
+	const rules = normalizeSyncResolutionRules(cfg.syncResolution);
+	const mergeText = !cfg.disableTextMerge && rules[0] === 'merge';
+	const firstMiddle = rules.find((r): r is (typeof MIDDLE_RESOLUTION_OPTIONS)[number] =>
+		(MIDDLE_RESOLUTION_OPTIONS as readonly string[]).includes(r),
+	);
+	return {
+		mergeText,
+		fallback: firstMiddle ?? 'none',
+	};
+}
+
+/** Builds a normalized `syncResolution` rule chain from the two UI controls. */
+export function buildSyncResolution(
+	mergeText: boolean,
+	fallback: FallbackResolutionOption,
+): string[] {
+	const combined: string[] = [];
+	if (mergeText) {
+		combined.push('merge');
+	}
+	if (fallback !== 'none') {
+		combined.push(fallback);
+	}
+	combined.push('manual');
+	return normalizeSyncResolutionRules(combined);
+}
+
+/**
  * Checks the minimum time between full scans against the full scan audit
  * interval: Go caps the spacing at the interval (`NormalizeSettings`), so a
  * larger value would be saved but never used. Returns the message to show, or
@@ -90,7 +126,8 @@ export function fullScanSpacingError(spacingMin: number, intervalMin: number): s
 
 /**
  * Obsidian declarative settings tab exposing Google Drive account login,
- * trash safety checks, ordered sync resolution rules, and engine controls.
+ * trash safety checks, simplified conflict handling, timers, logging, and
+ * initial-sync reset controls.
  */
 export class VaultShareSettingTab extends PluginSettingTab {
 	private readonly plugin: VaultSharePlugin;
@@ -119,7 +156,7 @@ export class VaultShareSettingTab extends PluginSettingTab {
 		return [
 			{
 				type: 'group',
-				heading: 'Account',
+				heading: 'Drive',
 				items: [
 					{
 						name: 'Google Drive account',
@@ -173,25 +210,8 @@ export class VaultShareSettingTab extends PluginSettingTab {
 						},
 					},
 					{
-						name: 'Trash safety check',
-						desc: 'Checks whether Obsidian deletes files to the local .trash folder.',
-						render: (setting) => {
-							const noteEl = setting.descEl.createDiv({
-								cls: 'vaultshare-settings-note',
-								text: 'Checking Obsidian trash preference...',
-							});
-							void this.inspectTrashOption(noteEl);
-						},
-					},
-				],
-			},
-			{
-				type: 'group',
-				heading: 'Sync',
-				items: [
-					{
 						name: 'Sync root folder',
-						desc: 'Folder name under My Drive / VaultShare. Changing this resets the local sync baseline.',
+						desc: 'Folder name under My Drive / VaultShare. Changing this resets the local sync history.',
 						render: (setting) => {
 							let draft = this.plugin.settings.syncRootFolder;
 							setting.addText((text) =>
@@ -226,65 +246,92 @@ export class VaultShareSettingTab extends PluginSettingTab {
 						},
 					},
 					{
-						name: 'Sync resolution order',
-						desc: 'Ordered rules attempted when local and Drive versions diverge (up to 3 middle strategies).',
+						name: 'Trash safety check',
+						desc: 'Checks whether Obsidian deletes files to the local .trash folder.',
 						render: (setting) => {
-							const container = setting.settingEl.createDiv({
-								cls: 'vaultshare-resolution-editor',
+							const noteEl = setting.descEl.createDiv({
+								cls: 'vaultshare-settings-note',
+								text: 'Checking Obsidian trash preference...',
 							});
-							this.renderResolutionEditor(container);
+							void this.inspectTrashOption(noteEl);
 						},
 					},
 					{
-						name: 'Disable text merge',
-						desc: 'Prevent automatic text merging and skip directly to the next conflict resolution rule.',
+						name: 'Max concurrent Drive requests',
+						desc: `Maximum number of parallel HTTP requests to Google Drive (${SETTINGS_LIMITS.minPendingRequests} to ${SETTINGS_LIMITS.maxPendingRequests}).`,
 						control: {
-							type: 'toggle',
-							key: 'disableTextMerge',
-						},
-					},
-					{
-						name: 'Engine actions',
-						desc: 'Control sync execution or clear local IndexedDB sync state.',
-						render: (setting) => {
-							setting.addButton((btn) =>
-								btn.setButtonText('Pause').onClick(async () => {
-									await this.plugin.pauseSync();
-								}),
-							);
-							setting.addButton((btn) =>
-								btn.setButtonText('Resume').onClick(async () => {
-									await this.plugin.resumeSync();
-								}),
-							);
-							setting.addButton((btn) =>
-								btn.setButtonText('Scan now').onClick(async () => {
-									await this.plugin.startFullScan();
-								}),
-							);
-							let armedClear = false;
-							setting.addButton((btn) =>
-								btn
-									.setButtonText('Clear local state')
-									.setDestructive()
-									.onClick(async () => {
-										if (!armedClear) {
-											armedClear = true;
-											btn.setButtonText('Confirm clear');
-											return;
-										}
-										armedClear = false;
-										btn.setButtonText('Clear local state');
-										await this.plugin.clearAllState();
-									}),
-							);
+							type: 'slider',
+							key: 'maxPendingRequests',
+							min: SETTINGS_LIMITS.minPendingRequests,
+							max: SETTINGS_LIMITS.maxPendingRequests,
+							step: 1,
 						},
 					},
 				],
 			},
 			{
 				type: 'group',
-				heading: 'Advanced',
+				heading: 'Sync conflict handling',
+				items: [
+					{
+						name: 'Merge text files',
+						desc: 'For text files: try automatic three-way merge, but may leave conflict markers for manual resolution.',
+						render: (setting) => {
+							const current = readConflictHandling(this.plugin.settings);
+							setting.addToggle((toggle) =>
+								toggle.setValue(current.mergeText).onChange(async (enabled) => {
+									const { fallback } = readConflictHandling(this.plugin.settings);
+									this.plugin.settings.disableTextMerge = !enabled;
+									this.plugin.settings.syncResolution = buildSyncResolution(
+										enabled,
+										fallback,
+									);
+									await this.plugin.saveSettings();
+								}),
+							);
+						},
+					},
+					{
+						name: 'When conflict remains',
+						desc: 'Strategy used when a file cannot be merged (or for binary files).',
+						render: (setting) => {
+							const current = readConflictHandling(this.plugin.settings);
+							setting.addDropdown((dropdown) =>
+								dropdown
+									.addOptions(FALLBACK_LABELS)
+									.setValue(current.fallback)
+									.onChange(async (value) => {
+										const nextFallback: FallbackResolutionOption =
+											value in FALLBACK_LABELS
+												? (value as FallbackResolutionOption)
+												: 'none';
+										const { mergeText } = readConflictHandling(
+											this.plugin.settings,
+										);
+										this.plugin.settings.syncResolution = buildSyncResolution(
+											mergeText,
+											nextFallback,
+										);
+										await this.plugin.saveSettings();
+									}),
+							);
+						},
+					},
+					{
+						name: 'Manual resolution',
+						desc: 'Conflicts that cannot be resolved automatically (including text files with remaining conflict markers) are queued in Reconcile conflicts.',
+						render: (setting) => {
+							setting.controlEl.createSpan({
+								cls: 'vaultshare-badge',
+								text: 'Always enabled',
+							});
+						},
+					},
+				],
+			},
+			{
+				type: 'group',
+				heading: 'Timers',
 				items: [
 					{
 						name: 'Local edit hold-down (ms)',
@@ -303,6 +350,17 @@ export class VaultShareSettingTab extends PluginSettingTab {
 							type: 'number',
 							key: 'localMaxWaitMs',
 							min: 1000,
+							step: 1000,
+						},
+					},
+					{
+						name: 'Open file wait limit (ms)',
+						desc: 'Longest time opening a file waits for a newer version on Google Drive before showing it. 0 never waits.',
+						control: {
+							type: 'number',
+							key: 'openLockTimeoutMs',
+							min: 0,
+							max: SETTINGS_LIMITS.maxOpenLockTimeoutMs,
 							step: 1000,
 						},
 					},
@@ -327,16 +385,6 @@ export class VaultShareSettingTab extends PluginSettingTab {
 						},
 					},
 					{
-						name: 'Full scan audit interval (minutes)',
-						desc: 'Interval between periodic full-vault audit scans.',
-						control: {
-							type: 'number',
-							key: 'fullScanIntervalMin',
-							min: 5,
-							step: 5,
-						},
-					},
-					{
 						name: 'Minimum time between full scans (minutes)',
 						desc: 'Shortest time between two automatic full scans, also across restarts; at most the full scan audit interval. A scan you start yourself runs at once.',
 						control: {
@@ -349,27 +397,21 @@ export class VaultShareSettingTab extends PluginSettingTab {
 						},
 					},
 					{
-						name: 'Open file wait limit (ms)',
-						desc: 'Longest time opening a file waits for a newer version on Google Drive before showing it. 0 never waits.',
+						name: 'Full scan audit interval (minutes)',
+						desc: 'Interval between periodic full-vault audit scans.',
 						control: {
 							type: 'number',
-							key: 'openLockTimeoutMs',
-							min: 0,
-							max: SETTINGS_LIMITS.maxOpenLockTimeoutMs,
-							step: 1000,
+							key: 'fullScanIntervalMin',
+							min: 5,
+							step: 5,
 						},
 					},
-					{
-						name: 'Max concurrent Drive requests',
-						desc: `Maximum number of parallel HTTP requests to Google Drive (${SETTINGS_LIMITS.minPendingRequests} to ${SETTINGS_LIMITS.maxPendingRequests}).`,
-						control: {
-							type: 'slider',
-							key: 'maxPendingRequests',
-							min: SETTINGS_LIMITS.minPendingRequests,
-							max: SETTINGS_LIMITS.maxPendingRequests,
-							step: 1,
-						},
-					},
+				],
+			},
+			{
+				type: 'group',
+				heading: 'Logging',
+				items: [
 					{
 						name: 'Log severity',
 						desc: 'Minimum severity retained in the log buffer.',
@@ -393,6 +435,34 @@ export class VaultShareSettingTab extends PluginSettingTab {
 							min: SETTINGS_LIMITS.minLogHorizon,
 							max: SETTINGS_LIMITS.maxLogHorizon,
 							step: 50,
+						},
+					},
+				],
+			},
+			{
+				type: 'group',
+				heading: 'Initial synchronization',
+				items: [
+					{
+						name: 'Reset sync history',
+						desc: 'Clears all prior sync history, does a fresh initial scan. Does not sign you out or delete files.',
+						render: (setting) => {
+							let armedReset = false;
+							setting.addButton((btn) =>
+								btn
+									.setButtonText('Reset sync history')
+									.setDestructive()
+									.onClick(async () => {
+										if (!armedReset) {
+											armedReset = true;
+											btn.setButtonText('Confirm reset');
+											return;
+										}
+										armedReset = false;
+										btn.setButtonText('Reset sync history');
+										await this.plugin.clearAllState();
+									}),
+							);
 						},
 					},
 				],
@@ -421,75 +491,5 @@ export class VaultShareSettingTab extends PluginSettingTab {
 			);
 			noteEl.addClass('vaultshare-warning');
 		}
-	}
-
-	private renderResolutionEditor(container: HTMLElement): void {
-		container.empty();
-		const rules = normalizeSyncResolutionRules(this.plugin.settings.syncResolution);
-		const hasMerge = rules[0] === 'merge';
-		const middle = rules.filter((r) => r !== 'merge' && r !== 'manual');
-
-		const saveRules = async (nextMerge: boolean, nextMiddle: string[]): Promise<void> => {
-			const combined = [
-				...(nextMerge ? ['merge'] : []),
-				...nextMiddle,
-				'manual',
-			];
-			this.plugin.settings.syncResolution = normalizeSyncResolutionRules(combined);
-			await this.plugin.saveSettings();
-			this.renderResolutionEditor(container);
-		};
-
-		const mergeRow = container.createDiv({ cls: 'vaultshare-res-row' });
-		const mergeToggle = mergeRow.createEl('input', { attr: { type: 'checkbox' } });
-		mergeToggle.checked = hasMerge;
-		mergeToggle.addEventListener('change', () => {
-			void saveRules(mergeToggle.checked, middle);
-		});
-		mergeRow.createSpan({ text: RULE_LABELS.merge! });
-
-		middle.forEach((rule, idx) => {
-			const row = container.createDiv({ cls: 'vaultshare-res-row' });
-			row.createSpan({ text: `${idx + 1}. ${RULE_LABELS[rule] ?? rule}` });
-			const actions = row.createDiv({ cls: 'vaultshare-toolbar' });
-
-			if (idx > 0) {
-				const upBtn = actions.createEl('button', { text: 'Up' });
-				upBtn.addEventListener('click', () => {
-					const copy = [...middle];
-					[copy[idx - 1], copy[idx]] = [copy[idx]!, copy[idx - 1]!];
-					void saveRules(hasMerge, copy);
-				});
-			}
-			if (idx < middle.length - 1) {
-				const downBtn = actions.createEl('button', { text: 'Down' });
-				downBtn.addEventListener('click', () => {
-					const copy = [...middle];
-					[copy[idx], copy[idx + 1]] = [copy[idx + 1]!, copy[idx]!];
-					void saveRules(hasMerge, copy);
-				});
-			}
-			const rmBtn = actions.createEl('button', { text: 'Remove' });
-			rmBtn.addEventListener('click', () => {
-				const copy = middle.filter((_, i) => i !== idx);
-				void saveRules(hasMerge, copy);
-			});
-		});
-
-		const remaining = MIDDLE_RESOLUTION_OPTIONS.filter((opt) => !middle.includes(opt));
-		if (middle.length < MAX_MIDDLE_RULES && remaining.length > 0) {
-			const addRow = container.createDiv({ cls: 'vaultshare-res-row' });
-			const select = addRow.createEl('select');
-			for (const opt of remaining) {
-				select.createEl('option', { value: opt, text: RULE_LABELS[opt] ?? opt });
-			}
-			const addBtn = addRow.createEl('button', { text: 'Add rule' });
-			addBtn.addEventListener('click', () => {
-				void saveRules(hasMerge, [...middle, select.value]);
-			});
-		}
-
-		const manualRow = container.createDiv({ cls: 'vaultshare-res-row vaultshare-muted' });
-		manualRow.createSpan({ text: RULE_LABELS.manual! });
 	}
 }

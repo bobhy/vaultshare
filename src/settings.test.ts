@@ -1,5 +1,5 @@
 /**
- * Unit tests for settings-tab validation, resolution normalization, and
+ * Unit tests for settings-tab validation, conflict resolution mapping, and
  * `VaultShareSettingTab` declarative UI behavior.
  *
  * @packageDocumentation
@@ -8,6 +8,7 @@
 import {
 	type App,
 	ButtonComponent,
+	DropdownComponent,
 	Events,
 	type Setting,
 	type SettingDefinitionGroup,
@@ -17,10 +18,13 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type VaultSharePlugin from './main';
 import {
+	buildSyncResolution,
 	DEFAULT_SETTINGS,
+	type FallbackResolutionOption,
 	fullScanSpacingError,
 	normalizeSyncResolutionRules,
 	type PluginSettings,
+	readConflictHandling,
 	VaultShareSettingTab,
 } from './settings';
 import type { GlobalStatusEvent } from './settings.generated';
@@ -31,8 +35,12 @@ interface FakeSettingHarness {
 	setting: Setting;
 	settingEl: HTMLElement;
 	descEl: HTMLElement;
+	controlEl: HTMLElement;
 	buttons: ButtonComponent[];
+	dropdowns: DropdownComponent[];
 	setTextInput: (value: string) => void;
+	toggleValue: () => boolean;
+	setToggle: (value: boolean) => void;
 }
 
 /** Builds a minimal DOM-backed `Setting` harness for `render(setting)` callbacks. */
@@ -41,15 +49,39 @@ function makeFakeSetting(): FakeSettingHarness {
 	const descEl = settingEl.createDiv();
 	const controlEl = settingEl.createDiv();
 	const buttons: ButtonComponent[] = [];
+	const dropdowns: DropdownComponent[] = [];
 	let onTextChange: ((val: string) => void) | null = null;
+	let toggleVal = false;
+	let onToggleChange: ((val: boolean) => unknown) | null = null;
 
 	const setting = {
 		settingEl,
 		descEl,
+		controlEl,
 		addButton: (cb: (btn: ButtonComponent) => unknown) => {
 			const btn = new ButtonComponent(controlEl);
 			buttons.push(btn);
 			cb(btn);
+			return setting;
+		},
+		addDropdown: (cb: (dd: DropdownComponent) => unknown) => {
+			const dd = new DropdownComponent(controlEl);
+			dropdowns.push(dd);
+			cb(dd);
+			return setting;
+		},
+		addToggle: (cb: (toggle: unknown) => unknown) => {
+			const toggleComp = {
+				setValue: (v: boolean) => {
+					toggleVal = v;
+					return toggleComp;
+				},
+				onChange: (handler: (val: boolean) => unknown) => {
+					onToggleChange = handler;
+					return toggleComp;
+				},
+			};
+			cb(toggleComp);
 			return setting;
 		},
 		addText: (cb: (text: unknown) => unknown) => {
@@ -70,9 +102,16 @@ function makeFakeSetting(): FakeSettingHarness {
 		setting,
 		settingEl,
 		descEl,
+		controlEl,
 		buttons,
+		dropdowns,
 		setTextInput: (value: string) => {
 			onTextChange?.(value);
+		},
+		toggleValue: () => toggleVal,
+		setToggle: (value: boolean) => {
+			toggleVal = value;
+			void onToggleChange?.(value);
 		},
 	};
 }
@@ -99,9 +138,6 @@ interface SettingTabFixture {
 	startGoogleLogin: ReturnType<typeof vi.fn>;
 	logoutFromGoogle: ReturnType<typeof vi.fn>;
 	saveSettings: ReturnType<typeof vi.fn>;
-	pauseSync: ReturnType<typeof vi.fn>;
-	resumeSync: ReturnType<typeof vi.fn>;
-	startFullScan: ReturnType<typeof vi.fn>;
 	clearAllState: ReturnType<typeof vi.fn>;
 	findCustomItem: (name: string) => (setting: Setting) => void;
 }
@@ -132,9 +168,6 @@ function makeSettingTabFixture(options?: {
 	const startGoogleLogin = vi.fn();
 	const logoutFromGoogle = vi.fn(() => Promise.resolve());
 	const saveSettings = vi.fn(() => Promise.resolve());
-	const pauseSync = vi.fn(() => Promise.resolve());
-	const resumeSync = vi.fn(() => Promise.resolve());
-	const startFullScan = vi.fn(() => Promise.resolve());
 	const clearAllState = vi.fn(() => Promise.resolve());
 
 	const plugin = {
@@ -144,9 +177,6 @@ function makeSettingTabFixture(options?: {
 		startGoogleLogin,
 		logoutFromGoogle,
 		saveSettings,
-		pauseSync,
-		resumeSync,
-		startFullScan,
 		clearAllState,
 	} as unknown as VaultSharePlugin;
 
@@ -180,9 +210,6 @@ function makeSettingTabFixture(options?: {
 		startGoogleLogin,
 		logoutFromGoogle,
 		saveSettings,
-		pauseSync,
-		resumeSync,
-		startFullScan,
 		clearAllState,
 		findCustomItem,
 	};
@@ -211,9 +238,9 @@ describe('normalizeSyncResolutionRules', () => {
 			want: ['merge', 'keepNewest', 'manual'],
 		},
 		{
-			name: 'deduplicates, pins merge first and manual last, caps middle rules',
-			input: ['manual', 'keepLocal', 'merge', 'keepLocal', 'keepDrive', 'keepOldest', 'keepNewest'],
-			want: ['merge', 'keepLocal', 'keepDrive', 'keepOldest', 'manual'],
+			name: 'deduplicates, pins merge first and manual last, caps middle rules at 2',
+			input: ['manual', 'keepLocal', 'merge', 'keepLocal', 'keepDrive', 'keepOldest'],
+			want: ['merge', 'keepLocal', 'keepDrive', 'manual'],
 		},
 		{
 			name: 'appends manual terminator when absent',
@@ -222,6 +249,52 @@ describe('normalizeSyncResolutionRules', () => {
 		},
 	])('$name', ({ input, want }) => {
 		expect(normalizeSyncResolutionRules(input)).toEqual(want);
+	});
+});
+
+describe('readConflictHandling and buildSyncResolution', () => {
+	it.each<{
+		name: string;
+		cfg: Pick<PluginSettings, 'syncResolution' | 'disableTextMerge'>;
+		wantMerge: boolean;
+		wantFallback: FallbackResolutionOption;
+	}>([
+		{
+			name: 'default merge + keepNewest',
+			cfg: { syncResolution: ['merge', 'keepNewest', 'manual'], disableTextMerge: false },
+			wantMerge: true,
+			wantFallback: 'keepNewest',
+		},
+		{
+			name: 'disableTextMerge overrides merge rule',
+			cfg: { syncResolution: ['merge', 'keepDrive', 'manual'], disableTextMerge: true },
+			wantMerge: false,
+			wantFallback: 'keepDrive',
+		},
+		{
+			name: 'manual only maps to merge off and fallback none',
+			cfg: { syncResolution: ['manual'], disableTextMerge: false },
+			wantMerge: false,
+			wantFallback: 'none',
+		},
+		{
+			name: 'legacy multi-rule list picks first middle strategy',
+			cfg: { syncResolution: ['merge', 'keepLocal', 'keepDrive', 'manual'], disableTextMerge: false },
+			wantMerge: true,
+			wantFallback: 'keepLocal',
+		},
+	])('$name', ({ cfg, wantMerge, wantFallback }) => {
+		expect(readConflictHandling(cfg)).toEqual({
+			mergeText: wantMerge,
+			fallback: wantFallback,
+		});
+	});
+
+	it('builds normalized chains for merge + fallback combinations', () => {
+		expect(buildSyncResolution(true, 'keepNewest')).toEqual(['merge', 'keepNewest', 'manual']);
+		expect(buildSyncResolution(true, 'none')).toEqual(['merge', 'manual']);
+		expect(buildSyncResolution(false, 'keepDrive')).toEqual(['keepDrive', 'manual']);
+		expect(buildSyncResolution(false, 'none')).toEqual(['manual']);
 	});
 });
 
@@ -234,14 +307,31 @@ describe('VaultShareSettingTab', () => {
 		vi.restoreAllMocks();
 	});
 
-	it('exposes Account, Sync, and Advanced groups with full-scan spacing validation', () => {
+	it('exposes the five reorganized groups and timer ordering with spacing validation', () => {
 		const fx = makeSettingTabFixture({ settings: { fullScanIntervalMin: 30 } });
 		const groups = fx.tab.getSettingDefinitions().filter(isSettingGroup);
-		expect(groups.map((g) => g.heading)).toEqual(['Account', 'Sync', 'Advanced']);
+		expect(groups.map((g) => g.heading)).toEqual([
+			'Drive',
+			'Sync conflict handling',
+			'Timers',
+			'Logging',
+			'Initial synchronization',
+		]);
 
-		const advanced = groups.find((g) => g.heading === 'Advanced');
-		expect(advanced).toBeDefined();
-		const spacingItem = advanced?.items?.find(
+		const timers = groups.find((g) => g.heading === 'Timers');
+		expect(timers).toBeDefined();
+		const timerKeys = (timers?.items ?? []).map((i) => ('control' in i ? i.control?.key : undefined));
+		expect(timerKeys).toEqual([
+			'localDebounceMs',
+			'localMaxWaitMs',
+			'openLockTimeoutMs',
+			'drivePollActiveMs',
+			'drivePollIdleMs',
+			'fullScanMinSpacingMin',
+			'fullScanIntervalMin',
+		]);
+
+		const spacingItem = timers?.items?.find(
 			(i) => 'control' in i && i.control?.key === 'fullScanMinSpacingMin',
 		);
 		expect(spacingItem && 'control' in spacingItem).toBe(true);
@@ -343,65 +433,57 @@ describe('VaultShareSettingTab', () => {
 		expect(getRecordedNotices()).toEqual([{ message: 'Updated sync root folder.', duration: 0 }]);
 	});
 
-	it('routes engine action buttons and requires two-click confirmation for Clear local state', async () => {
-		const fx = makeSettingTabFixture();
-		const h = makeFakeSetting();
-		fx.findCustomItem('Engine actions')(h.setting);
+	it('updates simplified conflict handling controls and shows read-only manual resolution badge', async () => {
+		const fx = makeSettingTabFixture({
+			settings: { syncResolution: ['merge', 'keepNewest', 'manual'], disableTextMerge: false },
+		});
 
-		const [pauseBtn, resumeBtn, scanBtn, clearBtn] = h.buttons.map((b) => b.buttonEl);
-		pauseBtn!.click();
-		resumeBtn!.click();
-		scanBtn!.click();
+		const mergeHarness = makeFakeSetting();
+		fx.findCustomItem('Merge text files')(mergeHarness.setting);
+		expect(mergeHarness.toggleValue()).toBe(true);
+
+		mergeHarness.setToggle(false);
 		await flushMicrotasks();
+		expect(fx.settings.disableTextMerge).toBe(true);
+		expect(fx.settings.syncResolution).toEqual(['keepNewest', 'manual']);
 
-		expect(fx.pauseSync).toHaveBeenCalledTimes(1);
-		expect(fx.resumeSync).toHaveBeenCalledTimes(1);
-		expect(fx.startFullScan).toHaveBeenCalledTimes(1);
+		const fallbackHarness = makeFakeSetting();
+		fx.findCustomItem('When conflict remains')(fallbackHarness.setting);
+		const select = fallbackHarness.dropdowns[0]!.selectEl;
+		expect(select.value).toBe('keepNewest');
 
-		clearBtn!.click();
+		select.value = 'none';
+		select.dispatchEvent(new Event('change'));
 		await flushMicrotasks();
-		expect(clearBtn!.textContent).toBe('Confirm clear');
-		expect(fx.clearAllState).not.toHaveBeenCalled();
+		expect(fx.settings.syncResolution).toEqual(['manual']);
 
-		clearBtn!.click();
+		select.value = 'keepDrive';
+		select.dispatchEvent(new Event('change'));
 		await flushMicrotasks();
-		expect(clearBtn!.textContent).toBe('Clear local state');
-		expect(fx.clearAllState).toHaveBeenCalledTimes(1);
+		expect(fx.settings.syncResolution).toEqual(['keepDrive', 'manual']);
+		expect(fx.saveSettings).toHaveBeenCalledTimes(3);
+
+		const manualHarness = makeFakeSetting();
+		fx.findCustomItem('Manual resolution')(manualHarness.setting);
+		expect(manualHarness.controlEl.textContent).toContain('Always enabled');
 	});
 
-	it('edits, reorders, adds, and removes sync resolution rules', async () => {
-		const fx = makeSettingTabFixture({
-			settings: { syncResolution: ['merge', 'keepNewest', 'manual'] },
-		});
+	it('requires two-click confirmation for Reset sync history', async () => {
+		const fx = makeSettingTabFixture();
 		const h = makeFakeSetting();
-		fx.findCustomItem('Sync resolution order')(h.setting);
+		fx.findCustomItem('Reset sync history')(h.setting);
 
-		const editor = h.settingEl.querySelector('.vaultshare-resolution-editor')!;
+		const resetBtn = h.buttons[0]!.buttonEl;
+		expect(resetBtn.textContent).toBe('Reset sync history');
 
-		// Add a second middle rule (first remaining option is keepOldest).
-		const addBtn = [...editor.querySelectorAll('button')].find((b) => b.textContent === 'Add rule');
-		addBtn!.click();
+		resetBtn.click();
 		await flushMicrotasks();
-		expect(fx.settings.syncResolution).toEqual(['merge', 'keepNewest', 'keepOldest', 'manual']);
+		expect(resetBtn.textContent).toBe('Confirm reset');
+		expect(fx.clearAllState).not.toHaveBeenCalled();
 
-		// Move second middle rule up.
-		const upBtn = [...editor.querySelectorAll('button')].find((b) => b.textContent === 'Up');
-		upBtn!.click();
+		resetBtn.click();
 		await flushMicrotasks();
-		expect(fx.settings.syncResolution).toEqual(['merge', 'keepOldest', 'keepNewest', 'manual']);
-
-		// Uncheck auto merge.
-		const mergeCheckbox = editor.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-		mergeCheckbox.checked = false;
-		mergeCheckbox.dispatchEvent(new Event('change'));
-		await flushMicrotasks();
-		expect(fx.settings.syncResolution).toEqual(['keepOldest', 'keepNewest', 'manual']);
-
-		// Remove first middle rule.
-		const removeBtn = [...editor.querySelectorAll('button')].find((b) => b.textContent === 'Remove');
-		removeBtn!.click();
-		await flushMicrotasks();
-		expect(fx.settings.syncResolution).toEqual(['keepNewest', 'manual']);
-		expect(fx.saveSettings).toHaveBeenCalledTimes(4);
+		expect(resetBtn.textContent).toBe('Reset sync history');
+		expect(fx.clearAllState).toHaveBeenCalledTimes(1);
 	});
 });

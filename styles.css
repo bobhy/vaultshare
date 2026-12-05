@@ -270,21 +270,6 @@
 	white-space: pre-wrap;
 }
 
-.vaultshare-resolution-editor {
-	width: 100%;
-	display: flex;
-	flex-direction: column;
-	gap: 6px;
-	margin-top: 8px;
-}
-
-.vaultshare-res-row {
-	display: flex;
-	align-items: center;
-	justify-content: space-between;
-	gap: 8px;
-}
-
 /* CM6 conflict marker highlight & inline panel */
 .vaultshare-conflict-line {
 	background-color: color-mix(in srgb, var(--text-warning) 10%, transparent);
