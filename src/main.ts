@@ -457,7 +457,7 @@ export default class VaultSharePlugin extends Plugin {
 			const refreshToken = this.oauth.handleAuthCallback(params);
 			const status = await this.wasmBridge.setRefreshToken(refreshToken);
 			this.applyGlobalStatus(status);
-			new Notice('Connected to Google Drive.', 0);
+			new Notice('Connected to Google Drive.');
 		} catch (err: unknown) {
 			const msg = err instanceof Error ? err.message : String(err);
 			new Notice(`Google Drive login failed: ${msg}`, 0);

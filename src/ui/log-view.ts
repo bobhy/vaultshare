@@ -118,12 +118,12 @@ export class LogView extends ItemView {
 				const filtered = this.filteredEntries();
 				const text = filtered.reverse().map((e) => formatLogLine(e)).join('\n');
 				if (!text) {
-					new Notice('No log entries to copy.', 0);
+					new Notice('No log entries to copy.');
 					return;
 				}
 				try {
 					await navigator.clipboard.writeText(text);
-					new Notice(`Copied ${filtered.length} log line(s) to clipboard.`, 0);
+					new Notice(`Copied ${filtered.length} log line(s) to clipboard.`);
 				} catch (err: unknown) {
 					const msg = err instanceof Error ? err.message : String(err);
 					new Notice(`Failed to copy logs: ${msg}`, 0);

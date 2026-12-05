@@ -100,7 +100,7 @@ fixing straight away, even if an active plan's workflow says to fix important fi
 - **Copy**: sentence case for all setting names, descriptions, buttons, tooltips and command names
   (enforced by `obsidianmd/ui/sentence-case`). In docs, use **bold** for literal UI labels and
   arrows for navigation (**Settings → Community plugins**).
-- **Notices**: pass duration `0` to every `new Notice(...)` so it stays until the user dismisses it.
+- **Notices**: routine success notices may omit `duration` (using Obsidian's standard default timeout, ~5 s); pass duration `0` to errors, warnings, and important state-change notices so they stay until the user dismisses them.
 - **Network**: only the Google Drive and OAuth traffic described in the design docs. Any other
   network request needs an explicit user-facing reason and documentation.
 - **Cleanup**: register DOM, workspace and interval listeners with the `this.register*` helpers.

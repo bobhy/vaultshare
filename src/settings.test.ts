@@ -416,7 +416,9 @@ describe('VaultShareSettingTab', () => {
 		applyBtn.click();
 		await flushMicrotasks();
 		expect(fx.saveSettings).not.toHaveBeenCalled();
-		expect(getRecordedNotices()).toEqual([{ message: 'Sync root folder is unchanged.', duration: 0 }]);
+		expect(getRecordedNotices()).toEqual([
+			{ message: 'Sync root folder is unchanged.', duration: undefined },
+		]);
 
 		// Changed value arms on first click, saves on second click.
 		resetRecordedNotices();
@@ -431,7 +433,9 @@ describe('VaultShareSettingTab', () => {
 		expect(applyBtn.textContent).toBe('Apply root');
 		expect(fx.settings.syncRootFolder).toBe('RenamedVault');
 		expect(fx.saveSettings).toHaveBeenCalledTimes(1);
-		expect(getRecordedNotices()).toEqual([{ message: 'Updated sync root folder.', duration: 0 }]);
+		expect(getRecordedNotices()).toEqual([
+			{ message: 'Updated sync root folder.', duration: undefined },
+		]);
 	});
 
 	it('updates simplified conflict handling controls and shows read-only manual resolution badge', async () => {

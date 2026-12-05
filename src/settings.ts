@@ -227,7 +227,7 @@ export class VaultShareSettingTab extends PluginSettingTab {
 								button.setButtonText('Apply root').onClick(async () => {
 									const next = draft.trim();
 									if (next === this.plugin.settings.syncRootFolder) {
-										new Notice('Sync root folder is unchanged.', 0);
+										new Notice('Sync root folder is unchanged.');
 										return;
 									}
 									if (!armed) {
@@ -240,7 +240,7 @@ export class VaultShareSettingTab extends PluginSettingTab {
 									button.setButtonText('Apply root');
 									this.plugin.settings.syncRootFolder = next;
 									await this.plugin.saveSettings();
-									new Notice('Updated sync root folder.', 0);
+									new Notice('Updated sync root folder.');
 								}),
 							);
 						},

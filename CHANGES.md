@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Reorganized Sync status page**: matched Settings typography and card styling, moved **Scan now** and **Flush and sync now** into the top right of the **Full scan** and **Queues and latency** cards.
 - **Log quit Obsidian handling**: Plugin log for next session starts off with last 5 seconds of events at end of previous plugin obsidian session.  
 This allows capturing errors in quit handling of previous session, if any.
+- **Auto-dismissing routine notices**: routine success notices now use Obsidian's standard auto-dismiss timeout (~5 s), while errors, warnings, and important state changes stay until dismissed.
 
 ### Fixed
 - **Clean plugin unload & reload**: disabling or reloading VaultShare no longer triggers uncaught `Go program has already exited` JavaScript errors from pending Wasm promises or idle runtime timers.

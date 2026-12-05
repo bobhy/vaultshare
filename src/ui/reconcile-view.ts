@@ -308,7 +308,7 @@ export class ReconcileView extends ItemView {
 		try {
 			await bridge.resolveVersionConflict({ path, winner, driveFileId });
 			this.previewCache.clear();
-			new Notice(`Resolved ${path} (${winner}).`, 0);
+			new Notice(`Resolved ${path} (${winner}).`);
 			await this.loadConflicts();
 		} catch (err: unknown) {
 			const msg = err instanceof Error ? err.message : String(err);
@@ -325,7 +325,7 @@ export class ReconcileView extends ItemView {
 		}
 		try {
 			await bridge.clearMarkerConflict(path);
-			new Notice(`Cleared conflict marker flag on ${path}.`, 0);
+			new Notice(`Cleared conflict marker flag on ${path}.`);
 			await this.loadConflicts();
 		} catch (err: unknown) {
 			const msg = err instanceof Error ? err.message : String(err);

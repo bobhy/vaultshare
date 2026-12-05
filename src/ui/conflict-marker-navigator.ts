@@ -190,7 +190,7 @@ export class ConflictMarkerNavigator {
 		const blocks = parseConflictBlocks(editor.lineCount(), (n) => editor.getLine(n));
 		if (blocks.length === 0) {
 			this.dismissBanner();
-			new Notice('No conflicts found.', 0);
+			new Notice('No conflicts found.');
 			return;
 		}
 
@@ -201,7 +201,7 @@ export class ConflictMarkerNavigator {
 			blocks.length === 1 && cursorLine >= target.startLine && cursorLine <= target.endLine;
 
 		if (alreadyInside) {
-			new Notice('No other conflicts.', 0);
+			new Notice('No other conflicts.');
 		} else {
 			editor.setCursor({ line: target.startLine, ch: 0 });
 			editor.scrollIntoView(
@@ -241,7 +241,7 @@ export class ConflictMarkerNavigator {
 						);
 						if (remaining.length === 0) {
 							this.dismissBanner();
-							new Notice('All conflicts resolved.', 0);
+							new Notice('All conflicts resolved.');
 							const filePath = view.file?.path;
 							if (filePath && this.onAllResolved) {
 								this.onAllResolved(filePath);
