@@ -9,7 +9,7 @@ description: >-
 
 # Go/Wasm ↔ Obsidian Bridge Patterns (Draft)
 
-Use this skill when extending the `test-gdoc` Wasm bridge or adapting it into a general Go + Obsidian plugin paradigm. It covers the four non-worker community patterns validated for Go 1.27 + Obsidian.
+Use this skill when extending the `vaultshare` Wasm bridge or adapting it into a general Go + Obsidian plugin paradigm. It covers the four non-worker community patterns validated for Go 1.27 + Obsidian.
 
 > For JSPI (`WebAssembly.Suspending` / `WebAssembly.promising`) on Chromium 137+ / Obsidian Desktop 1.10+ and Android, see the [`go-wasm-jspi`](../go-wasm-jspi/SKILL.md) skill instead.
 
@@ -70,8 +70,8 @@ In `src/wasm/bridge.ts` (`init()`), pass `app` and `Notice` on your host global 
 ```typescript
 import * as obsidian from 'obsidian';
 
-// Inside GoWasmBridge.init(), when setting globals.__testgdocHost:
-globals.__testgdocHost = {
+// Inside GoWasmBridge.init(), when setting globals.__vaultshareHost:
+globals.__vaultshareHost = {
 	app: this.app, // injected into GoWasmBridge constructor from Plugin.onload()
 	obsidian,      // allows Go to construct `new host.obsidian.Notice(msg)`
 	httpFetch: (req) => executeHttpFetch(req, this.requester),

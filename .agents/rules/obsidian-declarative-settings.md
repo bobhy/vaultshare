@@ -1,3 +1,11 @@
+---
+description: "Obsidian 1.13+ declarative PluginSettingTab (getSettingDefinitions) API and eslint-plugin-obsidianmd rules."
+trigger: glob
+globs: "src/**/*.ts"
+paths:
+  - "src/**/*.ts"
+---
+
 # Obsidian 1.13+ Declarative Settings API Notes
 
 Source: `obsidianmd/obsidian-developer-docs` (`en/Plugins/User interface/Settings.md` and `en/Plugins/Guides/Migrate to declarative settings.md`) and `eslint-plugin-obsidianmd` (`settings-tab/*` rules).

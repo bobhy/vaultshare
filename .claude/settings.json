@@ -2,6 +2,9 @@
   "$schema": "https://json.schemastore.org/claude-code-settings.json",
   "permissions": {
     "allow": [
+      "WebFetch(domain:obsidian.md)",
+      "WebFetch(domain:docs.obsidian.md)",
+      "Bash(obsidian-testvault *)",
       "Bash(.agents/skills/obsidian-dev-loop/scripts/deploy.sh *)",
       "Bash(.claude/skills/obsidian-dev-loop/scripts/deploy.sh *)"
     ]

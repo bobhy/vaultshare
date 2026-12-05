@@ -1,6 +1,15 @@
+---
+description: "Go/Wasm (GOOS=js GOARCH=wasm) and Obsidian TypeScript interop architecture rules."
+trigger: glob
+globs: "go/**/*.go, src/**/*.ts"
+paths:
+  - "go/**/*.go"
+  - "src/**/*.ts"
+---
+
 # Go/Wasm ↔ Obsidian Interop Architecture Rules (Draft)
 
-> **Status**: Draft architectural guidelines distilled from Go 1.27 `syscall/js` internals, Obsidian plugin ecosystem practices, and V8 JSPI benchmarks on `test-gdoc`. Refine as patterns are proven in production.
+> **Status**: Draft architectural guidelines distilled from Go 1.27 `syscall/js` internals, Obsidian plugin ecosystem practices, and V8 JSPI benchmarks on `vaultshare` (and prototype `test-gdoc`). Refine as patterns are proven in production.
 
 ## Why Boundary Crossing Is Expensive in `GOOS=js GOARCH=wasm`
 
