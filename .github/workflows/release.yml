@@ -43,8 +43,24 @@ jobs:
                   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
               run: |
                   tag="${GITHUB_REF#refs/tags/}"
+                  notes_file="$(mktemp)"
+                  trap 'rm -f "$notes_file"' EXIT
+
+                  if [ -f CHANGES.md ]; then
+                      awk -v hdr="## [$tag]" '
+                          index($0, hdr) == 1 { in_sec = 1; next }
+                          /^## \[/ { if (in_sec) exit }
+                          in_sec { print }
+                      ' CHANGES.md > "$notes_file"
+                  fi
+
+                  notes_args=(--generate-notes)
+                  if grep -q '[^[:space:]]' "$notes_file"; then
+                      notes_args=(--notes-file="$notes_file")
+                  fi
 
                   gh release create "$tag" \
                     --title="$tag" \
+                    "${notes_args[@]}" \
                     --draft \
                     main.js manifest.json ${{ steps.styles.outputs.exists == 'true' && 'styles.css' || '' }}
