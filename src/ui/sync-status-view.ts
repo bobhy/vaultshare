@@ -12,16 +12,46 @@ import type { SyncStatusSnapshot } from '../settings.generated';
 /** Unique Obsidian view type identifier for the VaultShare sync status panel. */
 export const VIEW_TYPE_SYNC_STATUS = 'vaultshare-sync-status';
 
-const AUTO_REFRESH_SECONDS = 3;
+const AUTO_REFRESH_MS = 2000;
+
+type EngineActionMode = 'login' | 'resume' | 'pause';
+
+interface StatusDomRefs {
+	errorEl: HTMLElement;
+	cardsEl: HTMLElement;
+	stateBadgeEl: HTMLElement;
+	stateActionBtn: ButtonComponent;
+	scanProgressEl: HTMLProgressElement;
+	scanLabelEl: HTMLElement;
+	queueCountsEl: HTMLElement;
+	latencyEl: HTMLElement;
+	pollIntervalEl: HTMLElement;
+	catchUpEl: HTMLElement;
+	conflictsCountsEl: HTMLElement;
+	reconcileBtn: ButtonComponent;
+	metricCountEls: Map<string, HTMLElement>;
+}
+
+const SESSION_COUNTER_LABELS: ReadonlyArray<readonly [string, keyof SyncStatusSnapshot['sessionResolutions']]> = [
+	['Merged', 'merged'],
+	['Pushed', 'pushed'],
+	['Pulled', 'pulled'],
+	['Renamed', 'renamed'],
+	['Trashed', 'trashed'],
+	['Kept newer', 'keptNewer'],
+	['Kept older', 'keptOlder'],
+	['Kept local', 'keptLocal'],
+	['Kept Drive', 'keptDrive'],
+	['Manual flagged', 'manualFlagged'],
+];
 
 /**
  * Displays live Go Wasm sync status telemetry and control buttons while open.
  */
 export class SyncStatusView extends ItemView {
 	private readonly plugin: VaultSharePlugin;
-	private bodyEl: HTMLElement | null = null;
-	private refreshBtn: ButtonComponent | null = null;
-	private countdown = AUTO_REFRESH_SECONDS;
+	private refs: StatusDomRefs | null = null;
+	private engineActionMode: EngineActionMode = 'pause';
 	private lastSnapshot: SyncStatusSnapshot | null = null;
 
 	/** Creates a sync status workspace view bound to `plugin`. */
@@ -45,37 +75,17 @@ export class SyncStatusView extends ItemView {
 		return 'activity';
 	}
 
-	/** Renders the status view, subscribes to status events, and starts auto-refresh polling. */
+	/** Renders the status view, subscribes to status events, and starts live polling. */
 	async onOpen(): Promise<void> {
 		const { contentEl } = this;
 		contentEl.empty();
 		contentEl.addClass('vaultshare-view');
+		contentEl.addClass('vaultshare-status-view');
 
 		const header = contentEl.createDiv({ cls: 'vaultshare-view-header' });
-		header.createEl('h4', { text: 'Sync status' });
+		header.createEl('h4', { cls: 'vaultshare-status-title', text: 'Sync status' });
 
-		const toolbar = header.createDiv({ cls: 'vaultshare-toolbar' });
-		this.refreshBtn = new ButtonComponent(toolbar)
-			.setButtonText(`Refresh (${this.countdown}s)`)
-			.onClick(() => {
-				this.countdown = AUTO_REFRESH_SECONDS;
-				void this.refreshSnapshot();
-			});
-
-		new ButtonComponent(toolbar)
-			.setButtonText('Scan now')
-			.onClick(() => {
-				void this.plugin.startFullScan().then(() => this.refreshSnapshot());
-			});
-
-		new ButtonComponent(toolbar)
-			.setButtonText('Flush and sync now')
-			.setCta()
-			.onClick(() => {
-				void this.plugin.flushPendingSync().then(() => this.refreshSnapshot());
-			});
-
-		this.bodyEl = contentEl.createDiv({ cls: 'vaultshare-status-body' });
+		this.refs = this.mountLayout(contentEl);
 
 		const bridge = this.plugin.getBridge();
 		if (bridge) {
@@ -88,14 +98,8 @@ export class SyncStatusView extends ItemView {
 
 		this.registerInterval(
 			window.setInterval(() => {
-				this.countdown -= 1;
-				if (this.countdown <= 0) {
-					this.countdown = AUTO_REFRESH_SECONDS;
-					void this.refreshSnapshot();
-				} else {
-					this.refreshBtn?.setButtonText(`Refresh (${this.countdown}s)`);
-				}
-			}, 1000),
+				void this.refreshSnapshot();
+			}, AUTO_REFRESH_MS),
 		);
 
 		await this.refreshSnapshot();
@@ -103,151 +107,194 @@ export class SyncStatusView extends ItemView {
 
 	/** Clears temporary view DOM references on panel close. */
 	onClose(): Promise<void> {
-		this.bodyEl = null;
-		this.refreshBtn = null;
+		this.refs = null;
+		this.lastSnapshot = null;
 		return Promise.resolve();
+	}
+
+	private mountLayout(container: HTMLElement): StatusDomRefs {
+		const errorEl = container.createDiv({ cls: 'vaultshare-error is-hidden' });
+		const cardsEl = container.createDiv({ cls: 'vaultshare-status-body' });
+
+		// Engine state card.
+		const stateCard = cardsEl.createDiv({ cls: 'vaultshare-card' });
+		const stateRow = stateCard.createDiv({ cls: 'vaultshare-row' });
+		const stateBadgeEl = stateRow.createSpan({ cls: 'vaultshare-card-heading', text: 'Loading…' });
+		const stateActionBtn = new ButtonComponent(stateRow)
+			.setButtonText('Pause')
+			.onClick(() => {
+				if (this.engineActionMode === 'login') {
+					this.plugin.startGoogleLogin();
+				} else if (this.engineActionMode === 'resume') {
+					void this.plugin.resumeSync().then(() => this.refreshSnapshot());
+				} else {
+					void this.plugin.pauseSync().then(() => this.refreshSnapshot());
+				}
+			});
+
+		// Full scan card (Scan now button at top right).
+		const scanCard = cardsEl.createDiv({ cls: 'vaultshare-card' });
+		const scanHeader = scanCard.createDiv({ cls: 'vaultshare-row' });
+		scanHeader.createSpan({ cls: 'vaultshare-card-heading', text: 'Full scan' });
+		new ButtonComponent(scanHeader)
+			.setButtonText('Scan now')
+			.onClick(() => {
+				void this.plugin.startFullScan().then(() => this.refreshSnapshot());
+			});
+		const scanProgressEl = scanCard.createEl('progress');
+		scanProgressEl.max = 100;
+		scanProgressEl.value = 0;
+		const scanLabelEl = scanCard.createDiv({ cls: 'vaultshare-muted', text: 'Idle' });
+
+		// Queues and latency card (Flush and sync now button at top right).
+		const queueCard = cardsEl.createDiv({ cls: 'vaultshare-card' });
+		const queueHeader = queueCard.createDiv({ cls: 'vaultshare-row' });
+		queueHeader.createSpan({ cls: 'vaultshare-card-heading', text: 'Queues and latency' });
+		new ButtonComponent(queueHeader)
+			.setButtonText('Flush and sync now')
+			.setCta()
+			.onClick(() => {
+				void this.plugin.flushPendingSync().then(() => this.refreshSnapshot());
+			});
+		const queueCountsEl = queueCard.createDiv({ cls: 'vaultshare-status-primary' });
+		const latencyEl = queueCard.createDiv({ cls: 'vaultshare-muted' });
+		const pollIntervalEl = queueCard.createDiv({ cls: 'vaultshare-muted' });
+		const catchUpEl = queueCard.createDiv({ cls: 'vaultshare-muted' });
+
+		// Conflicts card (Reconcile button at top right when conflicts > 0).
+		const confCard = cardsEl.createDiv({ cls: 'vaultshare-card' });
+		const confHeader = confCard.createDiv({ cls: 'vaultshare-row' });
+		confHeader.createSpan({ cls: 'vaultshare-card-heading', text: 'Conflicts' });
+		const reconcileBtn = new ButtonComponent(confHeader)
+			.setButtonText('Reconcile')
+			.setCta()
+			.onClick(() => {
+				void this.plugin.openReconcileView();
+			});
+		reconcileBtn.buttonEl.addClass('is-hidden');
+		const conflictsCountsEl = confCard.createDiv({ cls: 'vaultshare-status-primary' });
+
+		// Session resolution counters card.
+		const resCard = cardsEl.createDiv({ cls: 'vaultshare-card' });
+		resCard.createSpan({ cls: 'vaultshare-card-heading', text: 'Session resolutions' });
+		const grid = resCard.createDiv({ cls: 'vaultshare-metrics-grid' });
+		const metricCountEls = new Map<string, HTMLElement>();
+		for (const [label, key] of SESSION_COUNTER_LABELS) {
+			const cell = grid.createDiv({ cls: 'vaultshare-metric-cell' });
+			cell.createSpan({ cls: 'vaultshare-muted', text: label });
+			const valEl = cell.createSpan({ cls: 'vaultshare-status-primary', text: '0' });
+			metricCountEls.set(key, valEl);
+		}
+
+		return {
+			errorEl,
+			cardsEl,
+			stateBadgeEl,
+			stateActionBtn,
+			scanProgressEl,
+			scanLabelEl,
+			queueCountsEl,
+			latencyEl,
+			pollIntervalEl,
+			catchUpEl,
+			conflictsCountsEl,
+			reconcileBtn,
+			metricCountEls,
+		};
 	}
 
 	private async refreshSnapshot(): Promise<void> {
 		const bridge = this.plugin.getBridge();
-		if (!bridge || !this.bodyEl) {
+		if (!bridge || !this.refs) {
 			return;
 		}
-		this.refreshBtn?.setButtonText(`Refresh (${this.countdown}s)`);
 		try {
 			this.lastSnapshot = await bridge.getStatusSnapshot();
-			this.renderBody();
+			this.updateLayout();
 		} catch (err: unknown) {
-			this.bodyEl.empty();
+			if (!this.refs) {
+				return;
+			}
 			const msg = err instanceof Error ? err.message : String(err);
-			this.bodyEl.createDiv({ cls: 'vaultshare-error', text: `Failed to load status: ${msg}` });
+			this.refs.errorEl.setText(`Failed to load status: ${msg}`);
+			this.refs.errorEl.removeClass('is-hidden');
+			this.refs.cardsEl.addClass('is-hidden');
 		}
 	}
 
-	private renderBody(): void {
-		if (!this.bodyEl || !this.lastSnapshot) {
+	private updateLayout(): void {
+		if (!this.refs || !this.lastSnapshot) {
 			return;
 		}
+		const r = this.refs;
 		const snap = this.lastSnapshot;
-		this.bodyEl.empty();
+		r.errorEl.addClass('is-hidden');
+		r.cardsEl.removeClass('is-hidden');
 
-		// State & primary CTA row.
-		const stateCard = this.bodyEl.createDiv({ cls: 'vaultshare-card' });
-		const stateRow = stateCard.createDiv({ cls: 'vaultshare-row' });
-		const stateText = snap.needsLogin
-			? 'Authorization required'
-			: snap.paused
-				? 'Paused'
-				: 'Running';
-		stateRow.createSpan({ cls: 'vaultshare-state-badge', text: stateText });
-
-		const actionsEl = stateRow.createDiv({ cls: 'vaultshare-toolbar' });
+		// Engine state & primary button.
 		if (snap.needsLogin) {
-			new ButtonComponent(actionsEl)
-				.setButtonText('Log in')
-				.setCta()
-				.onClick(() => {
-					this.plugin.startGoogleLogin();
-				});
+			this.engineActionMode = 'login';
+			r.stateBadgeEl.setText('Authorization required');
+			r.stateActionBtn.setButtonText('Log in').setCta();
 		} else if (snap.paused) {
-			new ButtonComponent(actionsEl)
-				.setButtonText('Resume')
-				.setCta()
-				.onClick(() => {
-					void this.plugin.resumeSync().then(() => this.refreshSnapshot());
-				});
+			this.engineActionMode = 'resume';
+			r.stateBadgeEl.setText('Paused');
+			r.stateActionBtn.setButtonText('Resume').setCta();
 		} else {
-			new ButtonComponent(actionsEl)
-				.setButtonText('Pause')
-				.onClick(() => {
-					void this.plugin.pauseSync().then(() => this.refreshSnapshot());
-				});
+			this.engineActionMode = 'pause';
+			r.stateBadgeEl.setText('Running');
+			r.stateActionBtn.setButtonText('Pause').removeCta();
 		}
 
 		// Full scan progress.
-		const scanCard = this.bodyEl.createDiv({ cls: 'vaultshare-card' });
-		scanCard.createEl('h5', { text: 'Full scan' });
 		const pct =
 			snap.fullScan.total > 0
 				? Math.min(100, Math.round((snap.fullScan.scanned / snap.fullScan.total) * 100))
 				: 0;
-		const progressEl = scanCard.createEl('progress');
-		progressEl.max = 100;
-		progressEl.value = snap.fullScan.active ? pct : 0;
+		r.scanProgressEl.value = snap.fullScan.active ? pct : 0;
 		const scanLabel = snap.fullScan.active
 			? `${snap.fullScan.scanned} / ${snap.fullScan.total} (${snap.fullScan.filesPerSec.toFixed(1)} files/s)`
 			: snap.fullScan.scanned > 0
 				? `Idle — last scan checked ${snap.fullScan.scanned} files (${snap.fullScan.filesPerSec.toFixed(1)} files/s)`
 				: 'Idle';
-		scanCard.createDiv({ cls: 'vaultshare-muted', text: scanLabel });
+		r.scanLabelEl.setText(scanLabel);
 
 		// Queues & latency.
-		const queueCard = this.bodyEl.createDiv({ cls: 'vaultshare-card' });
-		queueCard.createEl('h5', { text: 'Queues and latency' });
-		queueCard.createDiv({
-			text: `High: ${snap.queued.high} • Bulk: ${snap.queued.bulk} • In flight: ${snap.inFlight}`,
-		});
-		const latEl = queueCard.createDiv({
-			cls: 'vaultshare-muted',
-			text: `High-priority latency EWMA: ${snap.highPriLatencyMs.ewma.toFixed(1)} ms`,
-		});
-		latEl.setAttribute(
+		r.queueCountsEl.setText(
+			`High: ${snap.queued.high} • Bulk: ${snap.queued.bulk} • In flight: ${snap.inFlight}`,
+		);
+		r.latencyEl.setText(`High-priority latency EWMA: ${snap.highPriLatencyMs.ewma.toFixed(1)} ms`);
+		r.latencyEl.setAttribute(
 			'title',
 			`Last: ${snap.highPriLatencyMs.last.toFixed(1)} ms • Max: ${snap.highPriLatencyMs.max.toFixed(1)} ms`,
 		);
-		queueCard.createDiv({
-			cls: 'vaultshare-muted',
-			text: `Drive check interval: ${formatInterval(snap.pollIntervalMs)}`,
-		});
+		r.pollIntervalEl.setText(`Drive check interval: ${formatInterval(snap.pollIntervalMs)}`);
+
 		// Startup catch-up: local changes diff plus the first Drive changes drain,
 		// during which nothing else syncs.
 		const cu = snap.startupCatchUp;
-		queueCard.createDiv({
-			cls: 'vaultshare-muted',
-			text: cu.running
+		r.catchUpEl.setText(
+			cu.running
 				? 'Startup catch-up: running…'
 				: cu.maxMs === 0
 					? 'Startup catch-up: not run yet'
 					: `Startup catch-up: ${(cu.lastMs / 1000).toFixed(1)} s (longest ${(cu.maxMs / 1000).toFixed(1)} s)`,
-		});
+		);
 
 		// Conflicts.
-		const confCard = this.bodyEl.createDiv({ cls: 'vaultshare-card' });
-		confCard.createEl('h5', { text: 'Conflicts' });
-		const confRow = confCard.createDiv({ cls: 'vaultshare-row' });
-		confRow.createSpan({
-			text: `Markers: ${snap.conflicts.markers} • Versions: ${snap.conflicts.versions} • Missing: ${snap.conflicts.missing}`,
-		});
+		r.conflictsCountsEl.setText(
+			`Markers: ${snap.conflicts.markers} • Versions: ${snap.conflicts.versions} • Missing: ${snap.conflicts.missing}`,
+		);
 		if (snap.conflicts.total > 0) {
-			new ButtonComponent(confRow)
-				.setButtonText(`Reconcile (${snap.conflicts.total})`)
-				.setCta()
-				.onClick(() => {
-					void this.plugin.openReconcileView();
-				});
+			r.reconcileBtn.setButtonText(`Reconcile (${snap.conflicts.total})`);
+			r.reconcileBtn.buttonEl.removeClass('is-hidden');
+		} else {
+			r.reconcileBtn.buttonEl.addClass('is-hidden');
 		}
 
 		// Session resolution counters.
-		const resCard = this.bodyEl.createDiv({ cls: 'vaultshare-card' });
-		resCard.createEl('h5', { text: 'Session resolutions' });
-		const r = snap.sessionResolutions;
-		const grid = resCard.createDiv({ cls: 'vaultshare-metrics-grid' });
-		const pairs: Array<[string, number]> = [
-			['Merged', r.merged],
-			['Pushed', r.pushed],
-			['Pulled', r.pulled],
-			['Renamed', r.renamed],
-			['Trashed', r.trashed],
-			['Kept newer', r.keptNewer],
-			['Kept older', r.keptOlder],
-			['Kept local', r.keptLocal],
-			['Kept Drive', r.keptDrive],
-			['Manual flagged', r.manualFlagged],
-		];
-		for (const [label, count] of pairs) {
-			const cell = grid.createDiv({ cls: 'vaultshare-metric-cell' });
-			cell.createSpan({ cls: 'vaultshare-muted', text: label });
-			cell.createSpan({ text: String(count) });
+		for (const [, key] of SESSION_COUNTER_LABELS) {
+			r.metricCountEls.get(key)?.setText(String(snap.sessionResolutions[key]));
 		}
 	}
 }

@@ -146,12 +146,49 @@
 }
 
 .vaultshare-card {
+	background: var(--background-secondary);
 	border: 1px solid var(--background-modifier-border);
-	border-radius: 8px;
-	padding: 10px 12px;
+	border-radius: var(--radius-m, 8px);
+	padding: 12px 14px;
 	display: flex;
 	flex-direction: column;
-	gap: 6px;
+	gap: 8px;
+	font-family: var(--font-interface);
+}
+
+.vaultshare-status-view {
+	font-family: var(--font-interface);
+	font-size: var(--font-ui-medium);
+	color: var(--text-normal);
+}
+
+.vaultshare-status-title {
+	margin: 0;
+	font-size: var(--font-ui-large);
+	font-weight: var(--font-semibold);
+}
+
+.vaultshare-status-body {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}
+
+.vaultshare-status-body.is-hidden,
+.vaultshare-error.is-hidden,
+.vaultshare-status-view button.is-hidden {
+	display: none;
+}
+
+.vaultshare-card-heading {
+	font-size: var(--font-ui-medium);
+	font-weight: var(--font-semibold);
+	color: var(--text-normal);
+}
+
+.vaultshare-status-primary {
+	font-size: var(--font-ui-medium);
+	color: var(--text-normal);
 }
 
 .vaultshare-muted {

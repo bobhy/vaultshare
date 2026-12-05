@@ -1,6 +1,6 @@
 /**
- * Unit tests for `SyncStatusView` telemetry rendering, auto-refresh countdown,
- * error handling, and close cleanup.
+ * Unit tests for `SyncStatusView` telemetry rendering, dynamic in-place updates,
+ * card-scoped action buttons, error handling, and close cleanup.
  *
  * @packageDocumentation
  */
@@ -44,19 +44,22 @@ describe('SyncStatusView', () => {
 		vi.useRealTimers();
 	});
 
-	it('renders telemetry on open, counts down every second, and refreshes at 3s', async () => {
+	it('updates telemetry dynamically in place without a Refresh button and places actions inside cards', async () => {
 		const events = new Events();
-		const getStatusSnapshot = vi.fn(() => Promise.resolve(sampleSnapshot));
+		let snapshot = { ...sampleSnapshot };
+		const getStatusSnapshot = vi.fn(() => Promise.resolve(snapshot));
+		const startFullScan = vi.fn(() => Promise.resolve());
+		const flushPendingSync = vi.fn(() => Promise.resolve());
 		const plugin = {
 			getBridge: () => ({
 				on: (name: string, cb: (...data: unknown[]) => unknown) => events.on(name, cb),
 				getStatusSnapshot,
 			}),
-			startFullScan: vi.fn(() => Promise.resolve()),
-			flushPendingSync: vi.fn(() => Promise.resolve()),
+			startFullScan,
+			flushPendingSync,
 			pauseSync: vi.fn(() => Promise.resolve()),
 			resumeSync: vi.fn(() => Promise.resolve()),
-			startLogin: vi.fn(),
+			startGoogleLogin: vi.fn(),
 			openReconcileView: vi.fn(() => Promise.resolve()),
 		} as unknown as VaultSharePlugin;
 
@@ -65,17 +68,39 @@ describe('SyncStatusView', () => {
 
 		expect(getStatusSnapshot).toHaveBeenCalledTimes(1);
 		expect(view.contentEl.textContent).toContain('Sync status');
+		expect(view.contentEl.textContent).not.toContain('Refresh');
 
-		await vi.advanceTimersByTimeAsync(1000);
-		expect(view.contentEl.textContent).toContain('Refresh (2s)');
+		// Verify Scan now is inside Full scan card and Flush and sync now is inside Queues and latency card.
+		const cards = [...view.contentEl.querySelectorAll('.vaultshare-card')];
+		const scanCard = cards.find((c) => c.textContent?.includes('Full scan'));
+		const queueCard = cards.find((c) => c.textContent?.includes('Queues and latency'));
+		const scanBtn = scanCard?.querySelector<HTMLButtonElement>('button');
+		const flushBtn = queueCard?.querySelector<HTMLButtonElement>('button');
+		expect(scanBtn?.textContent).toBe('Scan now');
+		expect(flushBtn?.textContent).toBe('Flush and sync now');
 
+		// Dynamic refresh at 2s updates numbers in place without recreating button DOM nodes.
+		snapshot = {
+			...sampleSnapshot,
+			queued: { high: 4, bulk: 0 },
+			inFlight: 2,
+		};
 		await vi.advanceTimersByTimeAsync(2000);
 		expect(getStatusSnapshot).toHaveBeenCalledTimes(2);
+		expect(view.contentEl.textContent).toContain('High: 4 • Bulk: 0 • In flight: 2');
+		expect(scanCard?.querySelector('button')).toBe(scanBtn);
+
+		// Clicking card buttons triggers plugin actions.
+		scanBtn?.click();
+		flushBtn?.click();
+		await Promise.resolve();
+		expect(startFullScan).toHaveBeenCalledTimes(1);
+		expect(flushPendingSync).toHaveBeenCalledTimes(1);
 
 		await view.onClose();
 	});
 
-	it('renders an error card when getStatusSnapshot rejects', async () => {
+	it('renders an error message when getStatusSnapshot rejects', async () => {
 		const plugin = {
 			getBridge: () => ({
 				on: () => ({}),
@@ -85,7 +110,7 @@ describe('SyncStatusView', () => {
 
 		const view = new SyncStatusView({} as WorkspaceLeaf, plugin);
 		await view.onOpen();
-		expect(view.contentEl.textContent).toContain('bridge down');
+		expect(view.contentEl.textContent).toContain('Failed to load status: bridge down');
 		await view.onClose();
 	});
 });

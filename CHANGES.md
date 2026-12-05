@@ -12,12 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **Reorganized Settings page**: grouped settings into **Drive**, **Sync conflict handling**, **Timers**, **Logging**, and **Initial synchronization**; simplified conflict handling settings
+- **Reorganized Sync status page**: matched Settings typography and card styling, moved **Scan now** and **Flush and sync now** into the top right of the **Full scan** and **Queues and latency** cards.
 
 ### Fixed
 - **Clean plugin unload & reload**: disabling or reloading VaultShare no longer triggers uncaught `Go program has already exited` JavaScript errors from pending Wasm promises or idle runtime timers.
 
 ### Removed
 - **Sync pause/resume from settings page**: These controls can be found on the Sync Status page.
+- **Manual refresh in Sync Status page**: All content now dynamically updated.
 
 ## [2.0.1] - 2026-12-04
 

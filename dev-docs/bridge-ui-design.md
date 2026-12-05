@@ -111,10 +111,12 @@ numeric bounds `NormalizeSettings` enforces, used as the settings controls' min/
 ## 5. Workspace Views (`ItemView` in `src/ui/`)
 
 ### `SyncStatusView` (`src/ui/sync-status-view.ts`)
-- **Controls**: **Pause / Resume** button (or **Log in** CTA on `NeedsLogin`), **Scan Now** button, **Flush & Sync Now** button (cancels local
-  debounces, calls `flushHighPriority()`, displays `"Synced — safe to switch"` confirmation).
-- **Autorefresh**: Local `registerInterval` (≥ 1 s, e.g., 3 s default) drives a countdown label on the **Refresh** button and calls
-  `bridge.getStatusSnapshot()` while open; stops in `onClose()`.
+- **Layout**: Settings-matched typography (`--font-interface`, `--font-ui-medium`, `--font-ui-small`, `--background-secondary` cards), with
+  each action button placed at the top right of its card: **Pause / Resume / Log in** (Engine), **Scan now** (Full scan), **Flush and sync
+  now** (Queues and latency — cancels local debounces, calls `flushHighPriority()`, displays `"Synced — safe to switch"` confirmation), and
+  **Reconcile (N)** (Conflicts, when `total > 0`).
+- **Live updates**: Subscribes to `globalStatus` events and polls `bridge.getStatusSnapshot()` every 2 s via `registerInterval` (stops in
+  `onClose()`), updating values and progress in place without a **Refresh** button or DOM rebuilds.
 - **Displays**: Full Scan status + progress bar + `files/s`; High & Bulk queue counts + In-flight count; High-pri latency (`EWMA`, `Last`,
   `Max` tooltip); session resolution counters; conflict counts by kind (`Markers`, `Versions`, `Missing`).
 
