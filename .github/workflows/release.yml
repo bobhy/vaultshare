@@ -21,10 +21,27 @@ jobs:
                   node-version: 26
                   cache: 'npm'
 
-            - name: Build plugin
+            - name: Verify tag matches manifest.json
+              run: |
+                  tag="${GITHUB_REF#refs/tags/}"
+                  manifest_ver="$(node -p "JSON.parse(require('fs').readFileSync('manifest.json', 'utf8')).version")"
+                  if [ "$tag" != "$manifest_ver" ]; then
+                      echo "Error: git tag '$tag' does not match manifest.json version '$manifest_ver'" >&2
+                      exit 1
+                  fi
+
+            - name: Set up Go
+              uses: actions/setup-go@v6
+              with:
+                  go-version-file: go.mod
+
+            - name: Build and verify plugin
               run: |
                   npm ci
                   npm run build
+                  npm run test:go
+                  npm test
+                  npm run lint
 
             - name: Check for optional styles
               id: styles

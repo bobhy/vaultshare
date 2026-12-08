@@ -1,9 +1,12 @@
 # Changelog
 
-All notable changes to this project will be documented in this file.
+## [unreleased]
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+### Added
+- **github workflow Build and test**: Runs Go and Vitest tests in CI.
+
+### Changed
+- **release workflow**: validates version being released in `manifest.json` so release always matches plugin declared version.
 
 ## [2.1.0] - 2026-12-05
 
@@ -90,10 +93,13 @@ However, you must manually enable Obsidian to use Obsidian trash (in Settings ->
 ### Changed
 - Updated toolchain and `devDependencies` for Node 26 LTS, bumped `minAppVersion` to `1.13.0` for declarative settings, and updated `LICENSE` copyright with `obsidian-sample-plugin` attribution.
 
+## Format
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
 ## Installation
 
-(rethink coexistance.  Can't coexist in same local vault, can't share same drive folder as v1.  I doubt user could go back to v1 in local vault once v2 had been running for a while.
-Might need a point release in v1 to detect and avoid problems with v2.  Is all that worth the effort?
-Might be easier to do a flat one-time migration.)
 VaultShare 2.x is currently released with a distinct plugin name (`vaultshare`), so it can be installed alongside rather than over Vault Share 1.x (`vault-share`). 
 But this is not supported and does not work smoothly.  We recommend you disable or remove Vault Share V1.x before enabling VaultShare V2.x, and the latter checks for this before running.

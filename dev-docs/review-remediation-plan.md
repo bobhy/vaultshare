@@ -235,7 +235,7 @@ Items tagged `IR-*` come from the independent second-opinion review in `dev-docs
 
 ## Batch 5: Codegen, CI/Release Workflows, Config & Documentation (`go/cmd/gents/`, `.github/workflows/`, `dev-docs/`, `AGENTS.md`, `README.md`)
 
-- [ ] **B5.1 (`C13`, `H25`) Fix GitHub Actions workflows and `versions.json` (`.github/workflows/lint.yml`, `.github/workflows/release.yml`, `versions.json`):**
+- [x] **B5.1 (`C13`, `H25`) Fix GitHub Actions workflows and `versions.json` (`.github/workflows/lint.yml`, `.github/workflows/release.yml`, `versions.json`):** Done 2026-12-08: `versions.json` was already updated through `2.1.0`; both workflows now pin Go via `actions/setup-go@v6` (`go-version-file: go.mod`) and run `npm run test:go`, `npm test`, and `npm run lint`; `release.yml` fails early if the git tag does not match `manifest.json`'s `version`.
   - Add `actions/setup-go` (with Go 1.27 matching `go.mod`) and run `npm run test:go` + `npm test` in CI.
   - Update `versions.json` to include `"2.0.0": "1.13.0"`.
   - **Added (IR-M9):** pin Go with `actions/setup-go` `go-version-file: go.mod`, and make the release workflow fail when the tag doesn't equal `manifest.json`'s `version`.
