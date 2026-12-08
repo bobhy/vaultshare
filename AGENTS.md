@@ -15,13 +15,15 @@ in the design docs below.
 | :--- | :--- |
 | User-facing behavior and scenarios | `dev-docs/functional spec.md` |
 | Compact, agent-oriented subsystem specs | `dev-docs/*-design.md`; each names its scope and source directories in its first lines |
-| In-flight multi-step work | `dev-docs/*-plan.md` |
+| Open work and deferred items | `dev-docs/backlog.md` |
+| In-flight multi-step work | `dev-docs/*-plan.md` (temporary; move to `archived/` once active items are done or moved to `dev-docs/backlog.md`) |
+| Retired plans, reviews, and reference files | `archived/` |
 | Human-readable design detail | Package godoc under `go/` (`doc.go` / `// Package ...`) and module TSDoc in `src/` |
 | Go/Wasm ↔ Obsidian interop patterns | `.agents/rules/` (scoped) and `.agents/skills/` (on demand) |
 
 - **A new subsystem** gets its own `dev-docs/<name>-design.md`.
-- **If a `dev-docs/*-plan.md` covers your task**, follow its workflow and check items off as they
-  are verified.
+- **Keep `dev-docs/backlog.md` current**: whenever a change completes, supersedes, or defers an item (or adds a new `TODO`), update `dev-docs/backlog.md` in the same change—remove finished items instead of leaving stale entries behind.
+- **Retiring `dev-docs/*-plan.md`**: if a `dev-docs/*-plan.md` covers your task, follow its workflow and check items off as they are verified; once active work is finished or moved into `dev-docs/backlog.md`, move the plan file to `archived/` at the repository root.
 - **Keep this file stable**: don't add architecture, file trees, interface names or feature lists
   here. Put them in `dev-docs/` or in source docs.
 

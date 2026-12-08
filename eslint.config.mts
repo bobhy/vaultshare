@@ -4,6 +4,7 @@ import { globalIgnores, defineConfig } from 'eslint/config';
 
 export default defineConfig(
 	globalIgnores([
+		'archived',
 		'node_modules',
 		'build',
 		'dist',
