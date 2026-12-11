@@ -101,6 +101,7 @@ type coState struct {
 	// before push): until a full changes.list drain has been applied, nothing runs.
 	gateClosed bool
 	scanTimer  *time.Timer
+	heartbeat  *time.Ticker
 
 	// gateEnabled turns the drain gate on (Start with loops, or a test that opts
 	// in). While off, closing it does nothing: step-driven tests poll themselves.
@@ -225,10 +226,10 @@ func (c *coState) publish() {
 // run is the coordinator loop.
 func (c *coState) run() {
 	defer close(c.co.done)
-	heartbeat := time.NewTicker(statusHeartbeatPeriod)
-	defer heartbeat.Stop()
+	c.syncHeartbeat()
+	defer c.stopHeartbeat()
 	for {
-		var pollC, scanC, statusC <-chan time.Time
+		var pollC, scanC, statusC, heartbeatC <-chan time.Time
 		if c.sys.pollTimer != nil {
 			pollC = c.sys.pollTimer.C
 		}
@@ -238,11 +239,15 @@ func (c *coState) run() {
 		if c.scanTimer != nil {
 			scanC = c.scanTimer.C
 		}
+		if c.heartbeat != nil {
+			heartbeatC = c.heartbeat.C
+		}
 		select {
 		case <-c.co.quit:
 			if c.statusTimer != nil {
 				c.statusTimer.Stop()
 			}
+			c.stopHeartbeat()
 			c.stopScanTimer()
 			c.sys.stopTimer()
 			c.local.stopAllTimers()
@@ -261,13 +266,32 @@ func (c *coState) run() {
 		case <-statusC:
 			c.statusTimer = nil
 			c.emitStatus()
-		case <-heartbeat.C:
+		case <-heartbeatC:
 			if c.h.loopsActive {
 				c.sys.accountCheckDue = true
 				c.dispatchSystem()
 			}
 			c.emitStatus()
 		}
+	}
+}
+
+// syncHeartbeat ensures the 1-minute status/account-check heartbeat runs only
+// while the window is visible, so hidden sessions wake nothing in background.
+func (c *coState) syncHeartbeat() {
+	if c.hidden {
+		c.stopHeartbeat()
+		return
+	}
+	if c.heartbeat == nil {
+		c.heartbeat = time.NewTicker(statusHeartbeatPeriod)
+	}
+}
+
+func (c *coState) stopHeartbeat() {
+	if c.heartbeat != nil {
+		c.heartbeat.Stop()
+		c.heartbeat = nil
 	}
 }
 
@@ -362,9 +386,14 @@ func (c *coState) handle(m any) {
 		c.requestPoll()
 	case msgSetVisible:
 		c.hidden = !m.visible
+		c.syncHeartbeat()
 		c.armPollTimer()
 		if m.visible {
+			if c.h.loopsActive {
+				c.sys.accountCheckDue = true
+			}
 			c.requestPoll()
+			c.dispatchSystem()
 		}
 		m.reply <- ack{}
 	case msgActivity:
@@ -508,15 +537,19 @@ func (c *coState) openGate() {
 	c.dispatchSystem()
 }
 
-// requestAutoScan asks for an automatic Full Scan, now if the last one started
-// at least FullScanMinSpacingMin ago (across sessions too), otherwise when that
-// time comes. A scan the user asks for (msgRequestFullScan) doesn't wait.
+// autoScanRetrySpacing is the shortest gap between two automatic Full Scans
+// for an initialized vault across sessions; interrupted initial (!Initialized)
+// scans resume without waiting, and a manual Full Scan never waits.
+const autoScanRetrySpacing = 10 * time.Minute
+
+// requestAutoScan asks for an automatic Full Scan, now if the vault is not yet
+// initialized or the last scan started at least autoScanRetrySpacing ago
+// (across sessions too), otherwise when that time comes.
 func (c *coState) requestAutoScan() {
-	spacing := time.Duration(c.h.cfg.FullScanMinSpacingMin) * time.Minute
-	last := c.cache.FullScan().LastStartedAtMs
+	meta := c.cache.FullScan()
 	wait := time.Duration(0)
-	if last > 0 {
-		wait = spacing - c.now().Sub(time.UnixMilli(last))
+	if meta.Initialized && meta.LastStartedAtMs > 0 {
+		wait = autoScanRetrySpacing - c.now().Sub(time.UnixMilli(meta.LastStartedAtMs))
 	}
 	if wait <= 0 {
 		c.stopScanTimer()
@@ -778,12 +811,12 @@ const (
 	// cadence (or faster).
 	activityWindow = 5 * time.Minute
 	// fastPollInterval is the timer interval after a poll that found work;
-	// each poll that finds nothing doubles it, up to the cadence cap. It is
-	// above minPollSpacing.
+	// each poll that finds nothing doubles it, up to the cadence cap. It matches
+	// minPollSpacing.
 	fastPollInterval = 5 * time.Second
 	// minPollSpacing is the shortest gap between two triggered polls, so a burst
 	// of triggers costs one changes.list call.
-	minPollSpacing = 2 * time.Second
+	minPollSpacing = 5 * time.Second
 )
 
 // cadenceActive reports whether the user edited within activityWindow.

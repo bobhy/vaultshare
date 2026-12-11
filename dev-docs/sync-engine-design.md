@@ -172,13 +172,14 @@ type EventSink interface {
   - Start, login and **Resume sync** (the drain gate, §7).
   - Before a worker's first upload after an idle period.
 - **Cadence** (adaptive, rewrite plan P8.5): a poll that finds work (a page with paths to sync, or another client's stamp; never this
-  client's own echoes) brings the next timer poll `fastPollInterval` (5 s, above `minPollSpacing`) later; each poll that finds nothing
+  client's own echoes) brings the next timer poll `fastPollInterval` (5 s, matching `minPollSpacing`) later; each poll that finds nothing
   doubles the interval, up to a cap: the active cadence while the user edited within 5 minutes, the idle cadence otherwise and always
   while offline or held (the step is dropped once it reaches the idle cadence). The snapshot reports the current interval
   (`pollIntervalMs`). At 5 s, `changes.list` (100 quota units per call) uses under 0.4% of Drive's default per-user quota
-  (325,000 units a minute; developers.google.com/workspace/drive/api/guides/limits, read 2026-12-03); no timer polls while the window is hidden
-  (`SetVisible(false)`; `RequestPoll("visible")` covers the return). Triggered polls are at least 2 s apart. The 1-minute heartbeat
-  never resets the poll timer (remediation B2.1).
+  (325,000 units a minute; developers.google.com/workspace/drive/api/guides/limits, read 2026-12-03); no timer polls run while the window
+  is hidden (`SetVisible(false)`; `SetVisible(true, ...)` / `RequestPoll("visible")` covers the return). Triggered polls are at least 5 s
+  apart (`minPollSpacing`). The 1-minute heartbeat pauses while hidden (`SetVisible(false)`) and never resets the poll timer (remediation
+  B2.1).
 - Processes `ChangePage` entries:
   1. Check `foldersByID[change.FileID]` **before** inspecting `change.File` (permanently deleted folders with `removed: true` omit `file`).
      Update `folders` cache across all transitions: rename in place, move within sync root, move into sync root (walk subtree), move out of
@@ -229,8 +230,9 @@ type EventSink interface {
   Drive work (account check, sync root, first token) runs as the startup system job. **Every loop start is a session start** (`Start`,
   and the restart after a scope reset): the startup job, then a drain behind the closed gate; routine startups skip Full Scan once
   `meta["fullScan"].Initialized` is true (relying on the persisted `changeToken`, `StartupLocalDiff`, and `meta["retryPaths"]`), running
-  a Full Scan only when uninitialized, when `FullScanIntervalMin` has elapsed (still spaced by `FullScanMinSpacingMin` across sessions),
-  when a change token is rejected, or on manual **Scan now**. A **Scan now** from the
+  a Full Scan only when uninitialized, when `FullScanIntervalMin` has elapsed (for initialized vaults, still spaced by internal 10-minute
+  retry spacing `autoScanRetrySpacing` across sessions; `!Initialized` resumes without waiting), when a change token is rejected, or on
+  manual **Scan now**. A **Scan now** from the
   user doesn't wait. The duration of the startup catch-up (local diff plus first drain) is on the Sync status page
   (`SyncStatusSnapshot.StartupCatchUp`). `ReturnToForeground(ctx, longAbsence)` re-runs `StartupLocalDiff` and closes the drain gate
   before polling when returning after a long absence. The only thing that ever holds the user is the open-file lock, and only for one
@@ -323,8 +325,8 @@ One goroutine, the **coordinator**, owns all scheduling state; workers do the I/
 - **`FlushHighPriority(ctx)` & `FlushPath(ctx, relPath)`**: Both first drain the `eventCh` FIFO barrier so any preceding
   `vault.on('modify')` reaches the coordinator before flushing timers. `FlushHighPriority` cancels/fires all active local debounce
   timers immediately and blocks until `PriorityHigh` queue and in-flight High tasks drain to 0 (called on `visibilitychange` hide and
-  desktop `blur`). `FlushPath` fires/drains only `relPath`'s active debounce (if any) and blocks until `relPath` is neither queued nor in
-  flight (called when leaving a file via `active-leaf-change` or closing the active tab).
+  desktop `blur`). `FlushPath` cancels/fires `relPath`'s active debounce (if any) and enqueues `relPath` immediately at `PriorityHigh`
+  without blocking for upload completion (called when leaving a file via `active-leaf-change` or closing the active tab).
 
 ## 4. Self-Contained Task Execution & Resolution Pipeline
 
@@ -414,9 +416,10 @@ and which wait for the user is decided per entry in §8; the rules below are the
 
 ## 5. Full Scan Walker
 
-- **Triggers**: initial uninitialized vaults (`!Initialized`), the periodic audit timer (`FullScanIntervalMin`, respecting
-  `FullScanMinSpacingMin` across sessions), rejected `changes.list` tokens, and the manual `Full Scan` command. Routine initialized
-  startups skip Full Scan and rely on `changes.list` + `StartupLocalDiff` + persisted `meta["retryPaths"]`.
+- **Triggers**: initial uninitialized vaults (`!Initialized`, resuming immediately without retry spacing), the periodic audit timer
+  (`FullScanIntervalMin`, spaced by internal 10-minute `autoScanRetrySpacing` across sessions), rejected `changes.list` tokens, and the
+  manual `Full Scan` command. Routine initialized startups skip Full Scan and rely on `changes.list` + `StartupLocalDiff` + persisted
+  `meta["retryPaths"]`.
 - **Pause coupling**: checks the holds before each folder; when sync is paused (or otherwise held) the scan stops, keeping its cycle
   position, and the next scan continues the cycle (zero Drive API calls while paused). (Earlier wording said it parked on a resume
   signal; the code returns, and the round-robin cursor makes that equivalent.)
@@ -473,8 +476,9 @@ and which wait for the user is decided per entry in §8; the rules below are the
   `PriorityInteractive` preempts `PriorityHigh`, active file first; **everything** (except the startup system job) waits while the drain
   gate is closed; `pendingRemote` is filled per page and by Full Scan, and cleared on a task's success; `start` returns before the
   first `changes.list` call; the poll cadence on a virtual clock; a failing path doesn't hold back the token and is persisted in
-  `meta["retryPaths"]` before the token commits; periodic Full Scan respects `FullScanMinSpacingMin` (`fullscan_test.go`) without
-  running on initialized routine startups; `FlushPath` drains only the target path across the `eventCh` barrier and
+  `meta["retryPaths"]` before the token commits; periodic Full Scan respects internal `autoScanRetrySpacing` while `!Initialized` resumes
+  without waiting (`fullscan_test.go`) without running on initialized routine startups; 1-minute heartbeat pauses while hidden and catches
+  up on `SetVisible(true)` (`cadence_test.go`); `FlushPath` drains the `eventCh` barrier and enqueues only the target path and
   `ReturnToForeground(ctx, true)` closes the gate + runs `StartupLocalDiff` (`loops_test.go`); review-round regressions (`review4b_test.go`).
 - N-version resolution: duplicate Drive files folded by `Merge`, skipped by `Keep Drive` to fall through to `Manual resolution`.
 - Modify-vs-delete and missing-without-trash → `Conflict{Kind: "missing"}`; a Drive `404` flags `missing`, never a local trash; a path

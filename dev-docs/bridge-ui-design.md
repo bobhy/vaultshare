@@ -19,10 +19,10 @@ Note: `manifest.json` has `minAppVersion: "1.13.0"` and `isDesktopOnly: false` (
      desktop (`!Platform.isMobile`) `window` `blur` / `focus` (`src/sync-triggers.ts`):
      - On `hidden`: record `hiddenAt = Date.now()`, call `bridge.setVisible(false)` first (never after the flush, so a newer visible
        state is never overwritten), then save dirty open editors (`saveOpenEditors`) before calling `bridge.flushHighPriority()`.
-     - On `visible`: compute `longAbsence = hiddenAt > 0 && Date.now() - hiddenAt >= 60_000`, reset `hiddenAt`, and call
+     - On `visible`: compute `longAbsence = hiddenAt > 0 && Date.now() - hiddenAt >= 300_000` (5 min), reset `hiddenAt`, and call
        `bridge.setVisible(true, longAbsence)`. Right after `bridge.start`, call `reportVisibility` once because the engine assumes
        visible and a hide during startup reached no engine.
-     - On desktop `blur`: start a 1,500 ms settle timer that calls `saveOpenEditors` + `bridge.flushHighPriority()`, cancelled if `focus`,
+     - On desktop `blur`: start a 10 s settle timer that calls `saveOpenEditors` + `bridge.flushHighPriority()`, cancelled if `focus`,
        `visible`, or unload occurs first.
      - When leaving a file (`workspace.on('active-leaf-change')`, or when `layout-change` sees the previous active file is no longer
        shown): save dirty editors for that file (`saveFileEditors`) and call `bridge.flushPath(leftPath)`.
@@ -50,7 +50,7 @@ Runtime validators in `src/wasm/validators.ts` narrow parsed JSON without `any`.
 | `logout` | `{}` → `GlobalStatusEvent` | Clears local SecretStorage secret (no Google `/revoke`), enters `NeedsLogin`. |
 | `onVaultEvent` | `VaultEventPayload` → `{}` | `kind`: `"open"\|"create"\|"modify"\|"delete"\|"rename"`. |
 | `flushHighPriority` | `{}` → `{drained: bool, driveCheck: ""}` | Drains the `eventCh` barrier, cancels local debounces, and waits for High-pri queue + in-flight High. Used on hide and desktop blur (after TS saves open editors). |
-| `flushPath` | `{path}` → `{}` | Drains the `eventCh` barrier, fires `path`'s active local debounce (if any), and waits until `path` is idle (not queued or in flight). Used when leaving a file (`active-leaf-change` / closing the active tab). |
+| `flushPath` | `{path}` → `{}` | Drains the `eventCh` barrier and cancels/enqueues `path`'s active local debounce (if any) at `PriorityHigh` without waiting for upload completion. Used when leaving a file (`active-leaf-change` / closing the active tab). |
 | `flushAndPoll` | `{}` → `{drained: bool, driveCheck: string}` | **Flush pending sync** (command, pending-work indicator, Sync status page; `src/ui/flush-pending.ts`): like `flushHighPriority`, but first asks for a `changes.list` poll and waits for that poll to finish, so what it found is drained too. The poll goes ahead of a due Full Scan; if a scan is already running it isn't waited for (`driveCheck: "deferred"`, the poll runs after the scan) and only local work is flushed. `driveCheck` is `DRIVE_CHECK.done`, `failed` (Drive unreachable) or `deferred` (generated from Go's `settings.DriveCheck*`). TS saves open editors first; when the engine isn't running, paused or signed out it only shows a notice saying why; otherwise one notice for a failed check, undrained work or a deferred check, none on success. Go: `Engine.FlushAndPoll`. |
 | `setVisible` | `{visible, longAbsence?}` → `{}` | Window visibility: while hidden no timer polls run; `true` calls `ReturnToForeground(ctx, longAbsence)` (polls immediately, and when `longAbsence` is true, also runs `StartupLocalDiff` and closes the drain gate). Go: `Engine.SetVisible` / `Engine.ReturnToForeground`. |
 | `requestPoll` | `{reason}` → `{}` | `reason`: `"visible"\|"online"\|"focus"`. Asks the coordinator for a `changes.list` poll and returns at once; Go coalesces bursts and ignores it while paused or `NeedsLogin`. `"visible"` also restarts the poll timer, which stops while hidden. |
@@ -159,16 +159,14 @@ Path A (`minAppVersion: "1.13.0"`): implement `getSettingDefinitions()` only (no
   - **Merge text files** toggle: controls `'merge'` first in `syncResolution` and keeps `disableTextMerge` in sync.
   - **Non-text conflict handling** dropdown: `None (manual only)`, `Keep newest`, `Keep oldest`, `Keep local`, or `Keep Drive` (single fallback rule in `syncResolution` before `'manual'`, used for non-text files or when text merge is disabled).
   - **Manual resolution** read-only row (`Always enabled` badge) reminding the user unresolved conflicts always go to **Reconcile conflicts**.
-- **Timers**: `localDebounceMs`, `localMaxWaitMs`, `openLockTimeoutMs`, `quitFlushTimeoutMs`, `drivePollActiveMs`, `drivePollIdleMs`, `fullScanMinSpacingMin`, `fullScanIntervalMin`. Bounds come from `SETTINGS_LIMITS`. Declarative definitions only: `minAppVersion` is 1.13.0, so there is no `display()` fallback.
+- **Timers**: `localDebounceMs` (default 30000), `localMaxWaitMs` (default 300000), `openLockTimeoutMs`, `quitFlushTimeoutMs`, `drivePollActiveMs` (default 60000), `drivePollIdleMs` (default 600000), `fullScanIntervalMin`. Bounds come from `SETTINGS_LIMITS`. Declarative definitions only: `minAppVersion` is 1.13.0, so there is no `display()` fallback.
   - `openLockTimeoutMs` (**Open file wait limit**; default 5000, `0` = never make the user wait, max 60000): the
     longest the **Synchronizing...** overlay holds a newly opened file while a known Drive change is fetched.
   - `quitFlushTimeoutMs` (**Quit flush timeout**; default 5000, `0` = skip flushing on quit, max 60000): max time `workspace.on('quit', tasks)`
     waits to save open editors, poll `changes.list`, and flush high-priority work (`flushAndPoll(timeoutMs)`). In `finally`, captures the
     last 5 s of `LogEntry` records (plus any timeout/error entry) into vault `localStorage` (`vaultshare:prevQuitLogs`); on the next
     `start()`, the engine replays them into the fresh log, writes `Welcome to VaultShare v<version>`, and continues initializing.
-  - `fullScanMinSpacingMin` (**Minimum time between full scans**; default 10 minutes, capped at
-    `fullScanIntervalMin`, and the control's `validate` rejects a larger value): automatic Full Scans start at least this far apart,
-    across sessions too; **Scan now** isn't held back.
+  - Automatic Full Scans keep an internal 10-minute spacing across sessions when retrying an overdue periodic scan (skipped when `!Initialized`; **Scan now** isn't held back).
   - No other new setting: `drivePollActiveMs` caps the timer interval while the user is editing and `drivePollIdleMs` otherwise;
     polls that find other devices' changes speed the timer up to a fixed 5 s, and empty ones slow it again (sync-engine-design.md §2,
     Cadence). Event-triggered polls and the fast interval are not configurable.

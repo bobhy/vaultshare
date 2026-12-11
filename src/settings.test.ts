@@ -21,7 +21,6 @@ import {
 	buildSyncResolution,
 	DEFAULT_SETTINGS,
 	type FallbackResolutionOption,
-	fullScanSpacingError,
 	normalizeSyncResolutionRules,
 	type PluginSettings,
 	readConflictHandling,
@@ -215,21 +214,6 @@ function makeSettingTabFixture(options?: {
 	};
 }
 
-describe('fullScanSpacingError', () => {
-	it.each([
-		{ name: 'below the interval', spacing: 10, interval: 60, rejected: false },
-		{ name: 'equal to the interval', spacing: 60, interval: 60, rejected: false },
-		{ name: 'above the interval', spacing: 120, interval: 60, rejected: true },
-	])('$name', ({ spacing, interval, rejected }) => {
-		const error = fullScanSpacingError(spacing, interval);
-		if (rejected) {
-			expect(error).toMatch(/60 minutes/);
-		} else {
-			expect(error).toBeUndefined();
-		}
-	});
-});
-
 describe('normalizeSyncResolutionRules', () => {
 	it.each([
 		{
@@ -328,18 +312,8 @@ describe('VaultShareSettingTab', () => {
 			'quitFlushTimeoutMs',
 			'drivePollActiveMs',
 			'drivePollIdleMs',
-			'fullScanMinSpacingMin',
 			'fullScanIntervalMin',
 		]);
-
-		const spacingItem = timers?.items?.find(
-			(i) => 'control' in i && i.control?.key === 'fullScanMinSpacingMin',
-		);
-		expect(spacingItem && 'control' in spacingItem).toBe(true);
-		if (spacingItem && 'control' in spacingItem && spacingItem.control?.type === 'number') {
-			expect(spacingItem.control.validate?.(30)).toBeUndefined();
-			expect(spacingItem.control.validate?.(45)).toMatch(/30 minutes/);
-		}
 	});
 
 	it('updates Google Drive auth button on live globalStatus events and detaches on hide()', async () => {
