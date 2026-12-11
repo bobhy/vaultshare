@@ -2,7 +2,7 @@
 
 ## [unreleased]
 
-A big chunk of this release iinvolved reworking sync triggering to reduce network overhead while retaining good sync fidelity for (what I deem) common usage scenarios.
+A big chunk of this release involved reworking sync triggering to reduce network overhead while retaining good sync fidelity for (what I deem) common usage scenarios.
 1. most of the time, only one client is active at a time, so there's no need for a second client to frantically check for changes when a first client is editing a file.  
 It's enough for the second client to be sure to sync up when it becomes active (meaning opens or gains focus, etc).  
 The downside is we don't support low-latency collaboration on the same file among multiple active clients.  If you want that, use Google Docs!
