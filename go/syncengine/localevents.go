@@ -94,11 +94,33 @@ func (e *Engine) eventRouterLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case req := <-e.eventCh:
-			err := e.processVaultEventOrdered(req.ctx, req.ev)
+			var err error
+			if req.ev.Kind != "" {
+				err = e.processVaultEventOrdered(req.ctx, req.ev)
+			}
 			if req.done != nil {
 				req.done <- err
 			}
 		}
+	}
+}
+
+// drainVaultEvents waits until all vault events already queued on eventCh have
+// been processed so any debounce timers they scheduled are visible to a flush.
+func (e *Engine) drainVaultEvents(ctx context.Context) {
+	done := make(chan error, 1)
+	req := vaultEventReq{ctx: ctx, done: done}
+	select {
+	case e.eventCh <- req:
+	case <-ctx.Done():
+		return
+	case <-e.co.done:
+		return
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+	case <-e.co.done:
 	}
 }
 
@@ -113,9 +135,7 @@ func (e *Engine) processVaultEventOrdered(ctx context.Context, ev settings.Vault
 		if ev.IsFolder {
 			return nil
 		}
-		e.cancelDebounce(relPath)
-		e.enqueue(relPath, PriorityInteractive, "open", 0)
-		// Fresh on focus: the user is about to edit; look for changes now.
+		// Fresh on focus: look for changes via changes.list without enqueuing a blind file task.
 		e.noteActivity(activityLocal)
 		e.send(msgRequestPoll{})
 		return nil

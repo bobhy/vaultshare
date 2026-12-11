@@ -7,13 +7,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LogEntry } from './settings.generated';
 import {
+	DESKTOP_BLUR_FLUSH_DELAY_MS,
+	LONG_ABSENCE_MS,
 	PREV_QUIT_LOGS_KEY,
 	registerSyncTriggers,
 	reportVisibility,
 	type SyncTriggerTarget,
 	takePreviousQuitLogs,
 } from './sync-triggers';
-import { makeFakePlugin, makeTextFileView } from './test-helpers';
+import { makeFakePlugin, makeTextFileView, setPlatformMode } from './test-helpers';
 
 function fakeEngine(): { engine: SyncTriggerTarget; calls: string[] } {
 	const calls: string[] = [];
@@ -22,12 +24,16 @@ function fakeEngine(): { engine: SyncTriggerTarget; calls: string[] } {
 			calls.push('flush');
 			return Promise.resolve();
 		},
+		flushPath: (path) => {
+			calls.push(`flushPath(${path})`);
+			return Promise.resolve();
+		},
 		flushAndPoll: (timeoutMs) => {
 			calls.push(`flushAndPoll(${timeoutMs ?? ''})`);
 			return Promise.resolve();
 		},
-		setVisible: (visible) => {
-			calls.push(`setVisible(${String(visible)})`);
+		setVisible: (visible, longAbsence) => {
+			calls.push(`setVisible(${String(visible)}${longAbsence ? ',long' : ''})`);
 			return Promise.resolve();
 		},
 		requestPoll: (reason) => {
@@ -41,16 +47,20 @@ function fakeEngine(): { engine: SyncTriggerTarget; calls: string[] } {
 describe('registerSyncTriggers', () => {
 	const doc = { visibilityState: 'visible' };
 	beforeEach(() => {
+		vi.useFakeTimers();
+		setPlatformMode('desktop');
 		vi.stubGlobal('activeDocument', doc);
 		vi.stubGlobal('activeWindow', {});
 	});
 	afterEach(() => {
+		vi.useRealTimers();
+		setPlatformMode('desktop');
 		vi.unstubAllGlobals();
 	});
 
 	it.each([
 		{ name: 'window hidden', event: 'visibilitychange', state: 'hidden', want: ['setVisible(false)', 'flush'] },
-		{ name: 'window shown', event: 'visibilitychange', state: 'visible', want: ['requestPoll(visible)'] },
+		{ name: 'window shown', event: 'visibilitychange', state: 'visible', want: ['setVisible(true)'] },
 		{ name: 'back online', event: 'online', state: 'visible', want: ['requestPoll(online)'] },
 		{ name: 'active editor changed', event: 'active-leaf-change', state: 'visible', want: ['requestPoll(focus)'] },
 	])('$name', async ({ event, state, want }) => {
@@ -60,6 +70,108 @@ describe('registerSyncTriggers', () => {
 		doc.visibilityState = state;
 		await fire(event);
 		expect(calls).toEqual(want);
+	});
+
+	it('saves open editors before flushHighPriority when window is hidden', async () => {
+		const order: string[] = [];
+		const save = vi.fn(() => {
+			order.push('save');
+			return Promise.resolve();
+		});
+		const { plugin, fire } = makeFakePlugin([makeTextFileView({ path: 'a.md', save })]);
+		const { engine } = fakeEngine();
+		engine.setVisible = (v) => {
+			order.push(`setVisible(${String(v)})`);
+			return Promise.resolve();
+		};
+		engine.flushHighPriority = () => {
+			order.push('flush');
+			return Promise.resolve();
+		};
+		registerSyncTriggers(plugin, () => engine);
+		doc.visibilityState = 'hidden';
+		await fire('visibilitychange');
+		expect(order).toEqual(['setVisible(false)', 'save', 'flush']);
+	});
+
+	it('reports longAbsence=true when returning after >= LONG_ABSENCE_MS', async () => {
+		const { plugin, fire } = makeFakePlugin();
+		const { engine, calls } = fakeEngine();
+		registerSyncTriggers(plugin, () => engine);
+
+		doc.visibilityState = 'hidden';
+		await fire('visibilitychange');
+		vi.advanceTimersByTime(LONG_ABSENCE_MS);
+		doc.visibilityState = 'visible';
+		await fire('visibilitychange');
+
+		expect(calls).toEqual(['setVisible(false)', 'flush', 'setVisible(true,long)']);
+	});
+
+	it('flushes only the left file on active-leaf-change and on closing the active tab', async () => {
+		let active: string | null = 'a.md';
+		const saveA = vi.fn(() => Promise.resolve());
+		const saveB = vi.fn(() => Promise.resolve());
+		const views = [
+			makeTextFileView({ path: 'a.md', save: saveA }),
+			makeTextFileView({ path: 'b.md', save: saveB }),
+		];
+		const { plugin, fire } = makeFakePlugin(views, () => active);
+		const { engine, calls } = fakeEngine();
+		registerSyncTriggers(plugin, () => engine);
+
+		// Switch from a.md to b.md -> saves & flushes a.md, polls focus.
+		active = 'b.md';
+		await fire('active-leaf-change');
+		expect(saveA).toHaveBeenCalledTimes(1);
+		expect(saveB).not.toHaveBeenCalled();
+		expect(calls).toEqual(['requestPoll(focus)', 'flushPath(a.md)']);
+
+		// Close b.md tab -> layout-change flushes b.md.
+		calls.length = 0;
+		views.splice(1, 1);
+		active = 'a.md';
+		await fire('layout-change');
+		expect(saveB).not.toHaveBeenCalled();
+		expect(calls).toEqual(['flushPath(b.md)']);
+	});
+
+	it('desktop blur flushes after settle delay unless focus returns quickly, and focus after long absence triggers longAbsence', async () => {
+		const save = vi.fn(() => Promise.resolve());
+		const { plugin, fire } = makeFakePlugin([makeTextFileView({ path: 'a.md', save })]);
+		const { engine, calls } = fakeEngine();
+		registerSyncTriggers(plugin, () => engine);
+
+		// Brief blur (< delay): cancelled on focus.
+		await fire('blur');
+		vi.advanceTimersByTime(DESKTOP_BLUR_FLUSH_DELAY_MS - 100);
+		await fire('focus');
+		vi.advanceTimersByTime(500);
+		expect(save).not.toHaveBeenCalled();
+		expect(calls).toEqual(['requestPoll(focus)']);
+
+		// Sustained blur (>= LONG_ABSENCE_MS): flushes after delay, focus triggers longAbsence return.
+		calls.length = 0;
+		await fire('blur');
+		await vi.advanceTimersByTimeAsync(DESKTOP_BLUR_FLUSH_DELAY_MS);
+		expect(save).toHaveBeenCalledTimes(1);
+		expect(calls).toEqual(['flush']);
+
+		vi.advanceTimersByTime(LONG_ABSENCE_MS);
+		await fire('focus');
+		expect(calls).toEqual(['flush', 'setVisible(true,long)']);
+	});
+
+	it('mobile skips desktop blur and focus listeners', async () => {
+		setPlatformMode('mobile');
+		const { plugin, fire } = makeFakePlugin();
+		const { engine, calls } = fakeEngine();
+		registerSyncTriggers(plugin, () => engine);
+
+		await fire('blur');
+		await vi.advanceTimersByTimeAsync(DESKTOP_BLUR_FLUSH_DELAY_MS + 100);
+		await fire('focus');
+		expect(calls).toEqual([]);
 	});
 
 	it('reports hidden even when the flush fails', async () => {
@@ -81,7 +193,7 @@ describe('registerSyncTriggers', () => {
 		{
 			name: 'visible',
 			state: 'visible',
-			wantAfterStart: ['requestPoll(visible)', 'requestPoll(online)', 'requestPoll(focus)'],
+			wantAfterStart: ['setVisible(true)', 'requestPoll(online)', 'requestPoll(focus)'],
 		},
 	])('does nothing while not running, and reaches engine once started ($name)', async ({ state, wantAfterStart }) => {
 		const { plugin, fire } = makeFakePlugin();

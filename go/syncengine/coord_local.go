@@ -173,6 +173,10 @@ type (
 		path string
 		gen  uint64
 	}
+	msgFlushPath struct {
+		path  string
+		reply chan bool
+	}
 	msgFlushDebounces      struct{ reply chan int }
 	msgFlushPendingDeletes struct{ reply chan int }
 	msgRecordPendingCreate struct {
@@ -287,6 +291,17 @@ func (c *coState) handleLocal(m any) bool {
 			c.queue.Enqueue(m.path, PriorityHigh, ent.source, c.now(), 0)
 			c.dispatch()
 		}
+	case msgFlushPath:
+		ent, ok := l.debounces[m.path]
+		if !ok {
+			m.reply <- false
+			break
+		}
+		ent.timer.Stop()
+		delete(l.debounces, m.path)
+		c.queue.Enqueue(m.path, PriorityHigh, "flush-path", c.now(), 0)
+		c.dispatch()
+		m.reply <- true
 	case msgFlushDebounces:
 		n := 0
 		for p, ent := range l.debounces {

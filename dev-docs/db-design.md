@@ -145,6 +145,7 @@ type FolderRecord struct {
 | `"clientId"` | `ClientIDMeta` | `ID string` — per-vault UUID (version 4), created by the engine at `Start` when none is stored. Also this client's identity in Drive stamps (`vsw`, `vst`), so it is created once and kept by `ResetSyncScope`: replacing it makes this client stop recognizing its own earlier uploads (they read as another client's, which is safe but skips the lost-write check for them). `ClearAll` may replace it, because it also drops every baseline. |
 | `"fullScan"` | `FullScanMeta` | `Initialized bool`, `LastStartedAtMs`, `LastCompletedAtMs`, `NextFolderID` (where the round-robin cycle over Drive folder IDs resumes; optional, so `DB_VERSION` stays 1) |
 | `"driveAccount"` | `DriveAccountMeta` | `PermissionID string` — Google account the sync state belongs to; a login with another account resets the sync scope. `CheckPending bool` — set before a new login's token is saved, cleared once its account is confirmed; while set, sync stays blocked, even across restarts. Kept by both `ResetSyncScope` and `ClearAll` (in the same write), since the token outlives them; see `syncstate.ResetSyncScopeMetaKeys` / `ClearAllMetaKeys` |
+| `"retryPaths"` | `RetryPathsMeta` | `Paths []string` — failed sync paths persisted **before** `meta["changeToken"]` advances so a restart re-queues them via `Start()`; cleared on `ResetSyncScope` and `ClearAll` |
 
 - **`syncRootFolder` change handling**: When `settings.syncRootFolder` differs from `meta["syncRoot"].RootFolderName`, confirm with the user,
   clear `files`, `folders`, and `changeToken` (preserving `clientId`, `engineState`, and `driveAccount`), resolve/create the new `RootFolderID`, capture a fresh
@@ -152,9 +153,10 @@ type FolderRecord struct {
 
 ## 4. Crash-Safety & Recovery Invariants (No `pending_tasks` Store)
 
-1. **Drive `changes.list` batching**: Capture `GetStartPageToken()` **before** startup Full Scan starts. Track each poll batch via a
-   `pendingBatchPaths` set; persist `meta["changeToken"]` once non-errored batch paths finish (errored/offline paths move to retry rather than
-   starving future polls). If killed mid-batch, next startup replays that delta idempotently.
+1. **Drive `changes.list` batching**: Capture `GetStartPageToken()` **before** the initial Full Scan starts. Track each poll batch via a
+   `pendingBatchPaths` set; persist `meta["retryPaths"]` (when changed) **before** advancing `meta["changeToken"]` once non-errored batch
+   paths finish (errored/offline paths move to retry rather than starving future polls, and survive restarts via `Start()`). If killed
+   mid-batch, next startup replays that delta idempotently.
 2. **Local edits on startup**: Immediately after `LoadAll(ctx)`, diff Obsidian's in-memory `vault.getFiles()` (`stat.mtime` + `stat.size`, zero file
    content reads) against `filesByPath` and enqueue changed/created/deleted local files at High priority (also catches edits made while closed).
 3. **Crash between an upload and its baseline write**: Drive holds a head stamped with this client's ID that the DB does
@@ -166,7 +168,7 @@ type FolderRecord struct {
    the baseline next advances. A rebuild would cost more than it saves: it drops every merge base and every record of an offline
    deletion.
    - If `clientId` is ever replaced, older baselines stop matching it and so stop counting as authored here, with no cleanup step.
-5. **Startup Full Scan**: Runs once per start, continuing the round-robin cycle over Drive folder IDs from `NextFolderID`, to audit Drive duplicates and recover any unseen remote shifts.
+5. **Periodic & Initial Full Scan**: Runs when `!Initialized` or when `FullScanIntervalMin` has elapsed (respecting `FullScanMinSpacingMin` across sessions), continuing the round-robin cycle over Drive folder IDs from `NextFolderID`, to audit Drive duplicates and recover any unseen remote shifts. Initialized routine startups skip Full Scan and rely on the persisted `changeToken`, `StartupLocalDiff`, and `meta["retryPaths"]`.
 
 ## 5. `syncstate.Store` Interface & Transactions
 
@@ -209,4 +211,4 @@ Run a shared behavioral test suite against `MemoryStore` + `Cache` covering:
 - `LastSynced.Write` round-trips, survives `MigrateFilePath`, and is `nil` for a record stored without it;
   `AuthoredBy` is true only for a stamp naming the given client (false for `nil` and for another client); `clientId` is unchanged by
   `ResetSyncScope`; `Write` / `Trash` on `DriveVersionState` round-trip.
-- Meta persistence round-trip for all 6 keys (`syncRoot`, `changeToken`, `engineState`, `clientId`, `fullScan`, `driveAccount`).
+- Meta persistence round-trip, `ResetSyncScope`, and `ClearAll` for all 7 keys (`syncRoot`, `changeToken`, `engineState`, `clientId`, `fullScan`, `driveAccount`, `retryPaths`).

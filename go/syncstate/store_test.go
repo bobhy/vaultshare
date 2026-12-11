@@ -144,6 +144,7 @@ func TestCacheMetaRoundTripAndResetSyncScope(t *testing.T) {
 		cache.PutSyncRoot(ctx, SyncRootMeta{RootFolderID: "r1", RootFolderName: "VaultA"}),
 		cache.PutChangeToken(ctx, ChangeTokenMeta{StartPageToken: "tok-99", UpdatedAtMs: 1234}),
 		cache.PutFullScan(ctx, FullScanMeta{Initialized: true, LastStartedAtMs: 100, LastCompletedAtMs: 200}),
+		cache.PutRetryPaths(ctx, []string{"b.md", "a.md", "b.md", ""}),
 		cache.PutDriveAccount(ctx, DriveAccountMeta{PermissionID: "perm-1"}),
 		cache.PutFile(ctx, FileRecord{Path: "a.md", Conflict: &ConflictState{Kind: ConflictMarkers}}),
 		cache.PutFolders(ctx, []FolderRecord{{DriveFolderID: "d1", ParentID: "r1", Name: "Sub", Path: "Sub"}}),
@@ -161,6 +162,9 @@ func TestCacheMetaRoundTripAndResetSyncScope(t *testing.T) {
 	if reloaded.ChangeToken().StartPageToken != "tok-99" || !reloaded.FullScan().Initialized {
 		t.Fatalf("token/fullscan mismatch: %+v %+v", reloaded.ChangeToken(), reloaded.FullScan())
 	}
+	if got, want := reloaded.RetryPaths(), []string{"a.md", "b.md"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("retryPaths = %v, want %v", got, want)
+	}
 	if reloaded.DriveAccount().PermissionID != "perm-1" {
 		t.Fatalf("driveAccount mismatch: %+v", reloaded.DriveAccount())
 	}
@@ -175,8 +179,8 @@ func TestCacheMetaRoundTripAndResetSyncScope(t *testing.T) {
 	if len(reloaded.ListFiles()) != 0 || len(reloaded.ListFolders()) != 0 {
 		t.Fatal("files/folders not cleared by ResetSyncScope")
 	}
-	if reloaded.ChangeToken().StartPageToken != "" || reloaded.SyncRoot().RootFolderID != "" || reloaded.FullScan().Initialized {
-		t.Fatal("syncRoot/changeToken/fullScan not cleared by ResetSyncScope")
+	if reloaded.ChangeToken().StartPageToken != "" || reloaded.SyncRoot().RootFolderID != "" || reloaded.FullScan().Initialized || len(reloaded.RetryPaths()) != 0 {
+		t.Fatal("syncRoot/changeToken/fullScan/retryPaths not cleared by ResetSyncScope")
 	}
 	if reloaded.ClientID().ID != "client-uuid" || !reloaded.EngineState().Paused {
 		t.Fatal("clientId or engineState lost during ResetSyncScope")
@@ -230,6 +234,7 @@ func TestClearAllKeepsDriveAccount(t *testing.T) {
 	for _, err := range []error{
 		cache.PutDriveAccount(ctx, DriveAccountMeta{PermissionID: "perm-1", CheckPending: true}),
 		cache.PutClientID(ctx, ClientIDMeta{ID: "client-uuid"}),
+		cache.PutRetryPaths(ctx, []string{"x.md"}),
 		cache.PutFile(ctx, FileRecord{Path: "a.md"}),
 	} {
 		if err != nil {
@@ -247,7 +252,7 @@ func TestClearAllKeepsDriveAccount(t *testing.T) {
 	if cache.DriveAccount().PermissionID != "perm-1" {
 		t.Fatalf("the cache dropped driveAccount on ClearAll")
 	}
-	if reloaded.ClientID().ID != "" || len(reloaded.ListFiles()) != 0 {
+	if reloaded.ClientID().ID != "" || len(reloaded.ListFiles()) != 0 || len(reloaded.RetryPaths()) != 0 {
 		t.Fatalf("ClearAll must still clear everything else")
 	}
 }

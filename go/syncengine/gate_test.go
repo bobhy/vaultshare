@@ -14,11 +14,10 @@ import (
 	"vaultshare/go/syncstate"
 )
 
-// TestDrainGateHoldsEverythingUntilDrain covers rewrite plan P4.7 with the
-// absolute gate (decided 2026-12-02) and its one exception (Phase 6): after
-// Resume nothing runs until a drain has been applied, except a file the user
-// opens whose Drive copy is still where the cache says. An opened file that
-// isn't synced yet waits for the gate like everything else.
+// TestDrainGateHoldsEverythingUntilDrain verifies that the drain gate is
+// absolute: after Resume nothing (not even an open file) runs until a full
+// changes.list drain has been applied; once the drain opens the gate, all
+// pending edits converge.
 func TestDrainGateHoldsEverythingUntilDrain(t *testing.T) {
 	ctx := context.Background()
 	h := newHarness(t, "B")
@@ -33,40 +32,21 @@ func TestDrainGateHoldsEverythingUntilDrain(t *testing.T) {
 	if err := b.eng.Resume(ctx); err != nil { // closes the gate
 		t.Fatalf("Resume: %v", err)
 	}
+	b.eng.SetOpenPaths([]string{"known.md"}, "known.md")
 	h.Edit(b, "known.md", "v2\n")
-	h.Edit(b, "other.md", "o2\n") // edited, not opened: waits
+	h.Edit(b, "other.md", "o2\n")
 	h.Edit(b, "new.md", "fresh\n")
 	b.eng.FlushDebounces()
-	for _, p := range []string{"known.md", "new.md"} {
-		if err := b.eng.OnVaultEvent(ctx, settings.VaultEventPayload{Kind: "open", Path: p}); err != nil {
-			t.Fatalf("open %s: %v", p, err)
-		}
-	}
-	ran := map[string]bool{}
-	for task := b.eng.tryTakeJob(); task != nil; task = b.eng.tryTakeJob() {
-		if !task.gateBypass {
-			t.Fatalf("gate closed: %s (%v) ran before the drain without bypass", task.Path, task.Priority)
-		}
-		err := b.eng.executeTask(ctx, task)
-		if errors.Is(err, errGateDeferred) {
-			call(b.eng, func(r chan ack) any { return msgGateDefer{task: task, reply: r} })
-			continue
-		}
-		b.eng.finishJob(ctx, task, err)
-		ran[task.Path] = true
-	}
-	if !ran["known.md"] || ran["new.md"] || ran["other.md"] {
-		t.Fatalf("before the drain, ran %v; want only the opened, synced known.md", ran)
+
+	if task := b.eng.tryTakeJob(); task != nil {
+		t.Fatalf("gate closed: expected nil task before drain, got %+v", task)
 	}
 	files, _ := h.drive.LiveTree()
-	if files["known.md"] != "v2\n" {
-		t.Fatalf("the opened known.md wasn't synced before the drain: %q", files["known.md"])
+	if files["known.md"] != "v1\n" || files["other.md"] != "o1\n" {
+		t.Fatalf("unexpected Drive state while gate closed: %+v", files)
 	}
 	if _, ok := files["new.md"]; ok {
 		t.Fatalf("new.md was created while the gate was closed")
-	}
-	if files["other.md"] != "o1\n" {
-		t.Fatalf("other.md was uploaded while the gate was closed")
 	}
 
 	h.Step(b) // the drain opens the gate; everything runs

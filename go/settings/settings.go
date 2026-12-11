@@ -56,19 +56,18 @@ type PluginSettings struct {
 	MaxPendingRequests  int      `json:"maxPendingRequests"`
 	LogMinSeverity      string   `json:"logMinSeverity"`
 	LogHorizon          int      `json:"logHorizon"`
-	// OpenLockTimeoutMs bounds how long opening a file waits for a Drive change
-	// already known to be pending for it (UI: "Open file wait limit"). 0 means
-	// never make the user wait, so unlike the other durations 0 is a real value,
-	// not "unset": a key missing from saved settings gets its default on the
+	// OpenLockTimeoutMs bounds how long the active open file waits while a pending
+	// Drive change reported by changes.list is fetched (UI: "Open file wait limit").
+	// 0 means never make the user wait, so unlike the other durations 0 is a real
+	// value, not "unset": a key missing from saved settings gets its default on the
 	// TypeScript side, before Go sees it.
 	OpenLockTimeoutMs int `json:"openLockTimeoutMs"`
 	// QuitFlushTimeoutMs bounds how long Obsidian waits on quit to poll Drive,
 	// save open files, and flush high-priority work. 0 disables flushing on quit.
 	QuitFlushTimeoutMs int `json:"quitFlushTimeoutMs"`
 	// FullScanMinSpacingMin is the shortest time, in minutes, between the starts
-	// of two automatic Full Scans, across sessions too: a session started right
-	// after another waits that long for its first scan. A scan the user asks for
-	// runs at once.
+	// of two automatic Full Scans, across sessions too: a due scan waits if
+	// another started within this window. A scan the user asks for runs at once.
 	FullScanMinSpacingMin int `json:"fullScanMinSpacingMin"`
 }
 
@@ -384,9 +383,9 @@ type SetLogStreamRequest struct {
 	Enabled bool `json:"enabled"`
 }
 
-// SetOpenPathsRequest reports the files open in a view that the user has already
-// had in the active editor, and the active file ("" if none). An open event for a
-// path in this list is a tab switch: no early lock, no drain-gate bypass.
+// SetOpenPathsRequest reports the files open in a view and the active file
+// ("" if none). Open files with a pending Drive change run in the interactive
+// lane, with the active file popped first and early-locked during its fetch.
 type SetOpenPathsRequest struct {
 	Paths  []string `json:"paths"`
 	Active string   `json:"active"`
@@ -400,9 +399,11 @@ type RequestPollRequest struct {
 }
 
 // SetVisibleRequest reports whether the Obsidian window is visible; while it is
-// hidden no timer polls run.
+// hidden no timer polls run. LongAbsence asks ReturnToForeground to also run a
+// local stat diff and close the drain gate before polling.
 type SetVisibleRequest struct {
-	Visible bool `json:"visible"`
+	Visible     bool `json:"visible"`
+	LongAbsence bool `json:"longAbsence,omitempty"`
 }
 
 // GetLogsRequest optionally filters the returned ring-buffer entries by severity.

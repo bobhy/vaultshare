@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -164,17 +165,22 @@ type (
 		ignoreHolds bool
 		reply       chan *SyncTask
 	}
-	// msgJobDone reports a finished task; the reply is a change token to commit
-	// when this task completed its batch, else "".
+	// jobDoneResult is msgJobDone's reply: a change token to commit when the task
+	// completed its batch, plus updated persisted retry paths when c.retries changed.
+	jobDoneResult struct {
+		commitToken  string
+		retryPaths   []string
+		retryChanged bool
+	}
+	// msgJobDone reports a finished task.
 	msgJobDone struct {
 		task  *SyncTask
 		err   error
-		reply chan string
+		reply chan jobDoneResult
 	}
-	// msgGateDefer sends back an opened task that found it unsafe to run before
-	// the drain gate opens.
-	msgGateDefer struct {
-		task  *SyncTask
+	// msgSeedRetries restores failed retry paths persisted from a prior session.
+	msgSeedRetries struct {
+		paths []string
 		reply chan ack
 	}
 	msgAcquireLease struct {
@@ -263,11 +269,6 @@ func (c *coState) handleQueue(m any) bool {
 			c.queueRemote(m.path, m.pri, m.source, m.at, m.batchID)
 		} else {
 			c.queue.Enqueue(m.path, m.pri, m.source, m.at, m.batchID)
-			// An open of a file already shown in a view is a tab switch: the user
-			// may be mid-edit, so it gets no early lock and no gate bypass.
-			if m.source == sourceOpen && !c.openPaths[m.path] {
-				c.queue.MarkOpened(m.path, m.at)
-			}
 		}
 		c.dispatch()
 		m.reply <- ack{}
@@ -288,19 +289,17 @@ func (c *coState) handleQueue(m any) bool {
 		c.dispatch()
 	case msgJobDone:
 		m.reply <- c.jobDone(m.task, m.err)
-	case msgGateDefer:
-		// The opened task didn't run: back in the queue, unchanged in its batch,
-		// to run when the gate opens.
-		// The mark only matters while the gate is closed; one set after it opened
-		// would block this file's bypass in a later session.
-		c.queue.FinishTask(m.task)
-		c.lease.release(m.task.lease)
-		if c.gateClosed {
-			c.gateDeferred[m.task.Path] = true
+	case msgSeedRetries:
+		for _, p := range m.paths {
+			if p == "" {
+				continue
+			}
+			if _, ok := c.retries[p]; !ok {
+				c.retries[p] = &retryEntry{}
+			}
+			c.queue.Enqueue(p, PriorityHigh, "startup-retry", c.now(), 0)
 		}
-		c.queue.Requeue(m.task)
-		c.afterRelease() // grants lease waiters (a drain may wait on this path), dispatches
-		c.emitStatus()
+		c.dispatch()
 		m.reply <- ack{}
 	case msgAcquireLease:
 		c.lease.next++
@@ -474,27 +473,19 @@ func (c *coState) busyUnder(dir string) bool {
 	return c.queue.HasPathUnder(dir) || c.lease.heldUnder(dir)
 }
 
-// popJob takes the next runnable task, if sync isn't held, and grants it the
-// lease on its paths.
+// popJob takes the next runnable task, if sync isn't held and the drain gate
+// is open, and grants it the lease on its paths.
 func (c *coState) popJob(ignoreHolds bool) *SyncTask {
-	var task *SyncTask
-	var ok bool
-	switch {
-	case c.h.blocked() && !ignoreHolds:
+	if (c.h.blocked() || c.gateClosed) && !ignoreHolds {
 		return nil
-	case c.gateClosed && !ignoreHolds:
-		// Pull before push: nothing runs until the drain, except a file the user
-		// just opened, once the startup job has confirmed the account; the task
-		// checks for itself that it is safe (§7, Open file).
-		if c.startupPending {
-			return nil
-		}
-		task, ok = c.queue.PopOpenBypass(func(p string) bool { return c.gateDeferred[p] })
-	default:
-		task, ok = c.queue.PopNext(false)
 	}
+	task, ok := c.queue.PopNext(false)
 	if !ok {
 		return nil
+	}
+	if task.Kind == TaskSync && task.Priority == PriorityInteractive &&
+		task.Path == c.queue.active && c.pendingRemote[task.Path] {
+		task.EarlyLock = true
 	}
 	c.lease.next++
 	task.lease = c.lease.next
@@ -515,10 +506,10 @@ func (c *coState) dispatch() {
 }
 
 // jobDone releases a finished task's paths and lease, settles the change batch,
-// and returns the change token to commit if the task completed the batch.
-func (c *coState) jobDone(task *SyncTask, taskErr error) string {
+// and returns any change token to commit and updated retry paths to persist.
+func (c *coState) jobDone(task *SyncTask, taskErr error) jobDoneResult {
 	if task == nil {
-		return ""
+		return jobDoneResult{}
 	}
 	c.queue.FinishTask(task)
 	c.lease.release(task.lease)
@@ -529,11 +520,15 @@ func (c *coState) jobDone(task *SyncTask, taskErr error) string {
 			}
 		}
 	}
-	c.noteOutcome(task, taskErr)
+	retryChanged := c.noteOutcome(task, taskErr)
 	token := c.settleBatch(task, taskErr)
 	c.afterRelease()
 	c.emitStatus()
-	return token
+	res := jobDoneResult{commitToken: token, retryChanged: retryChanged}
+	if retryChanged {
+		res.retryPaths = slices.Sorted(maps.Keys(c.retries))
+	}
+	return res
 }
 
 // settleBatch records task's outcome in the active change batch and returns the
@@ -589,10 +584,11 @@ const (
 
 // noteOutcome updates the retry set for a finished task: success forgets the
 // path; a failure (other than a stop) schedules another try with exponential
-// backoff and, after retryWarnAfter attempts, logs it.
-func (c *coState) noteOutcome(task *SyncTask, taskErr error) {
+// backoff and, after retryWarnAfter attempts, logs it. It reports whether the
+// set of paths in c.retries changed.
+func (c *coState) noteOutcome(task *SyncTask, taskErr error) bool {
 	if task.Kind != TaskSync {
-		return
+		return false
 	}
 	path := task.Path
 	if taskErr == nil {
@@ -601,13 +597,14 @@ func (c *coState) noteOutcome(task *SyncTask, taskErr error) {
 				r.timer.Stop()
 			}
 			delete(c.retries, path)
+			return true
 		}
-		return
+		return false
 	}
 	if errors.Is(taskErr, errSyncRootTrashed) {
 		// An expected hold, not a failure: restoring the folder queues it again.
 		c.rootTrashHeld[path] = true
-		return
+		return false
 	}
 	if errors.Is(taskErr, context.Canceled) || errors.Is(taskErr, errJobReturned) {
 		// Stopped, not failed. A retry whose timer already fired would otherwise
@@ -615,9 +612,10 @@ func (c *coState) noteOutcome(task *SyncTask, taskErr error) {
 		if r := c.retries[path]; r != nil && r.timer == nil {
 			c.armRetry(path, r)
 		}
-		return
+		return false
 	}
 	r := c.retries[path]
+	added := r == nil
 	if r == nil {
 		r = &retryEntry{}
 		c.retries[path] = r
@@ -627,6 +625,7 @@ func (c *coState) noteOutcome(task *SyncTask, taskErr error) {
 	if r.attempts >= retryWarnAfter {
 		c.log(settings.LogWarning, fmt.Sprintf("Sync keeps failing for %s (attempt %d); retrying in %s", path, r.attempts, delay), taskErr.Error())
 	}
+	return added
 }
 
 // armRetry (re)arms path's retry timer at the backoff for its attempts so far

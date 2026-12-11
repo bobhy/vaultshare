@@ -219,10 +219,10 @@ func TestBatchCommitGuards(t *testing.T) {
 				eng, _, _, _ := startedEngine(t, settings.DefaultSettings())
 				eng.addToBatch([]string{"a.md"})
 				task := eng.takeJobIgnoringHoldsForTest()
-				token := call(eng, func(r chan string) any { return msgJobDone{task: task, err: stopErr, reply: r} })
+				res := call(eng, func(r chan jobDoneResult) any { return msgJobDone{task: task, err: stopErr, reply: r} })
 				drained := call(eng, func(r chan string) any { return msgBatchDrained{newStartToken: "tok-new", reply: r} })
-				if token != "" || drained != "" {
-					t.Fatalf("token committed past an unrun task (done=%q drained=%q)", token, drained)
+				if res.commitToken != "" || drained != "" {
+					t.Fatalf("token committed past an unrun task (done=%q drained=%q)", res.commitToken, drained)
 				}
 			})
 		}
@@ -236,15 +236,15 @@ func TestBatchCommitGuards(t *testing.T) {
 		if got := call(eng, func(r chan string) any { return msgBatchDrained{newStartToken: "tok-new", reply: r} }); got != "" {
 			t.Fatalf("drain committed %q with tasks outstanding", got)
 		}
-		if got := call(eng, func(r chan string) any { return msgJobDone{task: first, reply: r} }); got != "" {
-			t.Fatalf("the first task committed %q while the requeued one waits", got)
+		if got := call(eng, func(r chan jobDoneResult) any { return msgJobDone{task: first, reply: r} }); got.commitToken != "" {
+			t.Fatalf("the first task committed %q while the requeued one waits", got.commitToken)
 		}
 		if !eng.isPendingRemote("a.md") {
 			t.Fatalf("the requeued path lost its pending mark")
 		}
 		second := eng.takeJobIgnoringHoldsForTest()
-		if got := call(eng, func(r chan string) any { return msgJobDone{task: second, reply: r} }); got != "tok-new" {
-			t.Fatalf("the last task should commit the drain's token, got %q", got)
+		if got := call(eng, func(r chan jobDoneResult) any { return msgJobDone{task: second, reply: r} }); got.commitToken != "tok-new" {
+			t.Fatalf("the last task should commit the drain's token, got %q", got.commitToken)
 		}
 	})
 
@@ -252,7 +252,7 @@ func TestBatchCommitGuards(t *testing.T) {
 		eng, _, _, _ := startedEngine(t, settings.DefaultSettings())
 		eng.addToBatch([]string{"a.md"})
 		task := eng.takeJobIgnoringHoldsForTest()
-		call(eng, func(r chan string) any { return msgJobDone{task: task, err: errors.New("download failed"), reply: r} })
+		call(eng, func(r chan jobDoneResult) any { return msgJobDone{task: task, err: errors.New("download failed"), reply: r} })
 		if !eng.isPendingRemote("a.md") {
 			t.Fatalf("a failed task dropped the path's pending mark")
 		}

@@ -103,6 +103,19 @@ func (e *Engine) SetVisible(visible bool) {
 	call(e, func(r chan ack) any { return msgSetVisible{visible: visible, reply: r} })
 }
 
+// ReturnToForeground marks the window visible and, after a long absence, diffs
+// local stats against the cache and closes the drain gate so the incoming
+// changes.list drain runs before any queued local uploads.
+func (e *Engine) ReturnToForeground(ctx context.Context, longAbsence bool) {
+	if longAbsence && !e.syncBlocked() {
+		if err := e.StartupLocalDiff(ctx); err != nil {
+			e.log(settings.LogWarning, "Local diff on foreground return failed", err.Error())
+		}
+		call(e, func(r chan ack) any { return msgCloseGate{reply: r} })
+	}
+	e.SetVisible(true)
+}
+
 // noteActivity feeds the poll cadence (one-way: nobody waits on it).
 func (e *Engine) noteActivity(kind activityKind) {
 	e.send(msgActivity{kind: kind})

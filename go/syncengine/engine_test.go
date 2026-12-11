@@ -12,30 +12,38 @@ import (
 	"vaultshare/go/syncstate"
 )
 
-func TestFileOpenSkipsDebounceAndResolvesImmediately(t *testing.T) {
+func TestFileOpenRequestsPollWithoutBlindEnqueue(t *testing.T) {
 	eng, v, d, _ := startedEngine(t, settings.DefaultSettings())
 	ctx := context.Background()
-	v.SetFile("note.md", "hello open", 1_700_000_000_100)
-
-	// Clear startup enqueue to test open specifically.
-	for task := eng.takeJobIgnoringHoldsForTest(); task != nil; task = eng.takeJobIgnoringHoldsForTest() {
-		eng.finishJob(ctx, task, nil)
-	}
+	df := syncedNote(t, eng, v, d, d.rootID, "note.md", "hello")
 
 	if err := eng.OnVaultEvent(ctx, settings.VaultEventPayload{Kind: "open", Path: "note.md"}); err != nil {
 		t.Fatalf("OnVaultEvent(open): %v", err)
 	}
+	if task := eng.takeJobIgnoringHoldsForTest(); task != nil {
+		t.Fatalf("open should not enqueue a blind TaskSync, got %+v", task)
+	}
+
+	eng.SetOpenPaths([]string{"note.md"}, "note.md")
+	updated := d.UpdateRemoteFile(df.ID, "hello from drive", 1_700_000_000_200)
+	d.mu.Lock()
+	d.changes = []gdrive.ChangeItem{{FileID: updated.ID, File: &updated}}
+	d.mu.Unlock()
+	if err := eng.pollDriveChangesOnce(ctx); err != nil {
+		t.Fatalf("pollDriveChangesOnce: %v", err)
+	}
+
 	task := eng.takeJobIgnoringHoldsForTest()
-	if task == nil || task.Path != "note.md" || task.Priority != PriorityInteractive || task.Source != "open" {
-		t.Fatalf("expected immediate PriorityInteractive open task, got %+v", task)
+	if task == nil || task.Path != "note.md" || task.Priority != PriorityInteractive || !task.EarlyLock {
+		t.Fatalf("expected PriorityInteractive EarlyLock task from feed, got %+v", task)
 	}
 	err := eng.executeTask(ctx, task)
 	eng.finishJob(ctx, task, err)
 	if err != nil {
-		t.Fatalf("executeTask(open): %v", err)
+		t.Fatalf("executeTask: %v", err)
 	}
-	if !driveHasFile(d, "note.md", "hello open") {
-		t.Fatalf("expected note.md uploaded to Drive after open task resolved")
+	if got, _ := v.GetText("note.md"); got != "hello from drive" {
+		t.Fatalf("note.md = %q, want %q", got, "hello from drive")
 	}
 }
 

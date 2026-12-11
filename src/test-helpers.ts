@@ -142,11 +142,16 @@ export function makeVaultApp(options: {
 type EventHandler = (...args: unknown[]) => void;
 
 /** Creates a mock `Plugin` recording multiple listeners per event name with a microtask-flushing `fire`. */
-export function makeFakePlugin(views: TextFileView[] = []): {
+export function makeFakePlugin(
+	views: TextFileView[] = [],
+	getActiveFilePath: () => string | null = () => views[0]?.file?.path ?? null,
+): {
 	plugin: Plugin;
 	fire: (event: string, ...args: unknown[]) => Promise<void>;
+	cleanups: Array<() => void>;
 } {
 	const handlers = new Map<string, EventHandler[]>();
+	const cleanups: Array<() => void> = [];
 	const add = (name: string, cb: EventHandler): void => {
 		const list = handlers.get(name) ?? [];
 		list.push(cb);
@@ -154,6 +159,9 @@ export function makeFakePlugin(views: TextFileView[] = []): {
 	};
 	const storage = new Map<string, unknown>();
 	const plugin = {
+		register: (cb: () => void) => {
+			cleanups.push(cb);
+		},
 		registerDomEvent: (_el: unknown, type: string, cb: EventHandler) => add(type, cb),
 		registerEvent: () => undefined,
 		app: {
@@ -171,6 +179,10 @@ export function makeFakePlugin(views: TextFileView[] = []): {
 						cb({ view });
 					}
 				},
+				getActiveFile: () => {
+					const p = getActiveFilePath();
+					return p ? makeTFile(p) : null;
+				},
 				on: (name: string, cb: EventHandler) => {
 					add(name, cb);
 					return {};
@@ -182,10 +194,10 @@ export function makeFakePlugin(views: TextFileView[] = []): {
 		for (const cb of handlers.get(event) ?? []) {
 			cb(...args);
 		}
-		// Drain chained microtasks (e.g. setVisible().finally(() => flushHighPriority())).
-		for (let i = 0; i < 4; i++) {
+		// Drain chained microtasks (e.g. saveOpenEditors().then(() => flushHighPriority())).
+		for (let i = 0; i < 6; i++) {
 			await Promise.resolve();
 		}
 	};
-	return { plugin, fire };
+	return { plugin, fire, cleanups };
 }

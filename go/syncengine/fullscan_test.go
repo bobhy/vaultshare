@@ -95,34 +95,59 @@ func TestFirstScanWaitsForTheDrain(t *testing.T) {
 	})
 }
 
-// TestAutoScanSpacingAcrossSessions: when the previous session started a scan
-// 2 minutes ago, the new session's first scan waits until FullScanMinSpacingMin
-// (default 10) has passed since then.
+// TestAutoScanSpacingAcrossSessions covers Simplification 2 + scan spacing:
+//   - when a scan completed recently (within FullScanIntervalMin), startup does
+//     not run a routine Full Scan even after FullScanMinSpacingMin passes;
+//   - when a scan is due (overdue beyond FullScanIntervalMin), and the previous
+//     session started one 2 minutes ago, it waits until FullScanMinSpacingMin.
 func TestAutoScanSpacingAcrossSessions(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		store := syncstate.NewMemoryStore()
-		start := time.Now()
-		if err := store.PutMeta(context.Background(), syncstate.MetaKeyFullScan, syncstate.FullScanMeta{
-			Initialized: true, LastStartedAtMs: start.Add(-2 * time.Minute).UnixMilli(),
-			LastCompletedAtMs: start.Add(-time.Minute).UnixMilli(),
-		}); err != nil {
-			t.Fatal(err)
-		}
-		_, calls := liveInBubble(t, store, 0)
-		time.Sleep(7 * time.Minute)
-		synctest.Wait()
-		if at, ok := calls.first("scan"); ok {
-			t.Fatalf("a scan ran at +%s, within the spacing", at.Sub(start))
-		}
-		time.Sleep(2 * time.Minute)
-		synctest.Wait()
-		at, ok := calls.first("scan")
-		if !ok {
-			t.Fatalf("no scan once the spacing had passed")
-		}
-		if d := at.Sub(start); d < 8*time.Minute || d > 8*time.Minute+5*time.Second {
-			t.Fatalf("the scan ran at +%s, want +8m (10m after the last scan started)", d)
-		}
+	t.Run("recent scan is not repeated on startup", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			store := syncstate.NewMemoryStore()
+			start := time.Now()
+			if err := store.PutMeta(context.Background(), syncstate.MetaKeyFullScan, syncstate.FullScanMeta{
+				Initialized:       true,
+				LastStartedAtMs:   start.Add(-2 * time.Minute).UnixMilli(),
+				LastCompletedAtMs: start.Add(-time.Minute).UnixMilli(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			_, calls := liveInBubble(t, store, 0)
+			time.Sleep(15 * time.Minute)
+			synctest.Wait()
+			if at, ok := calls.first("scan"); ok {
+				t.Fatalf("unexpected startup Full Scan at +%s when last cycle finished 1m ago", at.Sub(start))
+			}
+		})
+	})
+
+	t.Run("overdue scan respects spacing across sessions", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			store := syncstate.NewMemoryStore()
+			start := time.Now()
+			if err := store.PutMeta(context.Background(), syncstate.MetaKeyFullScan, syncstate.FullScanMeta{
+				Initialized:       true,
+				LastStartedAtMs:   start.Add(-2 * time.Minute).UnixMilli(),
+				LastCompletedAtMs: start.Add(-25 * time.Hour).UnixMilli(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			_, calls := liveInBubble(t, store, 0)
+			time.Sleep(7 * time.Minute)
+			synctest.Wait()
+			if at, ok := calls.first("scan"); ok {
+				t.Fatalf("a scan ran at +%s, within the spacing", at.Sub(start))
+			}
+			time.Sleep(2 * time.Minute)
+			synctest.Wait()
+			at, ok := calls.first("scan")
+			if !ok {
+				t.Fatalf("no scan once the spacing had passed")
+			}
+			if d := at.Sub(start); d < 8*time.Minute || d > 8*time.Minute+5*time.Second {
+				t.Fatalf("the scan ran at +%s, want +8m (10m after the last scan started)", d)
+			}
+		})
 	})
 }
 

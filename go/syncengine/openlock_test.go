@@ -3,13 +3,16 @@ package syncengine
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"vaultshare/go/gdrive"
 	"vaultshare/go/settings"
+	"vaultshare/go/syncstate"
 )
 
 // lockWatch counts open-file lock holders and signals the first entry and the
@@ -47,39 +50,37 @@ func waitFor(ch chan struct{}, d time.Duration) bool {
 	}
 }
 
-// openAndRun sends an open event for relPath and runs the resulting task the
-// way a worker would.
-func openAndRun(t *testing.T, eng *Engine, relPath string) error {
+// takeActiveAndRun takes the next runnable task and executes it the way a worker does.
+func takeActiveAndRun(t *testing.T, eng *Engine) error {
 	t.Helper()
 	ctx := context.Background()
-	if err := eng.OnVaultEvent(ctx, settings.VaultEventPayload{Kind: "open", Path: relPath}); err != nil {
-		t.Fatalf("open: %v", err)
-	}
 	task := eng.takeJobIgnoringHoldsForTest()
 	if task == nil {
-		t.Fatalf("expected the opened file's task")
+		t.Fatalf("expected a queued task")
 	}
 	err := eng.executeTask(ctx, task)
 	eng.finishJob(ctx, task, err)
 	return err
 }
 
-// TestOpenFileEarlyLock covers rewrite plan P6.1–P6.3 (§6 test list, open-lock
-// lines): opening a file whose Drive copy changed locks it before the download
-// finishes; a zero wait limit, an unchanged Drive copy, or a file already shown
-// in a view never locks before the download.
+// TestOpenFileEarlyLock covers 1b early locking: when changes.list reports a
+// pending Drive change for the active open file, its task locks early before the
+// download finishes; a zero wait limit, an unchanged file, a background open tab,
+// or a purely local edit never locks before the download.
 func TestOpenFileEarlyLock(t *testing.T) {
 	cases := []struct {
 		name          string
 		limitMs       int
 		remoteChange  bool
-		alreadyOpen   bool
+		localEditOnly bool
+		activePath    string
 		wantEarlyLock bool
 	}{
-		{name: "known remote change locks early", limitMs: 5000, remoteChange: true, wantEarlyLock: true},
-		{name: "zero limit never locks early", limitMs: 0, remoteChange: true},
-		{name: "no remote change never locks", limitMs: 5000},
-		{name: "tab switch to an open file never locks early", limitMs: 5000, remoteChange: true, alreadyOpen: true},
+		{name: "active file with pending remote change locks early", limitMs: 5000, remoteChange: true, activePath: "n.md", wantEarlyLock: true},
+		{name: "zero limit never locks early", limitMs: 0, remoteChange: true, activePath: "n.md"},
+		{name: "no remote change never locks", limitMs: 5000, activePath: "n.md"},
+		{name: "background open tab never locks early", limitMs: 5000, remoteChange: true, activePath: "other.md"},
+		{name: "local edit on active file never locks early", limitMs: 5000, localEditOnly: true, activePath: "n.md"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -88,12 +89,22 @@ func TestOpenFileEarlyLock(t *testing.T) {
 				cfg.OpenLockTimeoutMs = tc.limitMs
 				eng, v, d, _ := startedEngine(t, cfg)
 				df := syncedNote(t, eng, v, d, d.rootID, "n.md", "one\n")
+				eng.SetOpenPaths([]string{"n.md", "other.md"}, tc.activePath)
 				if tc.remoteChange {
-					d.UpdateRemoteFile(df.ID, "two\n", 1_700_000_000_900)
+					updated := d.UpdateRemoteFile(df.ID, "two\n", 1_700_000_000_900)
+					d.mu.Lock()
+					d.changes = []gdrive.ChangeItem{{FileID: updated.ID, File: &updated}}
+					d.mu.Unlock()
+					if err := eng.pollDriveChangesOnce(context.Background()); err != nil {
+						t.Fatalf("pollDriveChangesOnce: %v", err)
+					}
+				} else if tc.localEditOnly {
+					v.SetFile("n.md", "local\n", 1_700_000_000_950)
+					eng.enqueue("n.md", PriorityInteractive, "modify", 0)
+				} else {
+					eng.enqueue("n.md", PriorityInteractive, "noop", 0)
 				}
-				if tc.alreadyOpen {
-					eng.SetOpenPaths([]string{"n.md"}, "n.md")
-				}
+
 				w := newLockWatch(v)
 				var lockedDuringDownload atomic.Bool
 				d.onDownloadFile = func(string) {
@@ -102,11 +113,11 @@ func TestOpenFileEarlyLock(t *testing.T) {
 						lockedDuringDownload.Store(true)
 					}
 				}
-				if err := openAndRun(t, eng, "n.md"); err != nil {
-					t.Fatalf("opened task: %v", err)
+				if err := takeActiveAndRun(t, eng); err != nil {
+					t.Fatalf("task failed: %v", err)
 				}
-				if !tc.remoteChange && w.enters.Load() != 0 {
-					t.Fatalf("an open with nothing to sync took the lock %d times", w.enters.Load())
+				if !tc.remoteChange && !tc.localEditOnly && w.enters.Load() != 0 {
+					t.Fatalf("unchanged sync took the lock %d times", w.enters.Load())
 				}
 				if got := lockedDuringDownload.Load(); got != tc.wantEarlyLock {
 					t.Fatalf("lock held during the download = %v, want %v", got, tc.wantEarlyLock)
@@ -114,6 +125,8 @@ func TestOpenFileEarlyLock(t *testing.T) {
 				want := "one\n"
 				if tc.remoteChange {
 					want = "two\n"
+				} else if tc.localEditOnly {
+					want = "local\n"
 				}
 				if got, _ := v.GetText("n.md"); got != want {
 					t.Fatalf("n.md = %q, want %q", got, want)
@@ -123,9 +136,9 @@ func TestOpenFileEarlyLock(t *testing.T) {
 	}
 }
 
-// TestOpenFileLockReleasedAtLimit covers P6.2: a download slower than the wait
-// limit releases the lock with the file untouched; what the user types after
-// the release is merged with the Drive version, not overwritten.
+// TestOpenFileLockReleasedAtLimit covers bounded early lock: a download slower
+// than the wait limit releases the lock with the file untouched; what the user
+// types after the release is merged with the Drive version, not overwritten.
 func TestOpenFileLockReleasedAtLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := context.Background()
@@ -133,7 +146,14 @@ func TestOpenFileLockReleasedAtLimit(t *testing.T) {
 		cfg.OpenLockTimeoutMs = 50
 		eng, v, d, _ := startedEngine(t, cfg)
 		df := syncedNote(t, eng, v, d, d.rootID, "n.md", "1\n2\n3\n")
-		d.UpdateRemoteFile(df.ID, "1-D\n2\n3\n", 1_700_000_000_900)
+		eng.SetOpenPaths([]string{"n.md"}, "n.md")
+		updated := d.UpdateRemoteFile(df.ID, "1-D\n2\n3\n", 1_700_000_000_900)
+		d.mu.Lock()
+		d.changes = []gdrive.ChangeItem{{FileID: updated.ID, File: &updated}}
+		d.mu.Unlock()
+		if err := eng.pollDriveChangesOnce(ctx); err != nil {
+			t.Fatalf("pollDriveChangesOnce: %v", err)
+		}
 		w := newLockWatch(v)
 		var releasedFirst atomic.Bool
 		d.onDownloadFile = func(string) {
@@ -146,9 +166,9 @@ func TestOpenFileLockReleasedAtLimit(t *testing.T) {
 			}
 			v.SetFile("n.md", "1\n2\n3-U\n", 1_700_000_009_000) // typed after the release
 		}
-		err := openAndRun(t, eng, "n.md")
+		err := takeActiveAndRun(t, eng)
 		if err != nil && !errors.Is(err, errLocalChangedDuringPull) {
-			t.Fatalf("opened task: %v", err)
+			t.Fatalf("task failed: %v", err)
 		}
 		if !releasedFirst.Load() {
 			t.Fatalf("the lock wasn't released at the wait limit before the download finished")
@@ -164,178 +184,134 @@ func TestOpenFileLockReleasedAtLimit(t *testing.T) {
 	})
 }
 
-// TestOpenedFileGateCheck covers the gate exception: before the drain, an opened
-// synced file runs only if its Drive copy still has the cached name and parent
-// and isn't trashed; otherwise it is sent back to wait for the drain.
-func TestOpenedFileGateCheck(t *testing.T) {
-	cases := []struct {
-		name     string
-		change   func(t *testing.T, d *fakeDrive, id string)
-		deferred bool
-	}{
-		{name: "in place", change: func(*testing.T, *fakeDrive, string) {}},
-		{name: "renamed on Drive", deferred: true, change: func(t *testing.T, d *fakeDrive, id string) {
-			if _, err := d.MoveRenameFile(context.Background(), id, d.rootID, d.rootID, "renamed.md"); err != nil {
-				t.Fatal(err)
-			}
-		}},
-		{name: "moved on Drive", deferred: true, change: func(t *testing.T, d *fakeDrive, id string) {
-			sub := d.SeedFolder(d.rootID, "Sub")
-			if _, err := d.MoveRenameFile(context.Background(), id, sub.ID, d.rootID, "n.md"); err != nil {
-				t.Fatal(err)
-			}
-		}},
-		{name: "trashed on Drive", deferred: true, change: func(_ *testing.T, d *fakeDrive, id string) {
-			d.mu.Lock()
-			d.setTrashedLocked(id, true)
-			d.mu.Unlock()
-		}},
-		{name: "purged on Drive", deferred: true, change: func(_ *testing.T, d *fakeDrive, id string) { d.PurgeFile(id) }},
+// TestFlushPathFlushesOnlyTargetAndDrainsEventCh verifies FlushPath cancels
+// only the target file's debounce (leaving other debounces intact) and waits
+// for already-queued vault events on eventCh.
+func TestFlushPathFlushesOnlyTargetAndDrainsEventCh(t *testing.T) {
+	ctx := context.Background()
+	eng, v, _, _ := startedEngine(t, settings.DefaultSettings())
+	v.SetFile("a.md", "alpha", 1_700_000_000_100)
+	v.SetFile("b.md", "beta", 1_700_000_000_100)
+	if err := eng.OnVaultEvent(ctx, settings.VaultEventPayload{Kind: "modify", Path: "a.md", Size: 5, MTimeMs: 1_700_000_000_100}); err != nil {
+		t.Fatal(err)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			eng, v, d, _ := startedEngine(t, settings.DefaultSettings())
-			df := syncedNote(t, eng, v, d, d.rootID, "n.md", "one\n")
-			tc.change(t, d, df.ID)
-			task := &SyncTask{Kind: TaskSync, Path: "n.md", Priority: PriorityInteractive, Source: sourceOpen, OpenedAt: eng.now(), gateBypass: true}
-			err := eng.executeTask(ctx, task)
-			if got := errors.Is(err, errGateDeferred); got != tc.deferred {
-				t.Fatalf("deferred = %v (err %v), want %v", got, err, tc.deferred)
-			}
-		})
+	if err := eng.OnVaultEvent(ctx, settings.VaultEventPayload{Kind: "modify", Path: "b.md", Size: 4, MTimeMs: 1_700_000_000_100}); err != nil {
+		t.Fatal(err)
+	}
+
+	if flushed := eng.FlushPath(ctx, "missing.md"); flushed {
+		t.Fatalf("FlushPath(missing.md) = true, want false")
+	}
+	if flushed := eng.FlushPath(ctx, "a.md"); !flushed {
+		t.Fatalf("FlushPath(a.md) = false, want true")
+	}
+	if !eng.isQueuedForTest("a.md") {
+		t.Fatalf("expected a.md queued after FlushPath")
+	}
+	if eng.isQueuedForTest("b.md") {
+		t.Fatalf("expected b.md to remain debounced")
 	}
 }
 
-// TestGateBypassConditions covers the guards of the opened-file gate exception
-// (§7, Open file): with the gate closed, only an opened task may be dispatched,
-// and only after the session's startup job, with no rename or folder action
-// queued or running, and not after it was sent back once.
-func TestGateBypassConditions(t *testing.T) {
-	cases := []struct {
-		name           string
-		startupPending bool
-		notOpened      bool
-		actionQueued   bool
-		actionRunning  bool
-		deferred       bool
-		want           bool
-	}{
-		{name: "opened, startup done", want: true},
-		{name: "startup job still running", startupPending: true},
-		{name: "queued by an edit, not an open", notOpened: true},
-		{name: "rename queued", actionQueued: true},
-		{name: "rename running", actionRunning: true},
-		{name: "sent back once already", deferred: true},
+// TestReturnToForegroundLongAbsence verifies ReturnToForeground(true) runs
+// StartupLocalDiff and closes the drain gate, while ReturnToForeground(false)
+// does neither.
+func TestReturnToForegroundLongAbsence(t *testing.T) {
+	ctx := context.Background()
+	eng, v, _, _, _ := newTestEngine(t)
+	t.Cleanup(eng.Close)
+	eng.drainGateInTests = true
+	if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", false); err != nil {
+		t.Fatalf("Start: %v", err)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			eng, _, _, _, _ := newTestEngine(t)
-			c := newCoordinatorState(eng)
-			now := eng.now()
-			c.gateClosed, c.startupPending = true, tc.startupPending
-			if tc.notOpened {
-				c.queue.Enqueue("n.md", PriorityInteractive, "modify", now, 0)
-			} else {
-				c.queue.Enqueue("n.md", PriorityInteractive, sourceOpen, now, 0)
-				c.queue.MarkOpened("n.md", now)
-			}
-			rename := SyncTask{Kind: TaskLocalRename, OldPath: "a.md", Path: "b.md", Priority: PriorityHigh}
-			if tc.actionQueued || tc.actionRunning {
-				c.queue.EnqueueAction(rename)
-			}
-			if tc.actionRunning {
-				if task, ok := c.queue.PopNext(false); !ok || task.Kind != TaskLocalRename {
-					t.Fatalf("setup: expected the rename in flight, got %+v", task)
-				}
-			}
-			if tc.deferred {
-				c.gateDeferred["n.md"] = true
-			}
-			task := c.popJob(false)
-			if got := task != nil; got != tc.want {
-				t.Fatalf("dispatched = %v (%+v), want %v", got, task, tc.want)
-			}
-			if task != nil && !task.gateBypass {
-				t.Fatalf("a task dispatched past the closed gate must be marked gateBypass")
-			}
-		})
+	if err := eng.pollDriveChangesOnce(ctx); err != nil {
+		t.Fatalf("initial drain: %v", err)
+	}
+	if eng.gateClosedForTest() {
+		t.Fatalf("setup: expected gate open after initial drain")
+	}
+
+	// Short absence: no local diff, gate stays open.
+	v.SetFile("short.md", "short", 1_700_000_000_100)
+	eng.ReturnToForeground(ctx, false)
+	if eng.gateClosedForTest() {
+		t.Fatalf("short absence closed the drain gate")
+	}
+	if eng.isQueuedForTest("short.md") {
+		t.Fatalf("short absence ran StartupLocalDiff")
+	}
+
+	// Long absence: runs StartupLocalDiff and closes the drain gate.
+	v.SetFile("away.md", "away", 1_700_000_000_200)
+	eng.ReturnToForeground(ctx, true)
+	if !eng.gateClosedForTest() {
+		t.Fatalf("long absence did not close the drain gate")
+	}
+	if !eng.isQueuedForTest("away.md") {
+		t.Fatalf("long absence did not queue away.md via StartupLocalDiff")
 	}
 }
 
-// openedTaskInFlight returns a coordinator with the gate closed and the opened
-// n.md dispatched past it.
-func openedTaskInFlight(t *testing.T) (*coState, *SyncTask) {
-	t.Helper()
-	eng, _, _, _, _ := newTestEngine(t)
-	c := newCoordinatorState(eng)
-	c.gateEnabled, c.gateClosed = true, true
-	c.queue.Enqueue("n.md", PriorityInteractive, sourceOpen, eng.now(), 0)
-	c.queue.MarkOpened("n.md", eng.now())
-	task := c.popJob(false)
-	if task == nil {
-		t.Fatalf("setup: the opened task wasn't dispatched")
-	}
-	return c, task
-}
+// TestPersistedRetryPathsAcrossRestart verifies failed paths from a prior
+// session are persisted in meta["retryPaths"] (even when changeToken advances),
+// re-queued by the next Start(), and cleared once they succeed.
+func TestPersistedRetryPathsAcrossRestart(t *testing.T) {
+	ctx := context.Background()
+	store := syncstate.NewMemoryStore()
 
-// TestGateDeferReleasesLeaseWaiters covers Phase 6 review finding 1: sending an
-// opened task back hands its path lease to whoever waits for it (a drain
-// mirroring a Drive rename), or the drain, and so the gate, would hang.
-func TestGateDeferReleasesLeaseWaiters(t *testing.T) {
-	c, task := openedTaskInFlight(t)
-	tickets := make(chan leaseTicket, 1)
-	c.handleQueue(msgAcquireLease{paths: []string{"n.md"}, reply: tickets})
-	ticket := <-tickets
-	if ticket.granted {
-		t.Fatalf("setup: the lease should be held by the opened task")
+	// Session 1: a.md fails to sync, persists in retryPaths while token advances.
+	eng1, _, d1, _, _ := newTestEngineWithStore(t, store)
+	if err := eng1.Start(ctx, settings.DefaultSettings(), "MyVault", false); err != nil {
+		t.Fatalf("Start 1: %v", err)
 	}
-	c.handleQueue(msgGateDefer{task: task, reply: make(chan ack, 1)})
-	select {
-	case <-ticket.wait:
-	default:
-		t.Fatalf("the waiting lease wasn't granted when the opened task was sent back")
+	df := d1.SeedFile(d1.rootID, "a.md", "remote-v1", 1_700_000_000_100, "")
+	d1.mu.Lock()
+	d1.changes = []gdrive.ChangeItem{{FileID: df.ID, File: &df}}
+	d1.failDownloadID = df.ID
+	d1.mu.Unlock()
+	if err := eng1.pollDriveChangesOnce(ctx); err != nil {
+		t.Fatalf("pollDriveChangesOnce: %v", err)
 	}
-}
+	task := eng1.takeJobIgnoringHoldsForTest()
+	if task == nil || task.Path != "a.md" {
+		t.Fatalf("expected a.md task, got %+v", task)
+	}
+	err := eng1.executeTask(ctx, task)
+	if err == nil {
+		t.Fatalf("expected download failure")
+	}
+	eng1.finishJob(ctx, task, err)
+	eng1.Close()
 
-// TestGateDeferMarks covers Phase 6 review finding 6: a task sent back marks its
-// path only while the gate is closed, and closing the gate clears old marks.
-func TestGateDeferMarks(t *testing.T) {
-	c, task := openedTaskInFlight(t)
-	c.gateClosed = false // the drain finished while the task checked Drive
-	c.handleQueue(msgGateDefer{task: task, reply: make(chan ack, 1)})
-	if c.gateDeferred["n.md"] {
-		t.Fatalf("a send-back after the gate opened left a mark")
+	reloaded := syncstate.NewCache(store)
+	if err := reloaded.LoadAll(ctx); err != nil {
+		t.Fatalf("LoadAll: %v", err)
 	}
-	c.gateDeferred["old.md"] = true
-	c.closeGate()
-	if len(c.gateDeferred) != 0 {
-		t.Fatalf("closing the gate kept old marks: %v", c.gateDeferred)
+	if got := reloaded.RetryPaths(); !slices.Equal(got, []string{"a.md"}) {
+		t.Fatalf("persisted RetryPaths = %v, want [a.md]", got)
 	}
-}
 
-// TestStartupPendingSurvivesOldStartupJob covers Phase 6 review finding 2: a
-// startup job from an earlier session ending late doesn't clear the new
-// session's startup-pending flag; the session's own startup job does.
-func TestStartupPendingSurvivesOldStartupJob(t *testing.T) {
-	cases := []struct {
-		name        string
-		newDue      bool
-		wantPending bool
-	}{
-		{name: "old session's job ends, new one still due", newDue: true, wantPending: true},
-		{name: "this session's job ends", newDue: false, wantPending: false},
+	// Session 2: same Drive + Store, download error cleared; Start re-queues a.md.
+	d1.mu.Lock()
+	d1.failDownloadID = ""
+	d1.mu.Unlock()
+	v2 := newFakeVault()
+	eng2 := NewEngine(EngineDeps{
+		Vault: v2, Drive: d1, Auth: &fakeAuth{token: "refresh-tok"},
+		Store: store, Sink: &fakeSink{}, WorkerCount: 1,
+	})
+	t.Cleanup(eng2.Close)
+	if err := eng2.Start(ctx, settings.DefaultSettings(), "MyVault", false); err != nil {
+		t.Fatalf("Start 2: %v", err)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			eng, _, _, _, _ := newTestEngine(t)
-			c := newCoordinatorState(eng)
-			c.startupPending, c.sys.startupDue = true, tc.newDue
-			c.sys.running = sysStartup
-			c.systemJobDone(sysStartup, true)
-			if c.startupPending != tc.wantPending {
-				t.Fatalf("startupPending = %v, want %v", c.startupPending, tc.wantPending)
-			}
-		})
+	if !eng2.isQueuedForTest("a.md") {
+		t.Fatalf("expected a.md re-queued at Start 2 from persisted retryPaths")
+	}
+	drainQueueForTest(t, ctx, eng2)
+	if got, ok := v2.GetText("a.md"); !ok || got != "remote-v1" {
+		t.Fatalf("a.md after retry = (%q, %v), want %q", got, ok, "remote-v1")
+	}
+	if got := eng2.cache.RetryPaths(); len(got) != 0 {
+		t.Fatalf("RetryPaths after recovery = %v, want empty", got)
 	}
 }

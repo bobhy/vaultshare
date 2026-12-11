@@ -81,9 +81,10 @@ func TestLoopsPauseHoldsDispatchUntilResume(t *testing.T) {
 			t.Fatalf("Pause: %v", err)
 		}
 		v.SetFile("held.md", "wait", 1_700_000_000_100)
-		if err := eng.OnVaultEvent(ctx, settings.VaultEventPayload{Kind: "open", Path: "held.md"}); err != nil {
+		if err := eng.OnVaultEvent(ctx, settings.VaultEventPayload{Kind: "modify", Path: "held.md", Size: 4, MTimeMs: 1_700_000_000_100}); err != nil {
 			t.Fatalf("OnVaultEvent: %v", err)
 		}
+		eng.FlushDebounces()
 		time.Sleep(time.Second)
 		synctest.Wait()
 		if driveHasFile(d, "held.md", "wait") {
@@ -114,9 +115,10 @@ func TestLoopsStopAndCloseShutDown(t *testing.T) {
 			t.Fatalf("loops still active after Stop")
 		}
 		v.SetFile("after.md", "x", 1_700_000_000_100)
-		if err := eng.OnVaultEvent(ctx, settings.VaultEventPayload{Kind: "open", Path: "after.md"}); err != nil {
+		if err := eng.OnVaultEvent(ctx, settings.VaultEventPayload{Kind: "modify", Path: "after.md", Size: 1, MTimeMs: 1_700_000_000_100}); err != nil {
 			t.Fatalf("OnVaultEvent after Stop: %v", err)
 		}
+		eng.FlushDebounces()
 		time.Sleep(time.Second)
 		synctest.Wait()
 		if driveHasFile(d, "after.md", "x") {

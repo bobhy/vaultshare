@@ -385,10 +385,8 @@ export default class VaultSharePlugin extends Plugin {
 			}),
 		);
 		this.registerEvent(
-			this.app.workspace.on('file-open', (file) => {
-				if (file) {
-					void this.forwardOpen(file);
-				}
+			this.app.workspace.on('file-open', () => {
+				this.reportOpenPaths();
 			}),
 		);
 		this.registerEvent(
@@ -396,23 +394,6 @@ export default class VaultSharePlugin extends Plugin {
 				this.reportOpenPaths();
 			}),
 		);
-	}
-
-	/**
-	 * Sends the open event, then the open-file list: in that order, so the engine
-	 * doesn't take a newly opened file for a tab switch.
-	 */
-	private async forwardOpen(file: TFile): Promise<void> {
-		const bridge = this.wasmBridge;
-		if (!bridge || this.dormant) {
-			return;
-		}
-		try {
-			await bridge.onVaultEvent(vaultEventPayload('open', file));
-			await this.openPathsTracker(bridge).opened(file.path);
-		} catch (err: unknown) {
-			console.error(`VaultShare failed to forward open for ${file.path}:`, err);
-		}
 	}
 
 	/** Reports the open-file list to the engine (it skips unchanged lists). */

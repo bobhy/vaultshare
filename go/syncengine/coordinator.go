@@ -98,14 +98,9 @@ type coState struct {
 	// path is the one in the active editor.
 	openPaths map[string]bool
 	// gateClosed is the drain gate (dev-docs/sync-engine-design.md §7, Pull
-	// before push): until a full changes.list drain has been applied, only an
-	// interactive task on a file whose Drive ID is known may run.
+	// before push): until a full changes.list drain has been applied, nothing runs.
 	gateClosed bool
-	// scanAfterDrain asks for the session's first Full Scan once the first drain
-	// has opened the gate; scanTimer delays an automatic scan until
-	// minAutoScanSpacing has passed since the last one started.
-	scanAfterDrain bool
-	scanTimer      *time.Timer
+	scanTimer  *time.Timer
 
 	// gateEnabled turns the drain gate on (Start with loops, or a test that opts
 	// in). While off, closing it does nothing: step-driven tests poll themselves.
@@ -117,12 +112,6 @@ type coState struct {
 	// rootTrashHeld holds paths whose task stopped because the Drive sync folder
 	// is in the Drive trash; they are queued again when it is restored.
 	rootTrashHeld map[string]bool
-	// gateDeferred holds opened paths whose task found it unsafe to run before the
-	// drain (§7, Open file); they wait for the gate like any other task.
-	gateDeferred map[string]bool
-	// startupPending is true from a session start until its startup job (account
-	// check, sync root) ends; no opened file bypasses the gate before that.
-	startupPending bool
 
 	// Poll cadence inputs (dev-docs/sync-engine-design.md §2, Cadence).
 	hidden      bool      // window hidden: no timer polls
@@ -159,7 +148,6 @@ func newCoordinatorState(e *Engine) *coState {
 		openPaths:     make(map[string]bool),
 		retries:       make(map[string]*retryEntry),
 		rootTrashHeld: make(map[string]bool),
-		gateDeferred:  make(map[string]bool),
 		local:         newLocalState(),
 	}
 	c.queue.busy = c.pathUnavailable
@@ -501,7 +489,6 @@ func (c *coState) closeGate() {
 		return
 	}
 	c.gateClosed = true
-	clear(c.gateDeferred)
 	c.batch = nil
 	if !c.h.offline {
 		c.sys.pollDue = true
@@ -510,18 +497,13 @@ func (c *coState) closeGate() {
 }
 
 // openGate opens the drain gate after a completed drain. The first opening of a
-// session ends the startup catch-up and asks for the session's Full Scan.
+// session ends the startup catch-up.
 func (c *coState) openGate() {
 	if !c.gateClosed {
 		return
 	}
 	c.gateClosed = false
-	clear(c.gateDeferred)
 	c.metrics.FinishCatchUp(c.now())
-	if c.scanAfterDrain {
-		c.scanAfterDrain = false
-		c.requestAutoScan()
-	}
 	c.dispatch()
 	c.dispatchSystem()
 }
@@ -764,11 +746,9 @@ func (c *coState) setLoops(active bool) {
 		return
 	}
 	// Every loop start is a session start: the startup job, then a drain behind
-	// the closed gate, then (spacing allowing) a Full Scan.
+	// the closed gate. Periodic Full Scan scheduling happens when polls complete.
 	c.gateEnabled = true
 	c.sys.startupDue = true
-	c.startupPending = true
-	c.scanAfterDrain = true
 	c.closeGate()
 	c.armPollTimer()
 }
@@ -936,12 +916,6 @@ func (c *coState) systemJobDone(kind systemJobKind, ok bool) {
 		}
 	case sysStartup:
 		c.sys.pollDue = true // pull before push
-		// A startup job left over from a previous session can end after a new
-		// session started; that session's own startup job is then still due.
-		if !c.sys.startupDue {
-			c.startupPending = false
-			c.dispatch() // an opened file may now bypass the gate
-		}
 	}
 	c.emitStatus()
 	c.dispatchSystem()

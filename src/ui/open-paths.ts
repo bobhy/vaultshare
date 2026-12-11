@@ -1,13 +1,7 @@
 /**
  * Tracks the files open in a view and reports them to the Go engine
- * (`setOpenPaths`), which uses the list to tell a tab switch from a real open
- * (`sync-engine-design.md` §7, Open File With a Known Pending Change).
- *
- * The report holds only files that have been in the active editor since their
- * view opened (seen through `file-open`). That keeps it independent of whether
- * Obsidian fires `layout-change` before or after `file-open`: a file opened in a
- * new view, or in a background tab, is not in the report until its own open
- * event has reached the engine.
+ * (`setOpenPaths`) so open files with pending Drive changes run in the
+ * interactive lane with the active file first (`sync-engine-design.md` §3, §7).
  *
  * @packageDocumentation
  */
@@ -21,8 +15,6 @@ export type OpenPathsSender = (paths: string[], active: string) => Promise<void>
 export class OpenPathsTracker {
 	private readonly app: App;
 	private readonly send: OpenPathsSender;
-	/** Files shown in a view that have been in the active editor. */
-	private readonly seen = new Set<string>();
 	/** The last report sent, to skip repeats (layout changes are frequent). */
 	private lastSent = '';
 
@@ -32,24 +24,9 @@ export class OpenPathsTracker {
 		this.send = send;
 	}
 
-	/**
-	 * Records that `path` was opened in the active editor and reports. Call it
-	 * after the open event for `path` has reached the engine.
-	 */
-	async opened(path: string): Promise<void> {
-		this.seen.add(path);
-		await this.report();
-	}
-
-	/** Reports the current open files, if they changed (on `layout-change`). */
+	/** Reports the current open files and active file, if they changed. */
 	async report(): Promise<void> {
-		const shown = this.shownPaths();
-		for (const path of [...this.seen]) {
-			if (!shown.has(path)) {
-				this.seen.delete(path); // closed: opening it again is a new open
-			}
-		}
-		const paths = [...this.seen].sort();
+		const paths = [...this.shownPaths()].sort();
 		const active = this.app.workspace.getActiveFile()?.path ?? '';
 		const key = JSON.stringify([paths, active]);
 		if (key === this.lastSent) {

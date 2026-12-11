@@ -114,6 +114,11 @@ export class GoWasmBridge {
 		return parseFlushResult(await this.invoke('flushHighPriority', {}));
 	}
 
+	/** Flushes any pending local debounce timer for `path` immediately. */
+	async flushPath(path: string): Promise<void> {
+		await this.invoke('flushPath', { path });
+	}
+
 	/**
 	 * Flushes local debounces, asks for a Drive poll and waits for it, then waits
 	 * for High-priority work (including what the poll found) to drain.
@@ -150,9 +155,7 @@ export class GoWasmBridge {
 	}
 
 	/**
-	 * Reports the files open in a view that have been in the active editor, and
-	 * the active file (`''` if none). Send it only after the open event of a
-	 * newly opened file, so the engine doesn't take that open for a tab switch.
+	 * Reports the files open in any text view and the active file (`''` if none).
 	 */
 	async setOpenPaths(paths: string[], active: string): Promise<void> {
 		const req: SetOpenPathsRequest = { paths, active };
@@ -168,9 +171,13 @@ export class GoWasmBridge {
 		await this.invoke('requestPoll', req);
 	}
 
-	/** Reports window visibility: while hidden the engine runs no timer polls. */
-	async setVisible(visible: boolean): Promise<void> {
-		const req: SetVisibleRequest = { visible };
+	/**
+	 * Reports window visibility: while hidden the engine runs no timer polls;
+	 * when `visible` and `longAbsence` are both true, also diffs local stats and
+	 * closes the drain gate before polling.
+	 */
+	async setVisible(visible: boolean, longAbsence?: boolean): Promise<void> {
+		const req: SetVisibleRequest = longAbsence ? { visible, longAbsence } : { visible };
 		await this.invoke('setVisible', req);
 	}
 

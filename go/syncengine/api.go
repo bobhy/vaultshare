@@ -187,9 +187,22 @@ func (e *Engine) TriggerFullScan(ctx context.Context) error {
 	return e.runFullScan(ctx)
 }
 
+// FlushPath waits for any already-queued vault events, then cancels any active
+// debounce timer for relPath and enqueues it at High priority. It returns
+// whether relPath had an active debounce timer to flush.
+func (e *Engine) FlushPath(ctx context.Context, relPath string) bool {
+	p := normalizeRelPath(relPath)
+	if isExcludedPath(p, e.vault.ConfigDir()) {
+		return false
+	}
+	e.drainVaultEvents(ctx)
+	return call(e, func(r chan bool) any { return msgFlushPath{path: p, reply: r} })
+}
+
 // FlushHighPriority flushes pending local debounces and held deletes, then waits
 // up to ctx deadline for all High-priority tasks to drain before sleep/suspend.
 func (e *Engine) FlushHighPriority(ctx context.Context) (bool, error) {
+	e.drainVaultEvents(ctx)
 	e.FlushDebounces()
 	e.FlushPendingDeletes()
 	if e.syncBlocked() {
@@ -206,6 +219,7 @@ func (e *Engine) FlushHighPriority(ctx context.Context) (bool, error) {
 // whether the poll reached Drive, or was deferred behind a running Full Scan
 // (the local work is still flushed then).
 func (e *Engine) FlushAndPoll(ctx context.Context) settings.FlushResult {
+	e.drainVaultEvents(ctx)
 	e.FlushDebounces()
 	e.FlushPendingDeletes()
 	if e.syncBlocked() {

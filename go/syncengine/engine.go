@@ -201,10 +201,12 @@ func (e *Engine) Start(ctx context.Context, cfg settings.PluginSettings, vaultNa
 	if err := e.StartupLocalDiff(ctx); err != nil {
 		return err
 	}
+	if retries := e.cache.RetryPaths(); len(retries) > 0 {
+		call(e, func(r chan ack) any { return msgSeedRetries{paths: retries, reply: r} })
+	}
 	e.emitGlobalStatusIfChanged()
 
-	// Pull before push: nothing but an interactive task on a known file runs
-	// until the first drain has been applied.
+	// Pull before push: nothing runs until the first drain has been applied.
 	if runLoops || e.drainGateInTests {
 		call(e, func(r chan ack) any { return msgCloseGate{enable: true, reply: r} })
 	}
@@ -399,10 +401,6 @@ func (e *Engine) fileWorker(ctx context.Context) {
 			return // loops stopped
 		}
 		err := e.executeTask(ctx, task)
-		if errors.Is(err, errGateDeferred) {
-			call(e, func(r chan ack) any { return msgGateDefer{task: task, reply: r} })
-			continue
-		}
 		e.finishJob(ctx, task, err)
 		if err != nil {
 			// A trashed sync folder holds uploads by design; its Notice says so once.
@@ -479,8 +477,10 @@ func (e *Engine) executeTask(ctx context.Context, task *SyncTask) error {
 		e.trashDriveFolderIfEmpty(ctx, task.Path)
 		return nil
 	default:
-		if !task.OpenedAt.IsZero() {
-			return e.resolveOpened(ctx, task)
+		if task.EarlyLock {
+			if limit := time.Duration(e.getSettings().OpenLockTimeoutMs) * time.Millisecond; limit > 0 {
+				return e.resolveUnderEarlyLock(ctx, task.Path, e.now().Add(limit))
+			}
 		}
 		return e.resolvePath(ctx, task.Path)
 	}
@@ -492,13 +492,16 @@ func (e *Engine) tryTakeJob() *SyncTask {
 	return call(e, func(r chan *SyncTask) any { return msgTakeJob{reply: r} })
 }
 
-// finishJob reports a finished task to the coordinator and, if the task
-// completed its change batch, commits the batch's change token.
+// finishJob reports a finished task to the coordinator, persists retry paths if
+// they changed (before advancing the change token), and commits any batch token.
 func (e *Engine) finishJob(ctx context.Context, task *SyncTask, taskErr error) {
-	token := call(e, func(r chan string) any { return msgJobDone{task: task, err: taskErr, reply: r} })
-	if token != "" {
+	res := call(e, func(r chan jobDoneResult) any { return msgJobDone{task: task, err: taskErr, reply: r} })
+	if res.retryChanged {
+		_ = e.cache.PutRetryPaths(ctx, res.retryPaths)
+	}
+	if res.commitToken != "" {
 		_ = e.cache.PutChangeToken(ctx, syncstate.ChangeTokenMeta{
-			StartPageToken: token,
+			StartPageToken: res.commitToken,
 			UpdatedAtMs:    e.now().UnixMilli(),
 		})
 	}
@@ -510,7 +513,7 @@ func (e *Engine) returnJob(task *SyncTask) {
 	if task == nil {
 		return
 	}
-	call(e, func(r chan string) any { return msgJobDone{task: task, err: errJobReturned, reply: r} })
+	call(e, func(r chan jobDoneResult) any { return msgJobDone{task: task, err: errJobReturned, reply: r} })
 	if task.Kind == TaskSync {
 		e.enqueue(task.Path, task.Priority, task.Source, 0)
 	} else {

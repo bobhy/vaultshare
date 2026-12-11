@@ -22,17 +22,18 @@ const (
 	MetaKeyEngineState = "engineState"
 	MetaKeyClientID    = "clientId"
 	MetaKeyFullScan    = "fullScan"
+	MetaKeyRetryPaths  = "retryPaths"
 	// MetaKeyDriveAccount holds DriveAccountMeta. ResetSyncScope and ClearAll keep
 	// it, because the OAuth token it describes outlives both.
 	MetaKeyDriveAccount = "driveAccount"
 )
 
 // ResetSyncScopeMetaKeys are the meta rows Store.ResetSyncScope deletes.
-var ResetSyncScopeMetaKeys = []string{MetaKeySyncRoot, MetaKeyChangeToken, MetaKeyFullScan}
+var ResetSyncScopeMetaKeys = []string{MetaKeySyncRoot, MetaKeyChangeToken, MetaKeyFullScan, MetaKeyRetryPaths}
 
 // ClearAllMetaKeys are the meta rows Store.ClearAll deletes: every row except
 // MetaKeyDriveAccount.
-var ClearAllMetaKeys = []string{MetaKeySyncRoot, MetaKeyChangeToken, MetaKeyEngineState, MetaKeyClientID, MetaKeyFullScan}
+var ClearAllMetaKeys = []string{MetaKeySyncRoot, MetaKeyChangeToken, MetaKeyEngineState, MetaKeyClientID, MetaKeyFullScan, MetaKeyRetryPaths}
 
 // FileRecord represents one logical Obsidian file, its last-synced baseline,
 // observed local and Drive versions, and any active manual conflict flag.
@@ -181,6 +182,12 @@ type FullScanMeta struct {
 	// NextFolderID is where the round-robin cycle over Drive folder IDs resumes:
 	// the folder after the last one scanned. Empty starts at the lowest ID.
 	NextFolderID string `json:"nextFolderId,omitempty"`
+}
+
+// RetryPathsMeta persists paths whose sync task failed in a prior session so
+// the next Start() re-queues them rather than waiting for a periodic Full Scan.
+type RetryPathsMeta struct {
+	Paths []string `json:"paths,omitempty"`
 }
 
 // Snapshot holds all persisted rows loaded at startup from the 3 object stores.

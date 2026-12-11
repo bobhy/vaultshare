@@ -96,3 +96,17 @@ export async function saveOpenEditors(app: App): Promise<void> {
 	});
 	await Promise.all(saves);
 }
+
+/**
+ * Saves any open text view showing `path`, so edits still in Obsidian's 2 s
+ * save buffer reach the vault before a per-path flush runs.
+ */
+export async function saveFileEditors(app: App, path: string): Promise<void> {
+	const saves: Promise<void>[] = [];
+	app.workspace.iterateAllLeaves((leaf) => {
+		if (leaf.view instanceof TextFileView && leaf.view.file?.path === path) {
+			saves.push(leaf.view.save().catch(() => undefined));
+		}
+	});
+	await Promise.all(saves);
+}

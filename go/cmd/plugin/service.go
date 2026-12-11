@@ -217,7 +217,19 @@ func (s *syncService) invoke(method, payload string) (any, error) {
 		if err := json.Unmarshal([]byte(payload), &req); err != nil {
 			return nil, err
 		}
-		eng.SetVisible(req.Visible)
+		if req.Visible {
+			eng.ReturnToForeground(s.ctx, req.LongAbsence)
+		} else {
+			eng.SetVisible(false)
+		}
+		return struct{}{}, nil
+
+	case "flushPath":
+		var req settings.PathRequest
+		if err := json.Unmarshal([]byte(payload), &req); err != nil {
+			return nil, err
+		}
+		eng.FlushPath(s.ctx, req.Path)
 		return struct{}{}, nil
 
 	case "flushHighPriority":

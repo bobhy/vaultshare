@@ -135,4 +135,17 @@ describe('GoWasmBridge', () => {
 		expect(shutdownMock).toHaveBeenCalledTimes(1);
 		expect(fakeWindow.__vaultshareHost).toBeUndefined();
 	});
+
+	it('marshals flushPath and setVisible(visible, longAbsence)', async () => {
+		invokeMock.mockResolvedValue(JSON.stringify({}));
+		const bridge = new GoWasmBridge({} as App);
+
+		await bridge.flushPath('Notes/a.md');
+		await bridge.setVisible(true);
+		await bridge.setVisible(true, true);
+
+		expect(invokeMock).toHaveBeenCalledWith('flushPath', JSON.stringify({ path: 'Notes/a.md' }));
+		expect(invokeMock).toHaveBeenCalledWith('setVisible', JSON.stringify({ visible: true }));
+		expect(invokeMock).toHaveBeenCalledWith('setVisible', JSON.stringify({ visible: true, longAbsence: true }));
+	});
 });

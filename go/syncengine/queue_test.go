@@ -123,24 +123,3 @@ func TestQueueDedupesEmptyFolderChecks(t *testing.T) {
 		t.Fatalf("action lane holds %d tasks, want 4 (one check per folder, every rename kept)", n)
 	}
 }
-
-// TestRequeueKeepsOpenedPriority covers Phase 6 review finding 7: an opened task
-// sent back onto a path queued again at a lower priority keeps its place in
-// the interactive lane.
-func TestRequeueKeepsOpenedPriority(t *testing.T) {
-	q := newWorkQueue()
-	now := time.Now()
-	q.Enqueue("n.md", PriorityInteractive, sourceOpen, now, 0)
-	q.MarkOpened("n.md", now)
-	task, _ := q.PopNext(false)
-	q.FinishTask(task)
-	q.Enqueue("n.md", PriorityHigh, "drive-change", now, 7) // queued again by the drain
-	q.Requeue(task)
-	got := q.queued["n.md"]
-	if got.Priority != PriorityInteractive || !slices.Contains(q.interactiveLane, "n.md") || slices.Contains(q.highLane, "n.md") {
-		t.Fatalf("priority %v, interactive %v, high %v: want the interactive lane only", got.Priority, q.interactiveLane, q.highLane)
-	}
-	if !slices.Contains(got.BatchIDs, 7) || got.OpenedAt.IsZero() {
-		t.Fatalf("merge lost the batch or the open time: %+v", got)
-	}
-}

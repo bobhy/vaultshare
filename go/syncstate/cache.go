@@ -34,6 +34,7 @@ type Cache struct {
 	engineState  EngineStateMeta
 	clientID     ClientIDMeta
 	fullScan     FullScanMeta
+	retryPaths   RetryPathsMeta
 	driveAccount DriveAccountMeta
 }
 
@@ -102,6 +103,7 @@ func (c *Cache) loadAllLocked(ctx context.Context) error {
 	var engineState EngineStateMeta
 	var clientID ClientIDMeta
 	var fullScan FullScanMeta
+	var retryPaths RetryPathsMeta
 	var driveAccount DriveAccountMeta
 
 	if err := unmarshalMeta(snap.Meta, MetaKeySyncRoot, &syncRoot); err != nil {
@@ -119,6 +121,9 @@ func (c *Cache) loadAllLocked(ctx context.Context) error {
 	if err := unmarshalMeta(snap.Meta, MetaKeyFullScan, &fullScan); err != nil {
 		return err
 	}
+	if err := unmarshalMeta(snap.Meta, MetaKeyRetryPaths, &retryPaths); err != nil {
+		return err
+	}
 	if err := unmarshalMeta(snap.Meta, MetaKeyDriveAccount, &driveAccount); err != nil {
 		return err
 	}
@@ -134,6 +139,7 @@ func (c *Cache) loadAllLocked(ctx context.Context) error {
 	c.engineState = engineState
 	c.clientID = clientID
 	c.fullScan = fullScan
+	c.retryPaths = retryPaths
 	c.driveAccount = driveAccount
 	c.mu.Unlock()
 	return nil
@@ -558,6 +564,37 @@ func (c *Cache) PutFullScan(ctx context.Context, meta FullScanMeta) error {
 	})
 }
 
+// RetryPaths returns a sorted copy of the persisted failed retry paths.
+func (c *Cache) RetryPaths() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return slices.Clone(c.retryPaths.Paths)
+}
+
+// PutRetryPaths deduplicates, sorts, and persists paths in MetaKeyRetryPaths
+// and updates the cache.
+func (c *Cache) PutRetryPaths(ctx context.Context, paths []string) error {
+	cleaned := make([]string, 0, len(paths))
+	seen := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			cleaned = append(cleaned, p)
+		}
+	}
+	sort.Strings(cleaned)
+	meta := RetryPathsMeta{Paths: cleaned}
+	return c.withWriteGate(ctx, func() error {
+		if err := c.store.PutMeta(ctx, MetaKeyRetryPaths, meta); err != nil {
+			return err
+		}
+		c.mu.Lock()
+		c.retryPaths = meta
+		c.mu.Unlock()
+		return nil
+	})
+}
+
 // ResetSyncScope clears files, folders, syncRoot, changeToken, and fullScan
 // in Store and Cache while preserving clientId, engineState, and driveAccount.
 func (c *Cache) ResetSyncScope(ctx context.Context) error {
@@ -574,6 +611,7 @@ func (c *Cache) ResetSyncScope(ctx context.Context) error {
 		c.syncRoot = SyncRootMeta{}
 		c.changeToken = ChangeTokenMeta{}
 		c.fullScan = FullScanMeta{}
+		c.retryPaths = RetryPathsMeta{}
 		c.mu.Unlock()
 		return nil
 	})
@@ -597,6 +635,7 @@ func (c *Cache) ClearAll(ctx context.Context) error {
 		c.engineState = EngineStateMeta{}
 		c.clientID = ClientIDMeta{}
 		c.fullScan = FullScanMeta{}
+		c.retryPaths = RetryPathsMeta{}
 		c.mu.Unlock()
 		return nil
 	})

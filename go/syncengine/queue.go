@@ -55,23 +55,16 @@ type SyncTask struct {
 	Source     string
 	EnqueuedAt time.Time
 	BatchIDs   []uint64
-	// OpenedAt is when the user opened the file this task syncs (zero for any
-	// other task). It lets the task run before the drain gate opens and bounds its
-	// early open-file lock (dev-docs/sync-engine-design.md §7, Open file).
-	OpenedAt time.Time
+	// EarlyLock is set when popping the active open file from the interactive
+	// lane for a pending Drive change (dev-docs/sync-engine-design.md §7).
+	EarlyLock bool
 	// EditPending (TaskLocalRename) is set when OldPath had local work pending
 	// as the rename arrived (a hold-down or a queued task); the rename cancels
 	// it, so the new path is resolved afterwards to upload that edit.
 	EditPending bool
-	// gateBypass is set when the task was dispatched while the drain gate was
-	// closed: it must first check that it is safe to run before the drain.
-	gateBypass bool
 	// lease is the path lease the coordinator granted when it dispatched the task.
 	lease leaseID
 }
-
-// sourceOpen is the Source of a task queued because the user opened the file.
-const sourceOpen = "open"
 
 func (t *SyncTask) lockPaths() []string {
 	if t.OldPath != "" && t.OldPath != t.Path {
@@ -239,65 +232,6 @@ func (q *workQueue) popFromLaneLocked(lane *[]string) (*SyncTask, bool) {
 		return task, true
 	}
 	return nil, false
-}
-
-// MarkOpened records that the user opened path at at, on its queued task.
-func (q *workQueue) MarkOpened(path string, at time.Time) {
-	if task, ok := q.queued[path]; ok && task.Kind == TaskSync {
-		task.OpenedAt = at
-	}
-}
-
-// PopOpenBypass returns the next opened task in the interactive lane that may
-// run while the drain gate is closed: not skipped, not busy, and with no
-// filesystem action (rename, folder check) queued or running, since one may
-// move the file or its folder.
-func (q *workQueue) PopOpenBypass(skip func(path string) bool) (*SyncTask, bool) {
-	if len(q.actionLane) > 0 {
-		return nil, false
-	}
-	for _, t := range q.inFlight {
-		if t.Kind != TaskSync {
-			return nil, false
-		}
-	}
-	for i, p := range q.interactiveLane {
-		task := q.queued[p]
-		if task == nil || task.OpenedAt.IsZero() || q.unavailable(p) || skip(p) {
-			continue
-		}
-		delete(q.queued, p)
-		q.interactiveLane = append(q.interactiveLane[:i], q.interactiveLane[i+1:]...)
-		q.inFlight[p] = task
-		task.gateBypass = true
-		return task, true
-	}
-	return nil, false
-}
-
-// Requeue puts back a dispatched task that didn't run (sent back to wait for the
-// drain gate), keeping its batch membership. If the path was queued again
-// meanwhile, the two merge.
-func (q *workQueue) Requeue(task *SyncTask) {
-	task.gateBypass, task.lease = false, 0
-	if existing, ok := q.queued[task.Path]; ok {
-		if task.Priority.rank() < existing.Priority.rank() {
-			*q.lane(existing.Priority) = removePath(*q.lane(existing.Priority), task.Path)
-			existing.Priority, existing.Source = task.Priority, task.Source
-			*q.lane(task.Priority) = append(*q.lane(task.Priority), task.Path)
-		}
-		for _, id := range task.BatchIDs {
-			if !slices.Contains(existing.BatchIDs, id) {
-				existing.BatchIDs = append(existing.BatchIDs, id)
-			}
-		}
-		if existing.OpenedAt.IsZero() {
-			existing.OpenedAt = task.OpenedAt
-		}
-		return
-	}
-	q.queued[task.Path] = task
-	*q.lane(task.Priority) = append(*q.lane(task.Priority), task.Path)
 }
 
 // Finish marks path as no longer inFlight.

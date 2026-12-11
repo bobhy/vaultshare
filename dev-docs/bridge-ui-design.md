@@ -15,16 +15,24 @@ Note: `manifest.json` has `minAppVersion: "1.13.0"` and `isDesktopOnly: false` (
    - Defer Wasm instantiation until `app.workspace.onLayoutReady(...)` so Obsidian startup is never blocked.
 2. `onLayoutReady()`:
    - Initialize `GoWasmBridge`, inject `window.__vaultshareHost`, call `bridge.start(settings)` (loads DB, secret token, starts engine).
-   - Register `vault` events (`create`, `modify`, `delete`, `rename`), `workspace.on('file-open')`, and `document` `visibilitychange` (calls
-     `bridge.setVisible(false)` when hidden, so Go stops timer polls, and `bridge.flushHighPriority()` alongside it; never "hidden" after
-     the flush, which could override a newer "visible"; `src/sync-triggers.ts`). Right after `bridge.start`, report the current
-     visibility once (`reportVisibility`): the engine assumes visible, and a hide during startup reached no engine.
-   - Also register the Drive poll triggers of `sync-engine-design.md` §2 (`src/sync-triggers.ts`), each calling
-     `bridge.requestPoll(reason)`: `visibilitychange` when visible (`"visible"`), `window` `online` (`"online"`), and
-     `workspace.on('active-leaf-change')` (`"focus"`). `file-open` needs no extra call: Go triggers a poll from the `"open"` vault event.
+   - Register `vault` events (`create`, `modify`, `delete`, `rename`), `workspace.on('file-open')`, `document` `visibilitychange`, and
+     desktop (`!Platform.isMobile`) `window` `blur` / `focus` (`src/sync-triggers.ts`):
+     - On `hidden`: record `hiddenAt = Date.now()`, call `bridge.setVisible(false)` first (never after the flush, so a newer visible
+       state is never overwritten), then save dirty open editors (`saveOpenEditors`) before calling `bridge.flushHighPriority()`.
+     - On `visible`: compute `longAbsence = hiddenAt > 0 && Date.now() - hiddenAt >= 60_000`, reset `hiddenAt`, and call
+       `bridge.setVisible(true, longAbsence)`. Right after `bridge.start`, call `reportVisibility` once because the engine assumes
+       visible and a hide during startup reached no engine.
+     - On desktop `blur`: start a 1,500 ms settle timer that calls `saveOpenEditors` + `bridge.flushHighPriority()`, cancelled if `focus`,
+       `visible`, or unload occurs first.
+     - When leaving a file (`workspace.on('active-leaf-change')`, or when `layout-change` sees the previous active file is no longer
+       shown): save dirty editors for that file (`saveFileEditors`) and call `bridge.flushPath(leftPath)`.
+   - Also register the Drive poll triggers of `sync-engine-design.md` §2 (`src/sync-triggers.ts`), calling
+     `bridge.requestPoll(reason)`: `window` `online` (`"online"`), desktop `window` `focus` (`"focus"`), and
+     `workspace.on('active-leaf-change')` (`"focus"`). `file-open` needs no extra call: Go triggers a poll from the `"open"` vault event,
+     and `visibilitychange` (`visible`) triggers a poll (and optional local scan on `longAbsence`) inside `setVisible`.
      All use `this.registerDomEvent` / `this.registerEvent`, and do nothing until the engine has started (a trigger never starts Wasm).
-   - Call `bridge.setOpenPaths(...)` once after `bridge.start`, on every `workspace.on('layout-change')`, and after each `file-open`'s open
-     event (`src/ui/open-paths.ts`; see the RPC table).
+   - Call `bridge.setOpenPaths(...)` once after `bridge.start`, on every `workspace.on('layout-change')`, and on `workspace.on('file-open')`
+     (`src/ui/open-paths.ts`; see the RPC table).
 3. `onunload()`:
    - Call `bridge.unload()` (`__vaultshare.shutdown()`), closing IDB, canceling Go goroutines, releasing `js.Func` callbacks, deleting globals.
 
@@ -41,14 +49,15 @@ Runtime validators in `src/wasm/validators.ts` narrow parsed JSON without `any`.
 | `setRefreshToken` | `{token}` → `GlobalStatusEvent` | Stores in `SecretStorage`, clears `NeedsLogin`, triggers immediate sync. |
 | `logout` | `{}` → `GlobalStatusEvent` | Clears local SecretStorage secret (no Google `/revoke`), enters `NeedsLogin`. |
 | `onVaultEvent` | `VaultEventPayload` → `{}` | `kind`: `"open"\|"create"\|"modify"\|"delete"\|"rename"`. |
-| `flushHighPriority` | `{}` → `{drained: bool, driveCheck: ""}` | Cancels local debounces and waits for High-pri queue + in-flight High. Used when the window is hidden. |
+| `flushHighPriority` | `{}` → `{drained: bool, driveCheck: ""}` | Drains the `eventCh` barrier, cancels local debounces, and waits for High-pri queue + in-flight High. Used on hide and desktop blur (after TS saves open editors). |
+| `flushPath` | `{path}` → `{}` | Drains the `eventCh` barrier, fires `path`'s active local debounce (if any), and waits until `path` is idle (not queued or in flight). Used when leaving a file (`active-leaf-change` / closing the active tab). |
 | `flushAndPoll` | `{}` → `{drained: bool, driveCheck: string}` | **Flush pending sync** (command, pending-work indicator, Sync status page; `src/ui/flush-pending.ts`): like `flushHighPriority`, but first asks for a `changes.list` poll and waits for that poll to finish, so what it found is drained too. The poll goes ahead of a due Full Scan; if a scan is already running it isn't waited for (`driveCheck: "deferred"`, the poll runs after the scan) and only local work is flushed. `driveCheck` is `DRIVE_CHECK.done`, `failed` (Drive unreachable) or `deferred` (generated from Go's `settings.DriveCheck*`). TS saves open editors first; when the engine isn't running, paused or signed out it only shows a notice saying why; otherwise one notice for a failed check, undrained work or a deferred check, none on success. Go: `Engine.FlushAndPoll`. |
-| `setVisible` | `{visible}` → `{}` | Window visibility: while hidden no timer polls run; `true` also asks for a poll. Go: `Engine.SetVisible`. |
+| `setVisible` | `{visible, longAbsence?}` → `{}` | Window visibility: while hidden no timer polls run; `true` calls `ReturnToForeground(ctx, longAbsence)` (polls immediately, and when `longAbsence` is true, also runs `StartupLocalDiff` and closes the drain gate). Go: `Engine.SetVisible` / `Engine.ReturnToForeground`. |
 | `requestPoll` | `{reason}` → `{}` | `reason`: `"visible"\|"online"\|"focus"`. Asks the coordinator for a `changes.list` poll and returns at once; Go coalesces bursts and ignores it while paused or `NeedsLogin`. `"visible"` also restarts the poll timer, which stops while hidden. |
 | `pause` / `resume` | `{}` → `GlobalStatusEvent` | Persists `engineState.Paused`; pauses/resumes workers and Full Scan. |
 | `startFullScan` | `{}` → `{}` | Manually triggers Full Scan walker (`PriorityBulk`). |
 | `getStatusSnapshot` | `{}` → `SyncStatusSnapshot` | O(1) read from Go memory; polled by `SyncStatusView` only while open. |
-| `setOpenPaths` | `{paths, active}` → `{}` | Replaces Go's `openPaths` set in one call (never one call per path): the files open in a view that have been in the active editor, and the active file (`src/ui/open-paths.ts`). Sent after a file's open event, never before, so the engine can tell a real open from a tab switch (sync-engine-design.md §2). |
+| `setOpenPaths` | `{paths, active}` → `{}` | Replaces Go's `openPaths` set in one call (never one call per path): all currently shown view paths and the active file (`src/ui/open-paths.ts`). |
 | `getLogs` / `setLogStream` | `{minSeverity}` / `{enabled}` | Hydrates ring buffer on `LogView` open; toggles live `logEntry` pushes. |
 | `listConflicts` | `{}` → `ConflictItem[]` | Lists all flagged `markers`, `versions`, and `missing` files. `mergeable` (set by Go: a text file in a `versions` or `missing` conflict, with a live Drive copy and at least two live versions in all) says whether to offer `merge`. |
 | `getConflictContent` | `{path, source, fileId?}` → `{text?, binary?, mime, size}` | Lazy preview for non-modal `ReconcileView`. |
@@ -84,8 +93,9 @@ numeric bounds `NormalizeSettings` enforces, used as the settings controls' min/
    (`lockEditorEffect(false)`) and remove overlays in `finally`. A locked editor can't hold focus (the browser drops it to the page
    body), so the last release puts focus back into the editor when its view is the active one and focus is on the body or still
    inside the view; focus the user moved elsewhere is left alone.
-4. **Early lock**: step 1 has one exception. When the user opens a file whose Drive copy changed, Go calls `withOpenFileLock`
-   *before* the download completes, and `fn` waits for the sync or for `openLockTimeoutMs` (`sync-engine-design.md` §7). The
+4. **Early lock (1b)**: step 1 has one exception. When `popJob` pops the active file from `PriorityInteractive` and it is in
+   `pendingRemote`, Go marks `EarlyLock` and calls `withOpenFileLock` *before* the download completes; `fn` waits for the sync or for
+   `openLockTimeoutMs` (`sync-engine-design.md` §7). The
    timeout lives in Go, so `fn` always returns and the overlay is always removed. Go's usual late lock then runs *inside* the early
    one, so `OpenFileLocker` counts holders per path. Every holder locks (and flushes) only the leaves showing the path that aren't
    locked yet, such as a split opened during the lock; it never saves an already locked leaf again, since that leaf's buffer may be
