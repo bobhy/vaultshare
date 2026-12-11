@@ -112,19 +112,6 @@ export function buildSyncResolution(
 }
 
 /**
- * Checks the minimum time between full scans against the full scan audit
- * interval: Go caps the spacing at the interval (`NormalizeSettings`), so a
- * larger value would be saved but never used. Returns the message to show, or
- * `undefined` when the value is accepted.
- */
-export function fullScanSpacingError(spacingMin: number, intervalMin: number): string | undefined {
-	if (spacingMin > intervalMin) {
-		return `Must be at most the full scan audit interval (${intervalMin} minutes).`;
-	}
-	return undefined;
-}
-
-/**
  * Obsidian declarative settings tab exposing Google Drive account login,
  * trash safety checks, simplified conflict handling, timers, logging, and
  * initial-sync reset controls.
@@ -399,18 +386,6 @@ export class VaultShareSettingTab extends PluginSettingTab {
 							key: 'drivePollIdleMs',
 							min: 10000,
 							step: 5000,
-						},
-					},
-					{
-						name: 'Minimum time between full scans (minutes)',
-						desc: 'Shortest time between two automatic full scans, also across restarts; at most the full scan audit interval. A scan you start yourself runs at once.',
-						control: {
-							type: 'number',
-							key: 'fullScanMinSpacingMin',
-							min: 1,
-							step: 5,
-							validate: (value) =>
-								fullScanSpacingError(value, this.plugin.settings.fullScanIntervalMin),
 						},
 					},
 					{

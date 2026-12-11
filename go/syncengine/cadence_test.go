@@ -2,6 +2,7 @@ package syncengine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -286,7 +287,9 @@ func TestAdaptivePoll(t *testing.T) {
 	})
 
 	t.Run("ignores own uploads", func(t *testing.T) {
-		times, _ := cadenceRecord(t, cadenceSettings(30_000, 600_000), 4*time.Minute,
+		cfg := cadenceSettings(30_000, 600_000)
+		cfg.LocalDebounceMs = 10_000
+		times, _ := cadenceRecord(t, cfg, 4*time.Minute,
 			func(t *testing.T, eng *Engine, _ *fakeDrive, vault *fakeVault) {
 				go func() {
 					// Offset from t=0 and use 13s spacing so debounced uploads (t+10s)
@@ -304,9 +307,53 @@ func TestAdaptivePoll(t *testing.T) {
 				}()
 			})
 		for _, g := range gapsAfter(times, 0) {
-			if g > minPollSpacing && g <= 2*fastPollInterval {
+			if g > 0 && g <= 2*fastPollInterval {
 				t.Fatalf("poll gaps %v: a fast-cadence gap after own uploads", gapsAfter(times, 0))
 			}
+		}
+	})
+}
+
+// TestHeartbeatPausesWhileHidden verifies that the 1-minute heartbeat skips
+// background wakes while hidden and catches up on becoming visible again.
+func TestHeartbeatPausesWhileHidden(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		store := syncstate.NewMemoryStore()
+		if err := store.PutMeta(ctx, syncstate.MetaKeyDriveAccount, syncstate.DriveAccountMeta{
+			PermissionID: "acct-1",
+			CheckPending: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		eng, _, d, _, _ := newTestEngineWithStore(t, store)
+		d.mu.Lock()
+		d.accountErr = errors.New("offline")
+		d.mu.Unlock()
+		if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", true); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(eng.Close)
+		synctest.Wait()
+
+		// Hide the window, heal the network, and advance past several heartbeat periods:
+		// no account check should run while hidden.
+		eng.SetVisible(false)
+		d.mu.Lock()
+		d.accountErr = nil
+		d.mu.Unlock()
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		if !eng.holds().loginPending {
+			t.Fatalf("heartbeat ran retryAccountCheck while hidden")
+		}
+
+		// Returning visible triggers an immediate check and restarts the heartbeat.
+		eng.SetVisible(true)
+		synctest.Wait()
+		if eng.holds().loginPending || eng.syncBlocked() {
+			t.Fatalf("SetVisible(true) did not confirm pending account check (loginPending=%v, blocked=%v)",
+				eng.holds().loginPending, eng.syncBlocked())
 		}
 	})
 }

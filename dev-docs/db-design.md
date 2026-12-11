@@ -168,7 +168,7 @@ type FolderRecord struct {
    the baseline next advances. A rebuild would cost more than it saves: it drops every merge base and every record of an offline
    deletion.
    - If `clientId` is ever replaced, older baselines stop matching it and so stop counting as authored here, with no cleanup step.
-5. **Periodic & Initial Full Scan**: Runs when `!Initialized` or when `FullScanIntervalMin` has elapsed (respecting `FullScanMinSpacingMin` across sessions), continuing the round-robin cycle over Drive folder IDs from `NextFolderID`, to audit Drive duplicates and recover any unseen remote shifts. Initialized routine startups skip Full Scan and rely on the persisted `changeToken`, `StartupLocalDiff`, and `meta["retryPaths"]`.
+5. **Periodic & Initial Full Scan**: Runs when `!Initialized` (resuming without waiting) or when `FullScanIntervalMin` has elapsed (respecting internal 10-minute retry spacing across sessions), continuing the round-robin cycle over Drive folder IDs from `NextFolderID`, to audit Drive duplicates and recover any unseen remote shifts. Initialized routine startups skip Full Scan and rely on the persisted `changeToken`, `StartupLocalDiff`, and `meta["retryPaths"]`.
 
 ## 5. `syncstate.Store` Interface & Transactions
 

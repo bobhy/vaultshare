@@ -39,10 +39,10 @@ import { parseLogEntries } from './wasm/validators';
 export const PREV_QUIT_LOGS_KEY = 'vaultshare:prevQuitLogs';
 
 /** Duration away after which returning to foreground triggers a local stat diff + closed-gate drain. */
-export const LONG_ABSENCE_MS = 60_000;
+export const LONG_ABSENCE_MS = 300_000;
 
 /** Delay after desktop window blur before flushing open editors (avoids brief focus dips). */
-export const DESKTOP_BLUR_FLUSH_DELAY_MS = 1_500;
+export const DESKTOP_BLUR_FLUSH_DELAY_MS = 10_000;
 
 const QUIT_LOG_WINDOW_MS = 5000;
 const QUIT_LOG_CAPTURE_TIMEOUT_MS = 500;

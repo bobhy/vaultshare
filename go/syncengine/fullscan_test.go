@@ -97,9 +97,11 @@ func TestFirstScanWaitsForTheDrain(t *testing.T) {
 
 // TestAutoScanSpacingAcrossSessions covers Simplification 2 + scan spacing:
 //   - when a scan completed recently (within FullScanIntervalMin), startup does
-//     not run a routine Full Scan even after FullScanMinSpacingMin passes;
-//   - when a scan is due (overdue beyond FullScanIntervalMin), and the previous
-//     session started one 2 minutes ago, it waits until FullScanMinSpacingMin.
+//     not run a routine Full Scan even after autoScanRetrySpacing passes;
+//   - when a scan is overdue (overdue beyond FullScanIntervalMin), and the previous
+//     session started one 2 minutes ago, it waits until autoScanRetrySpacing;
+//   - when Initialized is false (interrupted initial setup), startup resumes
+//     without waiting for autoScanRetrySpacing.
 func TestAutoScanSpacingAcrossSessions(t *testing.T) {
 	t.Run("recent scan is not repeated on startup", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -146,6 +148,28 @@ func TestAutoScanSpacingAcrossSessions(t *testing.T) {
 			}
 			if d := at.Sub(start); d < 8*time.Minute || d > 8*time.Minute+5*time.Second {
 				t.Fatalf("the scan ran at +%s, want +8m (10m after the last scan started)", d)
+			}
+		})
+	})
+
+	t.Run("interrupted initial scan resumes without waiting for retry spacing", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			store := syncstate.NewMemoryStore()
+			start := time.Now()
+			if err := store.PutMeta(context.Background(), syncstate.MetaKeyFullScan, syncstate.FullScanMeta{
+				Initialized:     false,
+				LastStartedAtMs: start.Add(-2 * time.Minute).UnixMilli(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			_, calls := liveInBubble(t, store, 0)
+			synctest.Wait()
+			at, ok := calls.first("scan")
+			if !ok {
+				t.Fatalf("uninitialized vault did not resume initial Full Scan")
+			}
+			if d := at.Sub(start); d > time.Minute {
+				t.Fatalf("initial scan waited %s, want immediate resume", d)
 			}
 		})
 	})

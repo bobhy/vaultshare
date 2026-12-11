@@ -65,29 +65,24 @@ type PluginSettings struct {
 	// QuitFlushTimeoutMs bounds how long Obsidian waits on quit to poll Drive,
 	// save open files, and flush high-priority work. 0 disables flushing on quit.
 	QuitFlushTimeoutMs int `json:"quitFlushTimeoutMs"`
-	// FullScanMinSpacingMin is the shortest time, in minutes, between the starts
-	// of two automatic Full Scans, across sessions too: a due scan waits if
-	// another started within this window. A scan the user asks for runs at once.
-	FullScanMinSpacingMin int `json:"fullScanMinSpacingMin"`
 }
 
 // DefaultSettings returns the canonical default settings for VaultShare V2.
 func DefaultSettings() PluginSettings {
 	return PluginSettings{
-		SyncRootFolder:        "",
-		SyncResolution:        []string{ResolutionMerge, ResolutionKeepNewest, ResolutionManual},
-		DisableTextMerge:      false,
-		LocalDebounceMs:       10000,
-		LocalMaxWaitMs:        60000,
-		DrivePollActiveMs:     30000,
-		DrivePollIdleMs:       600000,
-		FullScanIntervalMin:   1440,
-		MaxPendingRequests:    3,
-		LogMinSeverity:        LogInfo,
-		LogHorizon:            500,
-		OpenLockTimeoutMs:     5000,
-		QuitFlushTimeoutMs:    5000,
-		FullScanMinSpacingMin: 10,
+		SyncRootFolder:      "",
+		SyncResolution:      []string{ResolutionMerge, ResolutionKeepNewest, ResolutionManual},
+		DisableTextMerge:    false,
+		LocalDebounceMs:     30000,
+		LocalMaxWaitMs:      300000,
+		DrivePollActiveMs:   60000,
+		DrivePollIdleMs:     600000,
+		FullScanIntervalMin: 1440,
+		MaxPendingRequests:  3,
+		LogMinSeverity:      LogInfo,
+		LogHorizon:          500,
+		OpenLockTimeoutMs:   5000,
+		QuitFlushTimeoutMs:  5000,
 	}
 }
 
@@ -130,13 +125,6 @@ func NormalizeSettings(cfg PluginSettings) PluginSettings {
 	case LogDebug, LogInfo, LogWarning, LogError:
 	default:
 		cfg.LogMinSeverity = def.LogMinSeverity
-	}
-
-	if cfg.FullScanMinSpacingMin <= 0 {
-		cfg.FullScanMinSpacingMin = def.FullScanMinSpacingMin
-	} else if cfg.FullScanMinSpacingMin > cfg.FullScanIntervalMin {
-		// The spacing can't exceed the periodic interval it limits.
-		cfg.FullScanMinSpacingMin = cfg.FullScanIntervalMin
 	}
 
 	if cfg.OpenLockTimeoutMs < 0 {

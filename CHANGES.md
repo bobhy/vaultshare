@@ -2,12 +2,31 @@
 
 ## [unreleased]
 
+A big chunk of this release iinvolved reworking sync triggering to reduce network overhead while retaining good sync fidelity for (what I deem) common usage scenarios.
+1. most of the time, only one client is active at a time, so there's no need for a second client to frantically check for changes when a first client is editing a file.  
+It's enough for the second client to be sure to sync up when it becomes active (meaning opens or gains focus, etc).  
+The downside is we don't support low-latency collaboration on the same file among multiple active clients.  If you want that, use Google Docs!
+2. most of the time, client needs to see changes to multiple files in the vault in order to render the currently open file correctly.  E.g, with DataView or Tasks plugin, current page displays query results from other pages.
+So we don't need a specialized mechanism to track just the currently opened file.  
+Downside: we depend on google drive `changes.list` to track all Drive changes, and that has a minimum lag of a few seconds.  It means the file you are currently viewing can flicker and get updated while you're working with it.
+When this happens, we try to buffer any changes you might have been making and to keep the cursor where it was, but it might not be perfect.  And we'd like to hear from you if you don't like it!
+
+Significant individual behavior changes flagged "efficiency:...".
+
 ### Added
 - **github workflow Build and test**: Runs Go and Vitest tests in CI.
+- **efficiency:look for sync work on file or app lifecycle events**: this, on the assumption that we have not been polling frantically 
+so may have accumulated a backlog of changes the local or a remote user now needs to see. Specifically added new checks when leaving a file tab, hiding the view, 
+app blur and focus (desktop only) and when resuming a session with open tabs.
 
 ### Changed
 - **release workflow**: validates version being released in `manifest.json` so release always matches plugin declared version.
 - **minimize conflict regions**: Ensure that the base and alternatives within a marked conflict region will never all start with or end with identical line(s).
+
+### Removed
+- **efficiency: Full Scan no longer done at plugin startup**:  But it continues to be done at setup for initialization and every 24h to catch external changes (and is available manually).
+- **efficiency: Specialized sync tracking for open file**: Now, we poll for changes to *all* Drive files in one request (`changes.list`) and push changes to all local files as we get notified about them.  
+This allowed substantial simplification to the code base without losing any truly useful capability. (sez me!)
 
 ## [2.1.0] - 2026-12-05
 Stable-ish.  Beta!
@@ -22,6 +41,10 @@ Stable-ish.  Beta!
 - **Log quit Obsidian handling**: Plugin log for next session starts off with last 5 seconds of events at end of previous plugin obsidian session.  
 This allows capturing errors in quit handling of previous session, if any.
 - **Auto-dismissing routine notices**: routine success notices now use Obsidian's standard auto-dismiss timeout (~5 s), while errors, warnings, and important state changes stay until dismissed.
+- **efficiency: updated defaults for timers**: with the goal of reducing unproductive Drive traffic.
+  - Local Debounce 10 sec => 30 sec - so a short pause for thinking doesn't trigger a full file upload.  We added a catch-all sync check on all the ways of leaving the file.  But this may still be too short!
+  - Local Max Wait 60 sec => 300 sec - (applies to continuous, steady, sustained file changes, not a common live user scenario)  If you keep doing changes more rapidly than local debounce, this timer forces an eventual sync.
+  - drive poll active 30 sec => 60 sec - this becomes the worst case latency if some other client is changing files that you do not have open.  
 
 ### Fixed
 - **Clean plugin unload & reload**: disabling or reloading VaultShare no longer triggers uncaught `Go program has already exited` JavaScript errors from pending Wasm promises or idle runtime timers.
