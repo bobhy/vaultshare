@@ -1,6 +1,6 @@
 # Changelog
 
-## [unreleased]
+## [2.2.0] - 2026-12-10
 
 Still in beta!
 
