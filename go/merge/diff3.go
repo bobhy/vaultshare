@@ -368,6 +368,8 @@ func patienceAnchors(a, b []int32) []matchPair {
 }
 
 // Diff3Merge performs a 3-way line merge of a (local) and b (remote) against o (base).
+// Minimizes conflict hunk by hoisting leading and trailing lines shared by all three sides
+// into adjacent OK regions.
 func Diff3Merge(a, o, b []string) []MergeRegion {
 	hunksA := DiffIndices(o, a)
 	hunksB := DiffIndices(o, b)
@@ -470,13 +472,16 @@ func Diff3Merge(a, o, b []string) []MergeRegion {
 		case slices.Equal(aSlice, bSlice):
 			emitOK(aSlice)
 		default:
+			pre, suf, trimmed := trimCommonConflictBounds([][]string{oSlice, aSlice, bSlice})
+			emitOK(pre)
 			regions = append(regions, MergeRegion{
 				Conflict: &ConflictHunk{
-					O: slices.Clone(oSlice),
-					A: slices.Clone(aSlice),
-					B: slices.Clone(bSlice),
+					O: slices.Clone(trimmed[0]),
+					A: slices.Clone(trimmed[1]),
+					B: slices.Clone(trimmed[2]),
 				},
 			})
+			emitOK(suf)
 		}
 
 		basePos = spanEnd
@@ -499,4 +504,69 @@ func hunksOverlap(spanStart, spanEnd, hStart, hEnd int) bool {
 		return spanStart <= hStart && hStart < spanEnd
 	}
 	return hStart < spanEnd && spanStart < hEnd
+}
+
+// trimCommonConflictBounds finds the longest prefix and suffix shared by every
+// slice in segs (prefix first, then suffix on the remaining lines so a single
+// line is never consumed twice). Returned slices alias segs.
+func trimCommonConflictBounds(segs [][]string) (prefix, suffix []string, trimmed [][]string) {
+	if len(segs) == 0 {
+		return nil, nil, segs
+	}
+	minLen := len(segs[0])
+	for _, s := range segs[1:] {
+		if len(s) < minLen {
+			minLen = len(s)
+		}
+	}
+	if minLen == 0 {
+		return nil, nil, segs
+	}
+
+	pre := 0
+	for pre < minLen {
+		line := segs[0][pre]
+		allMatch := true
+		for _, s := range segs[1:] {
+			if s[pre] != line {
+				allMatch = false
+				break
+			}
+		}
+		if !allMatch {
+			break
+		}
+		pre++
+	}
+
+	suf := 0
+	for suf < minLen-pre {
+		line := segs[0][len(segs[0])-1-suf]
+		allMatch := true
+		for _, s := range segs[1:] {
+			if s[len(s)-1-suf] != line {
+				allMatch = false
+				break
+			}
+		}
+		if !allMatch {
+			break
+		}
+		suf++
+	}
+
+	if pre == 0 && suf == 0 {
+		return nil, nil, segs
+	}
+	trimmed = make([][]string, len(segs))
+	for i, s := range segs {
+		trimmed[i] = s[pre : len(s)-suf]
+	}
+	if pre > 0 {
+		prefix = segs[0][:pre]
+	}
+	if suf > 0 {
+		suffix = segs[0][len(segs[0])-suf:]
+	}
+	return prefix, suffix, trimmed
 }

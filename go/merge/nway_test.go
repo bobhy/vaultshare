@@ -527,3 +527,200 @@ func TestKeepBothMalformedFallbackAndConflictedBase(t *testing.T) {
 		}
 	})
 }
+
+func TestConflictRegionSharedBoundaryLines(t *testing.T) {
+	type wantSeg struct {
+		stable []string   // non-nil for a stable line run (prefix, between regions, suffix, or clean output)
+		region [][]string // non-nil for a conflict region: index 0 = base, index 1.. = alternatives (order-independent)
+	}
+
+	assertSegmentsMatch := func(t *testing.T, label string, got []Segment, want []wantSeg) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("%s: got %d segments, want %d\ngot: %+v", label, len(got), len(want), got)
+		}
+		for i := range want {
+			if want[i].region == nil {
+				if got[i].Kind != "stable" {
+					t.Errorf("%s seg[%d] kind = %q, want \"stable\"", label, i, got[i].Kind)
+					continue
+				}
+				if !slices.Equal(got[i].Lines, want[i].stable) {
+					t.Errorf("%s seg[%d] stable = %q, want %q", label, i, got[i].Lines, want[i].stable)
+				}
+				continue
+			}
+
+			if got[i].Kind != "region" || got[i].Region == nil {
+				t.Errorf("%s seg[%d] kind = %q, want \"region\"", label, i, got[i].Kind)
+				continue
+			}
+			gotBase := baseSegmentOf(got[i].Region)
+			wantBase := want[i].region[0]
+			if !slices.Equal(gotBase, wantBase) {
+				t.Errorf("%s seg[%d] base = %q, want %q", label, i, gotBase, wantBase)
+			}
+			var gotAlts [][]string
+			for _, seg := range got[i].Region.Segments {
+				if seg.Label != BaseLabel {
+					gotAlts = append(gotAlts, seg.Lines)
+				}
+			}
+			wantAlts := want[i].region[1:]
+			if len(gotAlts) != len(wantAlts) {
+				t.Errorf("%s seg[%d] got %d alternatives (%q), want %d (%q)",
+					label, i, len(gotAlts), gotAlts, len(wantAlts), wantAlts)
+				continue
+			}
+			used := make([]bool, len(wantAlts))
+			for _, ga := range gotAlts {
+				matched := false
+				for j, wa := range wantAlts {
+					if !used[j] && slices.Equal(ga, wa) {
+						used[j] = true
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					t.Errorf("%s seg[%d] unexpected alternative %q; want %q",
+						label, i, ga, wantAlts)
+				}
+			}
+		}
+	}
+
+	tests := []struct {
+		name   string
+		inputs []string  // index 0 = base, index 1.. = alternative versions (\n-separated)
+		want   []wantSeg // full expected output: interleaved stable line runs and conflict regions
+	}{
+		{
+			name:   "all segments share identical last line",
+			inputs: []string{"A\nX\nY", "Y", "B1\nY"},
+			want: []wantSeg{
+				{region: [][]string{{"A", "X"}, nil, {"B1"}}},
+				{stable: []string{"Y"}},
+			},
+		},
+		{
+			name:   "all segments share identical first line",
+			inputs: []string{"X\nM\nZ\nW\nZ", "X\nM\nZ\nA1", "X\nM\nZ"},
+			want: []wantSeg{
+				{stable: []string{"X", "M", "Z"}},
+				{region: [][]string{{"W", "Z"}, {"A1"}, nil}},
+			},
+		},
+		{
+			name:   "markdown blank line shared as last line across all segments",
+			inputs: []string{"# Notes\n\nold item\n\n# Footer", "# Notes\n\n# Footer", "# Notes\nnew item\n\n# Footer"},
+			want: []wantSeg{
+				{stable: []string{"# Notes"}},
+				{region: [][]string{{"", "old item"}, nil, {"new item"}}},
+				{stable: []string{"", "# Footer"}},
+			},
+		},
+		{
+			name:   "markdown code fence shared as first line across all segments",
+			inputs: []string{"# Title\nIntro\n```\nold code\n```", "# Title\nIntro\n```\nnew code", "# New Title\nIntro\n```"},
+			want: []wantSeg{
+				{stable: []string{"# New Title", "Intro", "```"}},
+				{region: [][]string{{"old code", "```"}, {"new code"}, nil}},
+			},
+		},
+		{
+			name:   "multiple shared trailing lines across all segments",
+			inputs: []string{"Y1\nY2\nX\nY1\nY2", "Y1\nY2", "B1\nY1\nY2"},
+			want: []wantSeg{
+				{region: [][]string{{"Y1", "Y2", "X"}, nil, {"B1"}}},
+				{stable: []string{"Y1", "Y2"}},
+			},
+		},
+		{
+			name:   "multiple shared leading lines across all segments",
+			inputs: []string{"X\nM\nZ1\nZ2\nW\nZ1\nZ2", "X\nM\nZ1\nZ2\nA1", "X2\nM\nZ1\nZ2"},
+			want: []wantSeg{
+				{stable: []string{"X2", "M", "Z1", "Z2"}},
+				{region: [][]string{{"W", "Z1", "Z2"}, {"A1"}, nil}},
+			},
+		},
+		{
+			name:   "3-version conflict where all segments share both first and last line",
+			inputs: []string{"X\nM\nZ\nW\nZ", "X\nM\nZ", "X2\nM\nZ", "X\nM\nZ\nV3\nZ"},
+			want: []wantSeg{
+				{stable: []string{"X2", "M", "Z"}},
+				{region: [][]string{{"W", "Z"}, nil, {"V3", "Z"}}},
+			},
+		},
+		{
+			name:   "alternatives share first and last lines while base differs",
+			inputs: []string{"orig", "same-first\nv1-mid\nsame-last", "same-first\nv2-mid\nsame-last"},
+			want: []wantSeg{
+				{region: [][]string{{"orig"}, {"same-first", "v1-mid", "same-last"}, {"same-first", "v2-mid", "same-last"}}},
+			},
+		},
+		{
+			name:   "alternatives share first and last lines on empty base insertion",
+			inputs: []string{"top\nbottom", "top\nsame-first\nv1-mid\nsame-last\nbottom", "top\nsame-first\nv2-mid\nsame-last\nbottom"},
+			want: []wantSeg{
+				{stable: []string{"top"}},
+				{region: [][]string{nil, {"same-first", "v1-mid", "same-last"}, {"same-first", "v2-mid", "same-last"}}},
+				{stable: []string{"bottom"}},
+			},
+		},
+		{
+			name:   "base shares first line with one alt and last line with the other",
+			inputs: []string{"L1\nL2\nL3", "L1\nA2\nA3", "B1\nB2\nL3"},
+			want: []wantSeg{
+				{region: [][]string{{"L1", "L2", "L3"}, {"L1", "A2", "A3"}, {"B1", "B2", "L3"}}},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			base := tc.inputs[0]
+			versions := tc.inputs[1:]
+			wantConflict := slices.ContainsFunc(tc.want, func(s wantSeg) bool { return s.region != nil })
+
+			res := ReconcileVersions(base, true, versions, MarkerStyleBacktick)
+			t.Logf("output:\n%s", res.Content)
+
+			if !wantConflict {
+				if res.Kind != "clean" || HasConflictMarkers(res.Content) {
+					t.Fatalf("ReconcileVersions() = %+v, want clean with no conflict regions", res)
+				}
+			} else if res.Kind != "folded" {
+				t.Fatalf("ReconcileVersions() = %+v, want kind=folded", res)
+			}
+
+			parsed, ok := ParseConflictFile(res.Content)
+			if !ok {
+				t.Fatalf("ParseConflictFile failed:\n%s", res.Content)
+			}
+			assertSegmentsMatch(t, "ReconcileVersions", parsed.Segments, tc.want)
+
+			if len(versions) == 2 && !slices.ContainsFunc(tc.inputs, HasConflictMarkers) {
+				regions := Diff3Merge(splitLines(versions[0]), splitLines(base), splitLines(versions[1]))
+				gotDiff3 := make([]Segment, 0, len(regions))
+				for _, r := range regions {
+					if r.Conflict == nil {
+						gotDiff3 = append(gotDiff3, Segment{Kind: "stable", Lines: r.OK})
+					} else {
+						gotDiff3 = append(gotDiff3, Segment{
+							Kind: "region",
+							Region: &ConflictRegion{
+								Segments: []RegionSegment{
+									{Label: BaseLabel, Lines: r.Conflict.O},
+									{Label: "A1", Lines: r.Conflict.A},
+									{Label: "A2", Lines: r.Conflict.B},
+								},
+							},
+						})
+					}
+				}
+				assertSegmentsMatch(t, "Diff3Merge", gotDiff3, tc.want)
+			}
+		})
+	}
+}

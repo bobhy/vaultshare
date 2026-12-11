@@ -7,6 +7,7 @@
 
 ### Changed
 - **release workflow**: validates version being released in `manifest.json` so release always matches plugin declared version.
+- **minimize conflict regions**: Ensure that the base and alternatives within a marked conflict region will never all start with or end with identical line(s).
 
 ## [2.1.0] - 2026-12-05
 Stable-ish.  Beta!
