@@ -98,6 +98,7 @@ standalone copy. See `.agents/README.md` for how to add skills and rules.
   section; it fails, before bumping anything, unless there is exactly one such section.
 - The GitHub release tag must equal `manifest.json`'s `version` exactly (no `v` prefix). Attach
   `manifest.json`, `main.js` and `styles.css`.
+- Pushing the tag triggers `.github/workflows/release.yml` to create a **draft** GitHub release; publish it on GitHub or with `gh release edit <version> --draft=false`.
 
 ## References
 

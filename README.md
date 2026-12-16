@@ -133,22 +133,23 @@ Always edit `AGENTS.md` or add files under `.agents/` rather than modifying the 
 ## Releasing new versions
 
 0. Maintain changelog entries during development in `[unreleased]` in `CHANGES.md`. 
-1. Run the checks:
-    `npm run test:go && npm test && npm run build && npm run lint`
+1. Run the checks:  
+    `npm run test:go && npm test && npm run build && npm run lint`  
   (Optionally run `npm run test:live` against test1.)
-  2. Bump the version:
-    `npm version patch`   # or minor / major
+  2. Bump the version:  
+    `npm version patch`   # or minor / major  
   This updates ## [unreleased] in CHANGES.md to ## [<version>], updates version in `package.json`, `manifest.json`, `versions.json`, commits all
   and creates the <version> tag in git (no v prefix, per .npmrc).
-  3. Push main and the new git tag:
-    `git push origin main && git push origin <version>`
-
+  3. Push main and the new git tag:  
+    `git push origin main --follow-tags`  
   4. GitHub Actions builds the draft release (.github/workflows/release.yml):
       • Builds main.js, attests build provenance, extracts the ## [<tag>] section from CHANGES.md as the
       release notes (falling back to --generate-notes if empty), and creates a draft release with main.js,
       manifest.json, and styles.css attached.
-  5. (Review and) publish the draft release on GitHub (or from cli: `gh release edit <version> --draft=false`).
-  6. Rinse, later, repeat.  Go to 0.
+  5. (Review and) publish the draft release on GitHub 
+     or from cli:  
+	 `gh release edit <version> --draft=false`  
+  6. Rinse, lather, repeat.  Go to 0.
 
 ## References
 
