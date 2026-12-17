@@ -24,6 +24,7 @@ describe('GlobalStatusIndicator', () => {
 		const callbacks = {
 			onOpenStatus: vi.fn(),
 			onOpenSettings: vi.fn(),
+			onOpenInitialSync: vi.fn(),
 			onOpenReconcile: vi.fn(),
 			onFlush: vi.fn(),
 		};
@@ -33,13 +34,29 @@ describe('GlobalStatusIndicator', () => {
 		const pendingBtn = statusBar.querySelector('.vaultshare-pending') as HTMLButtonElement;
 		const conflictBtn = statusBar.querySelector('.vaultshare-conflict-pill') as HTMLButtonElement;
 
+		// Always renders "Sync" label with normal text styling (never .is-idle).
+		expect(pendingBtn.textContent).toContain('Sync');
+		expect(pendingBtn.classList.contains('is-idle')).toBe(false);
+
 		// Signed out -> clicking status button opens settings.
 		statusBtn.click();
 		expect(callbacks.onOpenSettings).toHaveBeenCalledTimes(1);
 		expect(conflictBtn.classList.contains('is-hidden')).toBe(true);
 
-		// Running with 2 conflicts -> clicking status opens status view, conflict pill visible.
-		indicator.update({ ...INITIAL_GLOBAL_STATUS, needsLogin: false, conflictsTotal: 2, pendingWork: 1 });
+		// Awaiting initial sync -> clicking status or Sync button opens Initial Sync modal.
+		indicator.update({ ...INITIAL_GLOBAL_STATUS, needsLogin: false, awaitingInitialSync: true });
+		statusBtn.click();
+		pendingBtn.click();
+		expect(callbacks.onOpenInitialSync).toHaveBeenCalledTimes(2);
+
+		// Running with 2 conflicts -> clicking status opens status view, Sync runs flush, conflict pill visible.
+		indicator.update({
+			...INITIAL_GLOBAL_STATUS,
+			needsLogin: false,
+			awaitingInitialSync: false,
+			conflictsTotal: 2,
+			pendingWork: 1,
+		});
 		statusBtn.click();
 		pendingBtn.click();
 		conflictBtn.click();
@@ -47,6 +64,8 @@ describe('GlobalStatusIndicator', () => {
 		expect(callbacks.onOpenStatus).toHaveBeenCalledTimes(1);
 		expect(callbacks.onFlush).toHaveBeenCalledTimes(1);
 		expect(callbacks.onOpenReconcile).toHaveBeenCalledTimes(1);
+		expect(pendingBtn.textContent).toContain('Sync');
+		expect(pendingBtn.textContent).toContain('1');
 		expect(conflictBtn.classList.contains('is-hidden')).toBe(false);
 		expect(conflictBtn.textContent).toContain('2');
 	});
@@ -72,6 +91,7 @@ describe('GlobalStatusIndicator', () => {
 		const callbacks = {
 			onOpenStatus: vi.fn(),
 			onOpenSettings: vi.fn(),
+			onOpenInitialSync: vi.fn(),
 			onOpenReconcile: vi.fn(),
 			onFlush: vi.fn(),
 		};
@@ -85,14 +105,17 @@ describe('GlobalStatusIndicator', () => {
 		// First ribbon is pending flush; second is status/reconcile/settings.
 		ribbonCallbacks[0]?.();
 		expect(callbacks.onFlush).toHaveBeenCalledTimes(1);
+		expect(ribbonEls[0]?.getAttribute('aria-label')).toBe('Sync');
 
 		ribbonCallbacks[1]?.();
 		expect(callbacks.onOpenSettings).toHaveBeenCalledTimes(1);
 
 		indicator.update({ ...INITIAL_GLOBAL_STATUS, needsLogin: false, conflictsTotal: 3, pendingWork: 2 });
-		expect(ribbonEls[0]?.textContent).toContain('2');
+		expect(ribbonEls[0]?.getAttribute('aria-label')).toBe('Sync (2 pending)');
+		expect(ribbonEls[0]?.getAttribute('title')).toBe('Sync (2 pending)');
 		expect(ribbonEls[1]?.getAttribute('data-icon')).toBe('alert-triangle');
 		expect(ribbonEls[1]?.getAttribute('aria-label')).toMatch(/3 conflict/);
+		expect(pill?.querySelector('.vaultshare-pending')?.textContent).toContain('Sync');
 		expect(pill?.querySelector('.vaultshare-pending')?.textContent).toContain('2');
 		expect(pill?.querySelector('.vaultshare-conflict-pill')?.textContent).toContain('3');
 		(pill?.querySelector('.vaultshare-conflict-pill') as HTMLButtonElement | null)?.click();
@@ -127,6 +150,7 @@ describe('GlobalStatusIndicator', () => {
 		const callbacks = {
 			onOpenStatus: vi.fn(),
 			onOpenSettings: vi.fn(),
+			onOpenInitialSync: vi.fn(),
 			onOpenReconcile: vi.fn(),
 			onFlush: vi.fn(),
 		};

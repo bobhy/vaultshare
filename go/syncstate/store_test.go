@@ -143,7 +143,7 @@ func TestCacheMetaRoundTripAndResetSyncScope(t *testing.T) {
 		cache.PutEngineState(ctx, EngineStateMeta{Paused: true}),
 		cache.PutSyncRoot(ctx, SyncRootMeta{RootFolderID: "r1", RootFolderName: "VaultA"}),
 		cache.PutChangeToken(ctx, ChangeTokenMeta{StartPageToken: "tok-99", UpdatedAtMs: 1234}),
-		cache.PutFullScan(ctx, FullScanMeta{Initialized: true, LastStartedAtMs: 100, LastCompletedAtMs: 200}),
+		cache.PutSession(ctx, SessionMeta{State: SessionStateDone, Policy: InitialPolicyMerge, StartedAtMs: 100, LastCompletedAtMs: 200, NextFolderID: "f-2"}),
 		cache.PutRetryPaths(ctx, []string{"b.md", "a.md", "b.md", ""}),
 		cache.PutDriveAccount(ctx, DriveAccountMeta{PermissionID: "perm-1"}),
 		cache.PutFile(ctx, FileRecord{Path: "a.md", Conflict: &ConflictState{Kind: ConflictMarkers}}),
@@ -159,8 +159,8 @@ func TestCacheMetaRoundTripAndResetSyncScope(t *testing.T) {
 	if reloaded.ClientID().ID != "client-uuid" || !reloaded.EngineState().Paused {
 		t.Fatalf("client/engine meta mismatch: %+v %+v", reloaded.ClientID(), reloaded.EngineState())
 	}
-	if reloaded.ChangeToken().StartPageToken != "tok-99" || !reloaded.FullScan().Initialized {
-		t.Fatalf("token/fullscan mismatch: %+v %+v", reloaded.ChangeToken(), reloaded.FullScan())
+	if reloaded.ChangeToken().StartPageToken != "tok-99" || reloaded.Session().State != SessionStateDone || reloaded.Session().NextFolderID != "f-2" {
+		t.Fatalf("token/session mismatch: %+v %+v", reloaded.ChangeToken(), reloaded.Session())
 	}
 	if got, want := reloaded.RetryPaths(), []string{"a.md", "b.md"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("retryPaths = %v, want %v", got, want)
@@ -172,15 +172,20 @@ func TestCacheMetaRoundTripAndResetSyncScope(t *testing.T) {
 		t.Fatalf("ConflictCounts mismatch: %+v", c)
 	}
 
-	// ResetSyncScope clears files/folders/syncRoot/changeToken/fullScan but keeps clientId, engineState & driveAccount.
+	// ResetSyncScope clears files/folders/syncRoot/changeToken/session but keeps clientId, engineState & driveAccount.
 	if err := reloaded.ResetSyncScope(ctx); err != nil {
 		t.Fatalf("ResetSyncScope: %v", err)
 	}
 	if len(reloaded.ListFiles()) != 0 || len(reloaded.ListFolders()) != 0 {
 		t.Fatal("files/folders not cleared by ResetSyncScope")
 	}
-	if reloaded.ChangeToken().StartPageToken != "" || reloaded.SyncRoot().RootFolderID != "" || reloaded.FullScan().Initialized || len(reloaded.RetryPaths()) != 0 {
-		t.Fatal("syncRoot/changeToken/fullScan/retryPaths not cleared by ResetSyncScope")
+	sessAfterReset := reloaded.Session()
+	if reloaded.ChangeToken().StartPageToken != "" || reloaded.SyncRoot().RootFolderID != "" || sessAfterReset.State != SessionStatePending || sessAfterReset.ForcePrompt || sessAfterReset.LastCompletedAtMs != 0 || len(reloaded.RetryPaths()) != 0 {
+		t.Fatalf("syncRoot/changeToken/session/retryPaths not reset cleanly: tok=%+v root=%+v sess=%+v retries=%v", reloaded.ChangeToken(), reloaded.SyncRoot(), sessAfterReset, reloaded.RetryPaths())
+	}
+	reloadedAgain := reloadCache(t, store)
+	if got := reloadedAgain.Session(); got != DefaultSessionMeta(false) {
+		t.Fatalf("persisted session after ResetSyncScope = %+v, want %+v", got, DefaultSessionMeta(false))
 	}
 	if reloaded.ClientID().ID != "client-uuid" || !reloaded.EngineState().Paused {
 		t.Fatal("clientId or engineState lost during ResetSyncScope")
@@ -234,6 +239,7 @@ func TestClearAllKeepsDriveAccount(t *testing.T) {
 	for _, err := range []error{
 		cache.PutDriveAccount(ctx, DriveAccountMeta{PermissionID: "perm-1", CheckPending: true}),
 		cache.PutClientID(ctx, ClientIDMeta{ID: "client-uuid"}),
+		cache.PutSession(ctx, SessionMeta{State: SessionStateDone, Policy: InitialPolicyMerge, LastCompletedAtMs: 500}),
 		cache.PutRetryPaths(ctx, []string{"x.md"}),
 		cache.PutFile(ctx, FileRecord{Path: "a.md"}),
 	} {
@@ -251,6 +257,12 @@ func TestClearAllKeepsDriveAccount(t *testing.T) {
 	}
 	if cache.DriveAccount().PermissionID != "perm-1" {
 		t.Fatalf("the cache dropped driveAccount on ClearAll")
+	}
+	if got := reloaded.Session(); got != DefaultSessionMeta(true) {
+		t.Fatalf("persisted session after ClearAll = %+v, want %+v", got, DefaultSessionMeta(true))
+	}
+	if got := cache.Session(); got != DefaultSessionMeta(true) {
+		t.Fatalf("cached session after ClearAll = %+v, want %+v", got, DefaultSessionMeta(true))
 	}
 	if reloaded.ClientID().ID != "" || len(reloaded.ListFiles()) != 0 || len(reloaded.RetryPaths()) != 0 {
 		t.Fatalf("ClearAll must still clear everything else")

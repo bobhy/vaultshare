@@ -131,15 +131,6 @@ func (e *Engine) processVaultEventOrdered(ctx context.Context, ev settings.Vault
 	}
 
 	switch ev.Kind {
-	case "open":
-		if ev.IsFolder {
-			return nil
-		}
-		// Fresh on focus: look for changes via changes.list without enqueuing a blind file task.
-		e.noteActivity(activityLocal)
-		e.send(msgRequestPoll{})
-		return nil
-
 	case "rename":
 		oldPath := normalizeRelPath(ev.OldPath)
 		if oldPath == "" || oldPath == relPath || isExcludedPath(oldPath, e.vault.ConfigDir()) {
@@ -147,6 +138,9 @@ func (e *Engine) processVaultEventOrdered(ctx context.Context, ev settings.Vault
 		}
 		if e.consumeLocalEcho(relPath, ev.MTimeMs) {
 			return nil
+		}
+		if !ev.IsFolder && e.cache.Session().State == syncstate.SessionStateRunning {
+			e.markPostStartLocal(relPath)
 		}
 		if ev.IsFolder {
 			e.enqueueAction(SyncTask{
@@ -175,6 +169,9 @@ func (e *Engine) processVaultEventOrdered(ctx context.Context, ev settings.Vault
 		if e.consumeLocalEcho(relPath, ev.MTimeMs) {
 			return nil
 		}
+		if e.cache.Session().State == syncstate.SessionStateRunning {
+			e.markPostStartLocal(relPath)
+		}
 		if e.tryMatchCreateWithPendingDelete(ctx, relPath, ev.Size) {
 			return nil
 		}
@@ -189,8 +186,10 @@ func (e *Engine) processVaultEventOrdered(ctx context.Context, ev settings.Vault
 		if e.consumeLocalEcho(relPath, ev.MTimeMs) {
 			return nil
 		}
+		if e.cache.Session().State == syncstate.SessionStateRunning {
+			e.markPostStartLocal(relPath)
+		}
 		e.scheduleDebouncedEnqueue(relPath, "modify")
-		e.noteActivity(activityLocal)
 		return nil
 
 	case "delete":

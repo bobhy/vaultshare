@@ -42,7 +42,6 @@ func (e *Engine) UpdateSettings(ctx context.Context, cfg settings.PluginSettings
 		}
 	}
 
-	e.wakePoller()
 	e.emitGlobalStatusIfChanged()
 	return nil
 }
@@ -96,27 +95,34 @@ func (e *Engine) setRefreshTokenLocked(ctx context.Context, token string) error 
 	}
 	e.setLoginPending(false)
 
-	if _, err := e.ensureSyncRootID(ctx); err != nil && !errors.Is(err, errSyncRootMissing) {
-		e.handleIOError(err, "EnsureSyncRoot")
-		return err
-	}
-	if e.cache.ChangeToken().StartPageToken == "" {
-		tok, err := e.drive.GetStartPageToken(ctx)
-		if err != nil {
-			e.handleIOError(err, "GetStartPageToken")
+	if e.cache.Session().State == syncstate.SessionStatePending {
+		e.evaluatePendingInitialSync(ctx)
+	} else {
+		if _, err := e.ensureSyncRootID(ctx); err != nil && !errors.Is(err, errSyncRootMissing) {
+			e.handleIOError(err, "EnsureSyncRoot")
 			return err
 		}
-		if err := e.cache.PutChangeToken(ctx, syncstate.ChangeTokenMeta{
-			StartPageToken: tok,
-			UpdatedAtMs:    e.now().UnixMilli(),
-		}); err != nil {
-			return err
+		if e.cache.ChangeToken().StartPageToken == "" {
+			tok, err := e.drive.GetStartPageToken(ctx)
+			if err != nil {
+				e.handleIOError(err, "GetStartPageToken")
+				return err
+			}
+			if err := e.cache.PutChangeToken(ctx, syncstate.ChangeTokenMeta{
+				StartPageToken: tok,
+				UpdatedAtMs:    e.now().UnixMilli(),
+			}); err != nil {
+				return err
+			}
+		}
+		// Pull before push: drain the feed before anything else syncs.
+		call(e, func(r chan ack) any { return msgCloseGate{reply: r} })
+		if e.cache.Session().State == syncstate.SessionStateRunning && e.loopsActive() {
+			e.RequestFullScan()
 		}
 	}
 
 	e.log(settings.LogInfo, "Google Drive authorization updated", "")
-	// Pull before push: drain the feed before anything else syncs.
-	call(e, func(r chan ack) any { return msgCloseGate{reply: r} })
 	e.emitGlobalStatusIfChanged()
 	return nil
 }
@@ -187,43 +193,55 @@ func (e *Engine) TriggerFullScan(ctx context.Context) error {
 	return e.runFullScan(ctx)
 }
 
-// FlushPath waits for any already-queued vault events, then cancels any active
-// debounce timer for relPath and enqueues it at High priority. It returns
-// whether relPath had an active debounce timer to flush.
-func (e *Engine) FlushPath(ctx context.Context, relPath string) bool {
-	p := normalizeRelPath(relPath)
-	if isExcludedPath(p, e.vault.ConfigDir()) {
-		return false
-	}
+// TriggerEventSync drains eventCh, flushes all dirtyLocal / debounced edits
+// and held deletes onto PriorityHigh, and requests a coalesced changes.list poll.
+// When reason is "open" during an active initial sync session, an untouched file
+// is immediately enqueued at PriorityInteractive (with EarlyLock for "merge" and
+// "preferDrive", never for "preferLocal").
+func (e *Engine) TriggerEventSync(ctx context.Context, reason, rawPath string) {
 	e.drainVaultEvents(ctx)
-	return call(e, func(r chan bool) any { return msgFlushPath{path: p, reply: r} })
-}
-
-// FlushHighPriority flushes pending local debounces and held deletes, then waits
-// up to ctx deadline for all High-priority tasks to drain before sleep/suspend.
-func (e *Engine) FlushHighPriority(ctx context.Context) (bool, error) {
-	e.drainVaultEvents(ctx)
-	e.FlushDebounces()
+	e.FlushLocalChanges()
 	e.FlushPendingDeletes()
-	if e.syncBlocked() {
-		return false, nil
+	e.send(msgRequestPoll{})
+
+	if reason != "open" {
+		return
 	}
-	return e.await(ctx, func(r chan bool) any { return msgWaitHighDrained{reply: r} }), nil
+	p := normalizeRelPath(rawPath)
+	if p == "" || isExcludedPath(p, e.vault.ConfigDir()) {
+		return
+	}
+	sess := e.cache.Session()
+	if sess.State != syncstate.SessionStateRunning {
+		return
+	}
+	if rec, ok := e.cache.GetFile(p); ok && rec.LastSynced != nil {
+		return
+	}
+	if e.isPostStartLocal(p) {
+		return
+	}
+	if sess.Policy == syncstate.InitialPolicyPreferLocal {
+		e.enqueue(p, PriorityInteractive, "initial-open", 0)
+		return
+	}
+	e.enqueueRemote(p, PriorityInteractive, "initial-open")
 }
 
-// FlushAndPoll is FlushHighPriority with a poll first (the pending-work
-// indicator's click, and the Flush pending sync command): it flushes the local
-// hold-downs, asks for a changes.list poll and waits for that poll to finish,
-// so what it found is queued, then waits for High-priority work to drain.
-// Drained is true when all of that finished within ctx; DriveCheck says
-// whether the poll reached Drive, or was deferred behind a running Full Scan
-// (the local work is still flushed then).
-func (e *Engine) FlushAndPoll(ctx context.Context) settings.FlushResult {
+// FlushPending drains eventCh, flushes all dirtyLocal / debounced edits and
+// held deletes onto PriorityHigh, and waits up to ctx for High-priority work to
+// drain. When poll is true it first runs (or waits for) a changes.list poll.
+func (e *Engine) FlushPending(ctx context.Context, poll bool) settings.FlushResult {
 	e.drainVaultEvents(ctx)
-	e.FlushDebounces()
+	e.FlushLocalChanges()
 	e.FlushPendingDeletes()
 	if e.syncBlocked() {
 		return settings.FlushResult{}
+	}
+	if !poll {
+		return settings.FlushResult{
+			Drained: e.await(ctx, func(r chan bool) any { return msgWaitHighDrained{reply: r} }),
+		}
 	}
 	check := awaitReply(e, ctx, func(r chan string) any { return msgPollAndWait{reply: r} })
 	if check == "" {
@@ -268,16 +286,25 @@ func (e *Engine) GlobalStatus() settings.GlobalStatusEvent {
 func (e *Engine) GetStatusSnapshot() settings.SyncStatusSnapshot {
 	fs, lat, res := e.metrics.Snapshot()
 	qs := call(e, func(r chan queueStatus) any { return msgQueueCounts{reply: r} })
+	h := e.holds()
+	var pendingDel *settings.InitialDeleteGuard
+	if h.pendingInitDelCount > 0 {
+		pendingDel = &settings.InitialDeleteGuard{
+			Count: h.pendingInitDelCount,
+			Side:  h.pendingInitDelSide,
+		}
+	}
 	return settings.SyncStatusSnapshot{
-		Paused:     e.IsPaused(),
-		NeedsLogin: e.NeedsLogin(),
-		FullScan:   fs,
+		Paused:                h.paused,
+		NeedsLogin:            h.needsLogin,
+		AwaitingInitialSync:   h.awaitingInitialSync,
+		PendingInitialDeletes: pendingDel,
+		FullScan:              fs,
 		Queued: settings.QueueCounts{
 			High: qs.high,
 			Bulk: qs.bulk,
 		},
 		InFlight:           qs.inFlight,
-		PollIntervalMs:     qs.pollInterval.Milliseconds(),
 		HighPriLatencyMs:   lat,
 		StartupCatchUp:     e.metrics.CatchUp(),
 		SessionResolutions: res,
@@ -482,7 +509,11 @@ func (e *Engine) ClearAllState(ctx context.Context) error {
 		if err := e.ensureClientID(ctx); err != nil {
 			return err
 		}
+		e.cancelDriveProbe()
+		call(e, func(r chan ack) any { return msgClearInitialState{reply: r} })
+		call(e, func(r chan ack) any { return msgClearPostStartLocal{reply: r} })
 		e.setPaused(false)
+		e.setInitialHolds(false, true)
 		return nil
 	})
 	if err != nil {

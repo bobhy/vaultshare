@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	idbSchemaVersion = 1
+	idbSchemaVersion = 2
 	storeFiles       = "files"
 	storeFolders     = "folders"
 	storeMeta        = "meta"
@@ -418,6 +418,14 @@ func (s *idbStore) PutMeta(ctx context.Context, key string, value any) error {
 }
 
 func (s *idbStore) ResetSyncScope(ctx context.Context) error {
+	sessRaw, err := json.Marshal(syncstate.DefaultSessionMeta(false))
+	if err != nil {
+		return err
+	}
+	sessJS, err := s.marshalJS(metaRow{Key: syncstate.MetaKeySession, Value: sessRaw})
+	if err != nil {
+		return err
+	}
 	db, err := s.openDB(ctx)
 	if err != nil {
 		return err
@@ -445,17 +453,31 @@ func (s *idbStore) ResetSyncScope(ctx context.Context) error {
 		return err
 	}
 	for _, k := range syncstate.ResetSyncScopeMetaKeys {
+		if k == syncstate.MetaKeySession {
+			continue
+		}
 		if _, err := metaOS.Delete(js.ValueOf(k)); err != nil {
 			return err
 		}
 	}
+	if _, err := metaOS.Put(sessJS); err != nil {
+		return err
+	}
 	return tx.Await(ctx)
 }
 
-// ClearAll clears files and folders and deletes the meta rows in
-// syncstate.ClearAllMetaKeys, keeping driveAccount, all in one transaction (the
-// deletes are queued without awaiting, so the transaction can't auto-commit early).
+// ClearAll clears files and folders, deletes the meta rows in
+// syncstate.ClearAllMetaKeys (keeping driveAccount), and seeds
+// meta["session"] = {State: "pending", ForcePrompt: true} all in one transaction.
 func (s *idbStore) ClearAll(ctx context.Context) error {
+	sessRaw, err := json.Marshal(syncstate.DefaultSessionMeta(true))
+	if err != nil {
+		return err
+	}
+	sessJS, err := s.marshalJS(metaRow{Key: syncstate.MetaKeySession, Value: sessRaw})
+	if err != nil {
+		return err
+	}
 	db, err := s.openDB(ctx)
 	if err != nil {
 		return err
@@ -478,9 +500,15 @@ func (s *idbStore) ClearAll(ctx context.Context) error {
 		return err
 	}
 	for _, k := range syncstate.ClearAllMetaKeys {
+		if k == syncstate.MetaKeySession {
+			continue
+		}
 		if _, err := metaOS.Delete(js.ValueOf(k)); err != nil {
 			return err
 		}
+	}
+	if _, err := metaOS.Put(sessJS); err != nil {
+		return err
 	}
 	return tx.Await(ctx)
 }

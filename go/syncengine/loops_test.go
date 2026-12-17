@@ -8,6 +8,7 @@ import (
 
 	"vaultshare/go/gdrive"
 	"vaultshare/go/settings"
+	"vaultshare/go/syncstate"
 )
 
 // Tests of the live coordinator and workers (Start with runLoops), running on
@@ -19,21 +20,30 @@ const loopWait = 5 * time.Second
 // closes it when the test ends.
 func liveEngine(t *testing.T) (*Engine, *fakeVault, *fakeDrive) {
 	t.Helper()
-	eng, v, d, _, _ := newTestEngine(t)
-	eng.now = time.Now
+	v := newFakeVault()
+	d := newFakeDrive()
+	eng := NewEngine(EngineDeps{
+		Vault:       v,
+		Drive:       d,
+		Auth:        &fakeAuth{token: "refresh-tok"},
+		Store:       syncstate.NewMemoryStore(),
+		Sink:        &fakeSink{},
+		Now:         time.Now,
+		WorkerCount: 2,
+	})
+	t.Cleanup(eng.Close)
 	cfg := settings.DefaultSettings()
-	cfg.DrivePollActiveMs = 20
-	cfg.DrivePollIdleMs = 20
+	cfg.ContinuousSyncMode = settings.ContinuousSyncMulti
+	cfg.DrivePollIntervalMs = 20
 	if err := eng.Start(context.Background(), cfg, "MyVault", true); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	t.Cleanup(eng.Close)
 	synctest.Wait()
 	return eng, v, d
 }
 
 // TestLoopsWorkersRunDispatchedTasks: a local edit reaches Drive through a file
-// worker, and FlushHighPriority reports the queue drained.
+// worker, and FlushPending(false) reports the queue drained.
 func TestLoopsWorkersRunDispatchedTasks(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := context.Background()
@@ -44,8 +54,8 @@ func TestLoopsWorkersRunDispatchedTasks(t *testing.T) {
 		}
 		flushCtx, cancel := context.WithTimeout(ctx, loopWait)
 		defer cancel()
-		if drained, err := eng.FlushHighPriority(flushCtx); err != nil || !drained {
-			t.Fatalf("FlushHighPriority = %v, %v; want drained", drained, err)
+		if res := eng.FlushPending(flushCtx, false); !res.Drained {
+			t.Fatalf("FlushPending(false) = %+v; want drained", res)
 		}
 		if !driveHasFile(d, "live.md", "hello") {
 			t.Fatalf("live.md was not uploaded by a worker")
@@ -84,7 +94,7 @@ func TestLoopsPauseHoldsDispatchUntilResume(t *testing.T) {
 		if err := eng.OnVaultEvent(ctx, settings.VaultEventPayload{Kind: "modify", Path: "held.md", Size: 4, MTimeMs: 1_700_000_000_100}); err != nil {
 			t.Fatalf("OnVaultEvent: %v", err)
 		}
-		eng.FlushDebounces()
+		eng.FlushLocalChanges()
 		time.Sleep(time.Second)
 		synctest.Wait()
 		if driveHasFile(d, "held.md", "wait") {
@@ -118,7 +128,7 @@ func TestLoopsStopAndCloseShutDown(t *testing.T) {
 		if err := eng.OnVaultEvent(ctx, settings.VaultEventPayload{Kind: "modify", Path: "after.md", Size: 1, MTimeMs: 1_700_000_000_100}); err != nil {
 			t.Fatalf("OnVaultEvent after Stop: %v", err)
 		}
-		eng.FlushDebounces()
+		eng.FlushLocalChanges()
 		time.Sleep(time.Second)
 		synctest.Wait()
 		if driveHasFile(d, "after.md", "x") {
@@ -140,8 +150,8 @@ func TestLoopsStopAndCloseShutDown(t *testing.T) {
 		}
 		done := make(chan struct{})
 		go func() {
-			_ = eng.OnVaultEvent(ctx, settings.VaultEventPayload{Kind: "open", Path: "after.md"})
-			eng.FlushDebounces()
+			eng.TriggerEventSync(ctx, "open", "after.md")
+			eng.FlushLocalChanges()
 			_ = eng.IsPaused()
 			close(done)
 		}()

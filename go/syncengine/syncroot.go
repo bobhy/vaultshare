@@ -126,6 +126,9 @@ func (e *Engine) recreateSyncRootIfMissing(ctx context.Context) error {
 		e.setSyncRootMissing(true, false)
 		return err
 	}
+	if e.cache.SyncRoot().RootFolderID == "" {
+		e.evaluatePendingInitialSync(ctx)
+	}
 	// The reset only logs a failure to create the folder; check it worked before
 	// reporting success and unpausing. (The reset cleared the cached ID, so an ID
 	// here is the new folder's.)
@@ -188,16 +191,11 @@ func (e *Engine) resetSyncScopeAndRelink(ctx context.Context) error {
 	e.setSyncRootMissing(false, false)
 	e.setSyncRootTrashed(false)
 	e.setSyncRootVerified(false)
-	if !e.NeedsLogin() {
-		if _, err := e.ensureSyncRootID(ctx); err != nil {
-			e.handleIOError(err, "EnsureSyncRoot")
-		} else if tok, err := e.drive.GetStartPageToken(ctx); err == nil && tok != "" {
-			_ = e.cache.PutChangeToken(ctx, syncstate.ChangeTokenMeta{
-				StartPageToken: tok,
-				UpdatedAtMs:    e.now().UnixMilli(),
-			})
-		}
-		_ = e.StartupLocalDiff(ctx)
+	call(e, func(r chan ack) any { return msgClearInitialState{reply: r} })
+	call(e, func(r chan ack) any { return msgClearPostStartLocal{reply: r} })
+	e.setInitialHolds(true, false)
+	if !e.NeedsLogin() && !e.loopsActive() {
+		e.evaluatePendingInitialSync(ctx)
 	}
 	return nil
 }
@@ -235,6 +233,9 @@ func (e *Engine) retryAccountCheck(ctx context.Context) {
 		return
 	}
 	e.setLoginPending(false)
+	if e.cache.Session().State == syncstate.SessionStatePending {
+		e.evaluatePendingInitialSync(ctx)
+	}
 	e.log(settings.LogInfo, "Google account confirmed; sync resumes", "")
 	e.wakePoller()
 	e.emitGlobalStatusIfChanged()

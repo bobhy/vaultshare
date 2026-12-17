@@ -239,31 +239,31 @@ describe('normalizeSyncResolutionRules', () => {
 describe('readConflictHandling and buildSyncResolution', () => {
 	it.each<{
 		name: string;
-		cfg: Pick<PluginSettings, 'syncResolution' | 'disableTextMerge'>;
+		cfg: Pick<PluginSettings, 'syncResolution'>;
 		wantMerge: boolean;
 		wantFallback: FallbackResolutionOption;
 	}>([
 		{
 			name: 'default merge + keepNewest',
-			cfg: { syncResolution: ['merge', 'keepNewest', 'manual'], disableTextMerge: false },
+			cfg: { syncResolution: ['merge', 'keepNewest', 'manual'] },
 			wantMerge: true,
 			wantFallback: 'keepNewest',
 		},
 		{
-			name: 'disableTextMerge overrides merge rule',
-			cfg: { syncResolution: ['merge', 'keepDrive', 'manual'], disableTextMerge: true },
+			name: 'without merge rule disables text merge',
+			cfg: { syncResolution: ['keepDrive', 'manual'] },
 			wantMerge: false,
 			wantFallback: 'keepDrive',
 		},
 		{
 			name: 'manual only maps to merge off and fallback none',
-			cfg: { syncResolution: ['manual'], disableTextMerge: false },
+			cfg: { syncResolution: ['manual'] },
 			wantMerge: false,
 			wantFallback: 'none',
 		},
 		{
 			name: 'legacy multi-rule list picks first middle strategy',
-			cfg: { syncResolution: ['merge', 'keepLocal', 'keepDrive', 'manual'], disableTextMerge: false },
+			cfg: { syncResolution: ['merge', 'keepLocal', 'keepDrive', 'manual'] },
 			wantMerge: true,
 			wantFallback: 'keepLocal',
 		},
@@ -296,11 +296,19 @@ describe('VaultShareSettingTab', () => {
 		const groups = fx.tab.getSettingDefinitions().filter(isSettingGroup);
 		expect(groups.map((g) => g.heading)).toEqual([
 			'Drive',
-			'Sync conflict handling',
+			'Continuous sync & conflict handling',
 			'Timers',
 			'Logging',
 			'Initial synchronization',
 		]);
+
+		const modeGroup = groups.find((g) => g.heading === 'Continuous sync & conflict handling');
+		const modeItem = modeGroup?.items?.[0];
+		expect(modeItem && 'control' in modeItem ? modeItem.control : undefined).toMatchObject({
+			type: 'dropdown',
+			key: 'continuousSyncMode',
+			options: { single: 'Single active client', multi: 'Multiple active clients' },
+		});
 
 		const timers = groups.find((g) => g.heading === 'Timers');
 		expect(timers).toBeDefined();
@@ -310,8 +318,7 @@ describe('VaultShareSettingTab', () => {
 			'localMaxWaitMs',
 			'openLockTimeoutMs',
 			'quitFlushTimeoutMs',
-			'drivePollActiveMs',
-			'drivePollIdleMs',
+			'drivePollIntervalMs',
 			'fullScanIntervalMin',
 		]);
 	});
@@ -414,7 +421,7 @@ describe('VaultShareSettingTab', () => {
 
 	it('updates simplified conflict handling controls and shows read-only manual resolution badge', async () => {
 		const fx = makeSettingTabFixture({
-			settings: { syncResolution: ['merge', 'keepNewest', 'manual'], disableTextMerge: false },
+			settings: { syncResolution: ['merge', 'keepNewest', 'manual'] },
 		});
 
 		const mergeHarness = makeFakeSetting();
@@ -423,7 +430,6 @@ describe('VaultShareSettingTab', () => {
 
 		mergeHarness.setToggle(false);
 		await flushMicrotasks();
-		expect(fx.settings.disableTextMerge).toBe(true);
 		expect(fx.settings.syncResolution).toEqual(['keepNewest', 'manual']);
 
 		const fallbackHarness = makeFakeSetting();

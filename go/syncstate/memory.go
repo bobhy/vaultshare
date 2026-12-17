@@ -116,28 +116,39 @@ func (m *MemoryStore) PutMeta(_ context.Context, key string, value any) error {
 	return nil
 }
 
-// ResetSyncScope clears files, folders, syncRoot, changeToken, and fullScan
-// while retaining clientId, engineState, and driveAccount.
+// ResetSyncScope clears files, folders, syncRoot, changeToken, and retryPaths
+// while retaining clientId, engineState, and driveAccount, and seeds
+// meta["session"] = {State: "pending", ForcePrompt: false} in the same write.
 func (m *MemoryStore) ResetSyncScope(_ context.Context) error {
+	sessRaw, err := json.Marshal(DefaultSessionMeta(false))
+	if err != nil {
+		return err
+	}
 	m.mu.Lock()
 	m.files = make(map[string]FileRecord)
 	m.folders = make(map[string]FolderRecord)
 	for _, k := range ResetSyncScopeMetaKeys {
 		delete(m.meta, k)
 	}
+	m.meta[MetaKeySession] = sessRaw
 	m.mu.Unlock()
 	return nil
 }
 
 // ClearAll wipes files and folders and every meta row in ClearAllMetaKeys
-// (all but driveAccount).
+// (all but driveAccount), and seeds meta["session"] = {State: "pending", ForcePrompt: true}.
 func (m *MemoryStore) ClearAll(_ context.Context) error {
+	sessRaw, err := json.Marshal(DefaultSessionMeta(true))
+	if err != nil {
+		return err
+	}
 	m.mu.Lock()
 	clear(m.files)
 	clear(m.folders)
 	for _, k := range ClearAllMetaKeys {
 		delete(m.meta, k)
 	}
+	m.meta[MetaKeySession] = sessRaw
 	m.mu.Unlock()
 	return nil
 }

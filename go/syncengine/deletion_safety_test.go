@@ -325,7 +325,6 @@ func TestDeferredPushDoesNotTrashDuplicates(t *testing.T) {
 	ctx := context.Background()
 	cfg := settings.DefaultSettings()
 	cfg.SyncResolution = []string{settings.ResolutionKeepLocal}
-	cfg.DisableTextMerge = true
 	eng, v, d, _ := startedEngine(t, cfg)
 	v.SetFile("dup.md", "local", 1_700_000_000_100)
 	dups := []gdrive.DriveFile{
@@ -368,7 +367,6 @@ func TestPullNeverOverwritesConcurrentLocalChange(t *testing.T) {
 			cfg: func() settings.PluginSettings {
 				c := settings.DefaultSettings()
 				c.SyncResolution = []string{settings.ResolutionKeepDrive}
-				c.DisableTextMerge = true
 				return c
 			},
 			prepare: func(_ *Engine, v *fakeVault, d *fakeDrive, df gdrive.DriveFile) {

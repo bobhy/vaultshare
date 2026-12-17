@@ -6,6 +6,7 @@ import (
 
 	"vaultshare/go/gdrive"
 	"vaultshare/go/settings"
+	"vaultshare/go/syncstate"
 )
 
 // Holds and settings: reads use the coordinator's published holdState and cost
@@ -86,39 +87,24 @@ func (e *Engine) wakePoller() {
 	e.send(msgWakePoll{})
 }
 
-// RequestPoll asks for a changes.list poll soon. reason is "visible" (the window
-// was shown: also restarts the poll timer), "online" or "focus"; bursts
-// coalesce, and requests while paused or logged out are ignored.
-func (e *Engine) RequestPoll(reason string) {
-	if reason == "visible" {
-		e.SetVisible(true)
-		return
-	}
-	e.send(msgRequestPoll{})
-}
-
 // SetVisible tells the engine whether the Obsidian window is visible. While
-// hidden no timer polls run; becoming visible asks for a poll.
+// hidden no timer polls or periodic scans run; becoming visible wakes idle-expired
+// dirtyLocal edits and waiting retries and asks for a poll.
 func (e *Engine) SetVisible(visible bool) {
 	call(e, func(r chan ack) any { return msgSetVisible{visible: visible, reply: r} })
 }
 
-// ReturnToForeground marks the window visible and, after a long absence, diffs
-// local stats against the cache and closes the drain gate so the incoming
-// changes.list drain runs before any queued local uploads.
+// ReturnToForeground marks the window visible and, after a long absence when
+// initial sync is complete, diffs local stats against the cache and closes the
+// drain gate before polling.
 func (e *Engine) ReturnToForeground(ctx context.Context, longAbsence bool) {
-	if longAbsence && !e.syncBlocked() {
+	if longAbsence && !e.syncBlocked() && e.cache.Session().State == syncstate.SessionStateDone {
 		if err := e.StartupLocalDiff(ctx); err != nil {
 			e.log(settings.LogWarning, "Local diff on foreground return failed", err.Error())
 		}
 		call(e, func(r chan ack) any { return msgCloseGate{reply: r} })
 	}
 	e.SetVisible(true)
-}
-
-// noteActivity feeds the poll cadence (one-way: nobody waits on it).
-func (e *Engine) noteActivity(kind activityKind) {
-	e.send(msgActivity{kind: kind})
 }
 
 // RequestFullScan asks for a Full Scan on the system worker (never concurrently

@@ -20,24 +20,16 @@ import { makeFakePlugin, makeTextFileView, setPlatformMode } from './test-helper
 function fakeEngine(): { engine: SyncTriggerTarget; calls: string[] } {
 	const calls: string[] = [];
 	const engine: SyncTriggerTarget = {
-		flushHighPriority: () => {
-			calls.push('flush');
+		triggerEventSync: (req) => {
+			calls.push(`triggerEventSync(${req.reason}${req.path ? `:${req.path}` : ''})`);
 			return Promise.resolve();
 		},
-		flushPath: (path) => {
-			calls.push(`flushPath(${path})`);
-			return Promise.resolve();
-		},
-		flushAndPoll: (timeoutMs) => {
-			calls.push(`flushAndPoll(${timeoutMs ?? ''})`);
-			return Promise.resolve();
+		flushPending: (req) => {
+			calls.push(`flushPending(poll=${String(req.poll)}${req.timeoutMs !== undefined ? `,${req.timeoutMs}` : ''})`);
+			return Promise.resolve({ drained: true, driveCheck: 'done' });
 		},
 		setVisible: (visible, longAbsence) => {
 			calls.push(`setVisible(${String(visible)}${longAbsence ? ',long' : ''})`);
-			return Promise.resolve();
-		},
-		requestPoll: (reason) => {
-			calls.push(`requestPoll(${reason})`);
 			return Promise.resolve();
 		},
 	};
@@ -59,10 +51,10 @@ describe('registerSyncTriggers', () => {
 	});
 
 	it.each([
-		{ name: 'window hidden', event: 'visibilitychange', state: 'hidden', want: ['setVisible(false)', 'flush'] },
+		{ name: 'window hidden', event: 'visibilitychange', state: 'hidden', want: ['setVisible(false)', 'flushPending(poll=false)'] },
 		{ name: 'window shown', event: 'visibilitychange', state: 'visible', want: ['setVisible(true)'] },
-		{ name: 'back online', event: 'online', state: 'visible', want: ['requestPoll(online)'] },
-		{ name: 'active editor changed', event: 'active-leaf-change', state: 'visible', want: ['requestPoll(focus)'] },
+		{ name: 'back online', event: 'online', state: 'visible', want: ['triggerEventSync(online)'] },
+		{ name: 'active editor changed', event: 'active-leaf-change', state: 'visible', want: ['triggerEventSync(focus)'] },
 	])('$name', async ({ event, state, want }) => {
 		const { plugin, fire } = makeFakePlugin();
 		const { engine, calls } = fakeEngine();
@@ -72,7 +64,7 @@ describe('registerSyncTriggers', () => {
 		expect(calls).toEqual(want);
 	});
 
-	it('saves open editors before flushHighPriority when window is hidden', async () => {
+	it('saves open editors before flushPending({ poll: false }) when window is hidden', async () => {
 		const order: string[] = [];
 		const save = vi.fn(() => {
 			order.push('save');
@@ -84,14 +76,14 @@ describe('registerSyncTriggers', () => {
 			order.push(`setVisible(${String(v)})`);
 			return Promise.resolve();
 		};
-		engine.flushHighPriority = () => {
-			order.push('flush');
-			return Promise.resolve();
+		engine.flushPending = (req) => {
+			order.push(`flushPending(poll=${String(req.poll)})`);
+			return Promise.resolve({ drained: true, driveCheck: 'done' });
 		};
 		registerSyncTriggers(plugin, () => engine);
 		doc.visibilityState = 'hidden';
 		await fire('visibilitychange');
-		expect(order).toEqual(['setVisible(false)', 'save', 'flush']);
+		expect(order).toEqual(['setVisible(false)', 'save', 'flushPending(poll=false)']);
 	});
 
 	it('reports longAbsence=true when returning after >= LONG_ABSENCE_MS', async () => {
@@ -105,10 +97,10 @@ describe('registerSyncTriggers', () => {
 		doc.visibilityState = 'visible';
 		await fire('visibilitychange');
 
-		expect(calls).toEqual(['setVisible(false)', 'flush', 'setVisible(true,long)']);
+		expect(calls).toEqual(['setVisible(false)', 'flushPending(poll=false)', 'setVisible(true,long)']);
 	});
 
-	it('flushes only the left file on active-leaf-change and on closing the active tab', async () => {
+	it('saves the left file and triggers event sync on active-leaf-change, file-open, and closing the active tab', async () => {
 		let active: string | null = 'a.md';
 		const saveA = vi.fn(() => Promise.resolve());
 		const saveB = vi.fn(() => Promise.resolve());
@@ -120,20 +112,23 @@ describe('registerSyncTriggers', () => {
 		const { engine, calls } = fakeEngine();
 		registerSyncTriggers(plugin, () => engine);
 
-		// Switch from a.md to b.md -> saves & flushes a.md, polls focus.
+		// Switch from a.md to b.md -> saves a.md and triggers event sync.
 		active = 'b.md';
 		await fire('active-leaf-change');
 		expect(saveA).toHaveBeenCalledTimes(1);
 		expect(saveB).not.toHaveBeenCalled();
-		expect(calls).toEqual(['requestPoll(focus)', 'flushPath(a.md)']);
+		expect(calls).toEqual(['triggerEventSync(focus)']);
 
-		// Close b.md tab -> layout-change flushes b.md.
+		// File open passes opened path in triggerEventSync({ reason: 'open', path }).
 		calls.length = 0;
-		views.splice(1, 1);
-		active = 'a.md';
+		await fire('file-open', { path: 'c.md' });
+		expect(saveB).toHaveBeenCalledTimes(1);
+		expect(calls).toEqual(['triggerEventSync(open:c.md)']);
+
+		// Close c.md tab -> layout-change triggers focus event sync.
+		calls.length = 0;
 		await fire('layout-change');
-		expect(saveB).not.toHaveBeenCalled();
-		expect(calls).toEqual(['flushPath(b.md)']);
+		expect(calls).toEqual(['triggerEventSync(focus)']);
 	});
 
 	it('desktop blur flushes after settle delay unless focus returns quickly, and focus after long absence triggers longAbsence', async () => {
@@ -148,18 +143,18 @@ describe('registerSyncTriggers', () => {
 		await fire('focus');
 		vi.advanceTimersByTime(500);
 		expect(save).not.toHaveBeenCalled();
-		expect(calls).toEqual(['requestPoll(focus)']);
+		expect(calls).toEqual(['triggerEventSync(focus)']);
 
-		// Sustained blur (>= LONG_ABSENCE_MS): flushes after delay, focus triggers longAbsence return.
+		// Sustained blur (>= LONG_ABSENCE_MS): flushes after delay without polling, focus triggers longAbsence return.
 		calls.length = 0;
 		await fire('blur');
 		await vi.advanceTimersByTimeAsync(DESKTOP_BLUR_FLUSH_DELAY_MS);
 		expect(save).toHaveBeenCalledTimes(1);
-		expect(calls).toEqual(['flush']);
+		expect(calls).toEqual(['flushPending(poll=false)']);
 
 		vi.advanceTimersByTime(LONG_ABSENCE_MS);
 		await fire('focus');
-		expect(calls).toEqual(['flush', 'setVisible(true,long)']);
+		expect(calls).toEqual(['flushPending(poll=false)', 'setVisible(true,long)']);
 	});
 
 	it('mobile skips desktop blur and focus listeners', async () => {
@@ -177,7 +172,7 @@ describe('registerSyncTriggers', () => {
 	it('reports hidden even when the flush fails', async () => {
 		const { plugin, fire } = makeFakePlugin();
 		const { engine, calls } = fakeEngine();
-		engine.flushHighPriority = () => Promise.reject(new Error('offline'));
+		engine.flushPending = () => Promise.reject(new Error('offline'));
 		registerSyncTriggers(plugin, () => engine);
 		doc.visibilityState = 'hidden';
 		await fire('visibilitychange');
@@ -188,12 +183,12 @@ describe('registerSyncTriggers', () => {
 		{
 			name: 'hidden',
 			state: 'hidden',
-			wantAfterStart: ['setVisible(false)', 'flush', 'requestPoll(online)', 'requestPoll(focus)'],
+			wantAfterStart: ['setVisible(false)', 'flushPending(poll=false)', 'triggerEventSync(online)', 'triggerEventSync(focus)'],
 		},
 		{
 			name: 'visible',
 			state: 'visible',
-			wantAfterStart: ['setVisible(true)', 'requestPoll(online)', 'requestPoll(focus)'],
+			wantAfterStart: ['setVisible(true)', 'triggerEventSync(online)', 'triggerEventSync(focus)'],
 		},
 	])('does nothing while not running, and reaches engine once started ($name)', async ({ state, wantAfterStart }) => {
 		const { plugin, fire } = makeFakePlugin();
@@ -223,7 +218,7 @@ describe('registerSyncTriggers', () => {
 		expect(calls).toEqual(want);
 	});
 
-	it('on quit with timeout > 0 saves open editors and runs bounded flushAndPoll', async () => {
+	it('on quit with timeout > 0 saves open editors and runs bounded flushPending({ poll: true, timeoutMs })', async () => {
 		const save = vi.fn(() => Promise.resolve());
 		const { plugin, fire } = makeFakePlugin([makeTextFileView({ path: 'a.md', save })]);
 		const { engine, calls } = fakeEngine();
@@ -239,7 +234,7 @@ describe('registerSyncTriggers', () => {
 		expect(added).toHaveLength(1);
 		await Promise.all(added);
 		expect(save).toHaveBeenCalledTimes(1);
-		expect(calls).toEqual(['flushAndPoll(5000)']);
+		expect(calls).toEqual(['flushPending(poll=true,5000)']);
 	});
 
 	it('on quit with timeout 0 or stopped engine registers no quit task', async () => {
@@ -268,7 +263,7 @@ describe('registerSyncTriggers', () => {
 		const now = Date.now();
 		const { plugin, fire } = makeFakePlugin();
 		const { engine } = fakeEngine();
-		engine.flushAndPoll = () => Promise.reject(new Error('drive unreachable'));
+		engine.flushPending = () => Promise.reject(new Error('drive unreachable'));
 		engine.getLogs = () =>
 			Promise.resolve<LogEntry[]>([
 				{ timestampMs: now - 20_000, severity: 'INFO', message: 'old log' },

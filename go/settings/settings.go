@@ -42,16 +42,21 @@ const (
 	MaxQuitFlushTimeoutMs = 60000
 )
 
+// Continuous sync mode identifiers stored in PluginSettings.ContinuousSyncMode.
+const (
+	ContinuousSyncSingle = "single"
+	ContinuousSyncMulti  = "multi"
+)
+
 // PluginSettings holds all user-configurable VaultShare settings shared between
 // the Obsidian TypeScript UI and the Go sync engine.
 type PluginSettings struct {
 	SyncRootFolder      string   `json:"syncRootFolder"`
 	SyncResolution      []string `json:"syncResolution"`
-	DisableTextMerge    bool     `json:"disableTextMerge"`
+	ContinuousSyncMode  string   `json:"continuousSyncMode"`
 	LocalDebounceMs     int      `json:"localDebounceMs"`
 	LocalMaxWaitMs      int      `json:"localMaxWaitMs"`
-	DrivePollActiveMs   int      `json:"drivePollActiveMs"`
-	DrivePollIdleMs     int      `json:"drivePollIdleMs"`
+	DrivePollIntervalMs int      `json:"drivePollIntervalMs"`
 	FullScanIntervalMin int      `json:"fullScanIntervalMin"`
 	MaxPendingRequests  int      `json:"maxPendingRequests"`
 	LogMinSeverity      string   `json:"logMinSeverity"`
@@ -72,11 +77,10 @@ func DefaultSettings() PluginSettings {
 	return PluginSettings{
 		SyncRootFolder:      "",
 		SyncResolution:      []string{ResolutionMerge, ResolutionKeepNewest, ResolutionManual},
-		DisableTextMerge:    false,
+		ContinuousSyncMode:  ContinuousSyncSingle,
 		LocalDebounceMs:     30000,
 		LocalMaxWaitMs:      300000,
-		DrivePollActiveMs:   60000,
-		DrivePollIdleMs:     600000,
+		DrivePollIntervalMs: 30000,
 		FullScanIntervalMin: 1440,
 		MaxPendingRequests:  3,
 		LogMinSeverity:      LogInfo,
@@ -93,6 +97,9 @@ func NormalizeSettings(cfg PluginSettings) PluginSettings {
 	cfg.SyncRootFolder = strings.TrimSpace(cfg.SyncRootFolder)
 	cfg.SyncResolution = NormalizeSyncResolution(cfg.SyncResolution)
 
+	if cfg.ContinuousSyncMode != ContinuousSyncMulti {
+		cfg.ContinuousSyncMode = ContinuousSyncSingle
+	}
 	if cfg.LocalDebounceMs <= 0 {
 		cfg.LocalDebounceMs = def.LocalDebounceMs
 	}
@@ -102,14 +109,8 @@ func NormalizeSettings(cfg PluginSettings) PluginSettings {
 	if cfg.LocalMaxWaitMs < cfg.LocalDebounceMs {
 		cfg.LocalMaxWaitMs = cfg.LocalDebounceMs
 	}
-	if cfg.DrivePollActiveMs <= 0 {
-		cfg.DrivePollActiveMs = def.DrivePollActiveMs
-	}
-	if cfg.DrivePollIdleMs <= 0 {
-		cfg.DrivePollIdleMs = def.DrivePollIdleMs
-	}
-	if cfg.DrivePollIdleMs < cfg.DrivePollActiveMs {
-		cfg.DrivePollIdleMs = cfg.DrivePollActiveMs
+	if cfg.DrivePollIntervalMs <= 0 {
+		cfg.DrivePollIntervalMs = def.DrivePollIntervalMs
 	}
 	if cfg.FullScanIntervalMin <= 0 {
 		cfg.FullScanIntervalMin = def.FullScanIntervalMin
@@ -215,13 +216,21 @@ func ResolveSyncRootFolder(vaultName, configured string) string {
 	return SanitizeDriveFolderName(vaultName)
 }
 
+// InitialDeleteGuard describes >20 unmatched files held before trashing during initial sync.
+type InitialDeleteGuard struct {
+	Count int    `json:"count"`
+	Side  string `json:"side"` // "local" | "drive"
+}
+
 // GlobalStatusEvent drives the compact status bar / mobile ribbon indicator.
 type GlobalStatusEvent struct {
-	Paused         bool `json:"paused"`
-	NeedsLogin     bool `json:"needsLogin"`
-	ConflictsTotal int  `json:"conflictsTotal"`
+	Paused                bool                `json:"paused"`
+	NeedsLogin            bool                `json:"needsLogin"`
+	AwaitingInitialSync   bool                `json:"awaitingInitialSync"`
+	PendingInitialDeletes *InitialDeleteGuard `json:"pendingInitialDeletes,omitempty"`
+	ConflictsTotal        int                 `json:"conflictsTotal"`
 	// PendingWork counts the files with event-driven Drive work pending: edits
-	// in the local hold-down, deletes awaiting rename matching, and
+	// in the local hold-down/dirty set, deletes awaiting rename matching, and
 	// queued or running tasks that aren't Full Scan work. 0 means this device's
 	// changes are on Drive and what its last poll found is applied.
 	PendingWork int `json:"pendingWork"`
@@ -287,18 +296,17 @@ type ConflictCounts struct {
 
 // SyncStatusSnapshot is the full telemetry payload polled by SyncStatusView while open.
 type SyncStatusSnapshot struct {
-	Paused             bool               `json:"paused"`
-	NeedsLogin         bool               `json:"needsLogin"`
-	FullScan           FullScanStatus     `json:"fullScan"`
-	Queued             QueueCounts        `json:"queued"`
-	InFlight           int                `json:"inFlight"`
-	HighPriLatencyMs   LatencyStats       `json:"highPriLatencyMs"`
-	StartupCatchUp     CatchUpStatus      `json:"startupCatchUp"`
-	SessionResolutions ResolutionCounters `json:"sessionResolutions"`
-	Conflicts          ConflictCounts     `json:"conflicts"`
-	// PollIntervalMs is the Drive poll timer's current interval: short while
-	// polls keep finding other devices' changes, longer as they find none.
-	PollIntervalMs int64 `json:"pollIntervalMs"`
+	Paused                bool                `json:"paused"`
+	NeedsLogin            bool                `json:"needsLogin"`
+	AwaitingInitialSync   bool                `json:"awaitingInitialSync"`
+	PendingInitialDeletes *InitialDeleteGuard `json:"pendingInitialDeletes,omitempty"`
+	FullScan              FullScanStatus      `json:"fullScan"`
+	Queued                QueueCounts         `json:"queued"`
+	InFlight              int                 `json:"inFlight"`
+	HighPriLatencyMs      LatencyStats        `json:"highPriLatencyMs"`
+	StartupCatchUp        CatchUpStatus       `json:"startupCatchUp"`
+	SessionResolutions    ResolutionCounters  `json:"sessionResolutions"`
+	Conflicts             ConflictCounts      `json:"conflicts"`
 }
 
 // LogEntry represents a single structured log record retained in Go's ring buffer.
@@ -334,9 +342,9 @@ type ConflictItem struct {
 	Mergeable bool `json:"mergeable"`
 }
 
-// VaultEventPayload carries local Obsidian Vault / Workspace events into Go.
+// VaultEventPayload carries local Obsidian Vault mutation events into Go.
 type VaultEventPayload struct {
-	Kind     string `json:"kind"` // "open" | "create" | "modify" | "delete" | "rename"
+	Kind     string `json:"kind"` // "create" | "modify" | "delete" | "rename"
 	Path     string `json:"path"`
 	OldPath  string `json:"oldPath,omitempty"`
 	IsFolder bool   `json:"isFolder,omitempty"`
@@ -350,7 +358,7 @@ type SetRefreshTokenRequest struct {
 }
 
 // FlushResult reports whether all High-priority sync tasks drained cleanly
-// and, for flushAndPoll, how its Drive check went.
+// and, for flushPending({poll: true}), how its Drive check went.
 type FlushResult struct {
 	Drained bool `json:"drained"`
 	// DriveCheck is the flush's changes.list poll: DriveCheckDone,
@@ -379,11 +387,33 @@ type SetOpenPathsRequest struct {
 	Active string   `json:"active"`
 }
 
-// RequestPollRequest asks for a Drive changes poll. Reason is "visible" (the
-// window was shown; also restarts the poll timer), "online" or "focus" (the
-// active editor changed).
-type RequestPollRequest struct {
-	Reason string `json:"reason"`
+// TriggerEventSyncRequest flushes dirty local edits and requests a coalesced Drive changes poll.
+type TriggerEventSyncRequest struct {
+	Reason string `json:"reason"` // "open" | "focus" | "online"
+	Path   string `json:"path,omitempty"`
+}
+
+// FlushPendingRequest drains local edits and high-priority sync tasks, optionally polling Drive first.
+type FlushPendingRequest struct {
+	Poll      bool `json:"poll"`
+	TimeoutMs int  `json:"timeoutMs,omitempty"`
+}
+
+// InitialSyncSummary reports qualitative local and Drive population for the Initial Sync modal.
+type InitialSyncSummary struct {
+	LocalStatus string `json:"localStatus"` // "empty" | "populated"
+	DriveStatus string `json:"driveStatus"` // "scanning" | "notCreated" | "empty" | "populated"
+}
+
+// ConfirmInitialSyncRequest submits the user's chosen policy for a new sync session.
+type ConfirmInitialSyncRequest struct {
+	Policy          string `json:"policy"` // "merge" | "preferDrive" | "preferLocal"
+	DeleteUnmatched bool   `json:"deleteUnmatched"`
+}
+
+// ResolveInitialDeleteGuardRequest confirms or cancels >20 unmatched initial deletions.
+type ResolveInitialDeleteGuardRequest struct {
+	ConfirmDelete bool `json:"confirmDelete"`
 }
 
 // SetVisibleRequest reports whether the Obsidian window is visible; while it is

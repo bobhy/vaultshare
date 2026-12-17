@@ -50,7 +50,7 @@ var rootTypes = []tsRootSpec{
 		typ: reflect.TypeFor[settings.SetRefreshTokenRequest](),
 	},
 	{
-		doc: "Result returned by flushHighPriority.",
+		doc: "Result returned by flushPending.",
 		typ: reflect.TypeFor[settings.FlushResult](),
 	},
 	{
@@ -62,8 +62,24 @@ var rootTypes = []tsRootSpec{
 		typ: reflect.TypeFor[settings.SetOpenPathsRequest](),
 	},
 	{
-		doc: "Payload asking for a Drive changes poll.",
-		typ: reflect.TypeFor[settings.RequestPollRequest](),
+		doc: "Payload flushing local edits and asking for a Drive changes poll.",
+		typ: reflect.TypeFor[settings.TriggerEventSyncRequest](),
+	},
+	{
+		doc: "Payload draining local edits and high-priority sync tasks.",
+		typ: reflect.TypeFor[settings.FlushPendingRequest](),
+	},
+	{
+		doc: "Qualitative local and Drive inventory for the Initial Sync modal.",
+		typ: reflect.TypeFor[settings.InitialSyncSummary](),
+	},
+	{
+		doc: "User policy selection confirming a new initial sync session.",
+		typ: reflect.TypeFor[settings.ConfirmInitialSyncRequest](),
+	},
+	{
+		doc: "User confirmation resolving the >20 unmatched initial-sync delete guard.",
+		typ: reflect.TypeFor[settings.ResolveInitialDeleteGuardRequest](),
 	},
 	{
 		doc: "Payload reporting whether the Obsidian window is visible.",

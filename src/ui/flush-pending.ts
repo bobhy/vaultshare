@@ -2,7 +2,7 @@
  * The "Flush pending sync" action, shared by the command, the pending-work
  * indicator and the Sync status page: save open editors, ask the engine for a
  * Drive poll, and wait until this device's changes are sent and what the poll
- * found is applied (`GoWasmBridge.flushAndPoll`).
+ * found is applied (`GoWasmBridge.flushPending`).
  *
  * When the engine isn't running, sync is paused or signed out, nothing can be
  * sent, so the action only says why. A successful flush shows no notice: the
@@ -14,17 +14,23 @@
  */
 
 import { type App, Notice, TextFileView } from 'obsidian';
-import { DRIVE_CHECK, type FlushResult, type GlobalStatusEvent } from '../settings.generated';
+import {
+	DRIVE_CHECK,
+	type FlushPendingRequest,
+	type FlushResult,
+	type GlobalStatusEvent,
+} from '../settings.generated';
 
 /** The engine call the action makes. */
 export interface FlushTarget {
-	/** Sends pending work, checks Drive and waits (`GoWasmBridge.flushAndPoll`). */
-	flushAndPoll(): Promise<FlushResult>;
+	/** Sends pending work, checks Drive and waits (`GoWasmBridge.flushPending`). */
+	flushPending(req: FlushPendingRequest): Promise<FlushResult>;
 }
 
 /** Notice texts, exported for tests. @internal */
 export const FLUSH_NOTICES = {
 	notRunning: "VaultShare isn't running yet, so pending changes can't be sent.",
+	awaitingInitialSync: 'Choose how to initialize VaultShare sync before syncing.',
 	paused: "Sync is paused, so pending changes can't be sent.",
 	signedOut: "Signed out of Google Drive, so pending changes can't be sent.",
 	notDrained: 'Some changes are still waiting to be sent. VaultShare keeps trying.',
@@ -50,6 +56,10 @@ export async function flushPendingSync(
 		new Notice(FLUSH_NOTICES.signedOut, 0);
 		return false;
 	}
+	if (status.awaitingInitialSync) {
+		new Notice(FLUSH_NOTICES.awaitingInitialSync, 0);
+		return false;
+	}
 	if (status.paused) {
 		new Notice(FLUSH_NOTICES.paused, 0);
 		return false;
@@ -57,7 +67,7 @@ export async function flushPendingSync(
 	await saveOpenEditors(app);
 	let res: FlushResult;
 	try {
-		res = await engine.flushAndPoll();
+		res = await engine.flushPending({ poll: true });
 	} catch (err: unknown) {
 		console.error('VaultShare flush failed:', err);
 		res = { drained: false, driveCheck: '' };

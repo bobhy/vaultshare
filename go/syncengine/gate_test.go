@@ -36,7 +36,7 @@ func TestDrainGateHoldsEverythingUntilDrain(t *testing.T) {
 	h.Edit(b, "known.md", "v2\n")
 	h.Edit(b, "other.md", "o2\n")
 	h.Edit(b, "new.md", "fresh\n")
-	b.eng.FlushDebounces()
+	b.eng.FlushLocalChanges()
 
 	if task := b.eng.tryTakeJob(); task != nil {
 		t.Fatalf("gate closed: expected nil task before drain, got %+v", task)

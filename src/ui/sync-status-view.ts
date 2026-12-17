@@ -14,18 +14,22 @@ export const VIEW_TYPE_SYNC_STATUS = 'vaultshare-sync-status';
 
 const AUTO_REFRESH_MS = 2000;
 
-type EngineActionMode = 'login' | 'resume' | 'pause';
+type EngineActionMode = 'login' | 'initialSync' | 'resume' | 'pause';
 
 interface StatusDomRefs {
 	errorEl: HTMLElement;
 	cardsEl: HTMLElement;
+	deleteGuardCardEl: HTMLElement;
+	deleteGuardDescEl: HTMLElement;
+	deleteGuardConfirmBtn: ButtonComponent;
+	deleteGuardKeepBtn: ButtonComponent;
 	stateBadgeEl: HTMLElement;
 	stateActionBtn: ButtonComponent;
 	scanProgressEl: HTMLProgressElement;
 	scanLabelEl: HTMLElement;
 	queueCountsEl: HTMLElement;
 	latencyEl: HTMLElement;
-	pollIntervalEl: HTMLElement;
+	syncModeEl: HTMLElement;
 	catchUpEl: HTMLElement;
 	conflictsCountsEl: HTMLElement;
 	reconcileBtn: ButtonComponent;
@@ -116,6 +120,26 @@ export class SyncStatusView extends ItemView {
 		const errorEl = container.createDiv({ cls: 'vaultshare-error is-hidden' });
 		const cardsEl = container.createDiv({ cls: 'vaultshare-status-body' });
 
+		// Initial sync >20-file deletion confirmation banner (hidden when absent).
+		const deleteGuardCardEl = cardsEl.createDiv({ cls: 'vaultshare-card is-hidden' });
+		deleteGuardCardEl.createSpan({
+			cls: 'vaultshare-card-heading',
+			text: 'Initial sync deletion confirmation',
+		});
+		const deleteGuardDescEl = deleteGuardCardEl.createDiv({ cls: 'vaultshare-warning' });
+		const deleteGuardActions = deleteGuardCardEl.createDiv({ cls: 'vaultshare-toolbar' });
+		const deleteGuardConfirmBtn = new ButtonComponent(deleteGuardActions)
+			.setButtonText('Move files to trash')
+			.setDestructive()
+			.onClick(() => {
+				void this.resolveDeleteGuard(true);
+			});
+		const deleteGuardKeepBtn = new ButtonComponent(deleteGuardActions)
+			.setButtonText('Keep files instead')
+			.onClick(() => {
+				void this.resolveDeleteGuard(false);
+			});
+
 		// Engine state card.
 		const stateCard = cardsEl.createDiv({ cls: 'vaultshare-card' });
 		const stateRow = stateCard.createDiv({ cls: 'vaultshare-row' });
@@ -125,6 +149,8 @@ export class SyncStatusView extends ItemView {
 			.onClick(() => {
 				if (this.engineActionMode === 'login') {
 					this.plugin.startGoogleLogin();
+				} else if (this.engineActionMode === 'initialSync') {
+					this.plugin.openInitialSyncModal();
 				} else if (this.engineActionMode === 'resume') {
 					void this.plugin.resumeSync().then(() => this.refreshSnapshot());
 				} else {
@@ -158,7 +184,7 @@ export class SyncStatusView extends ItemView {
 			});
 		const queueCountsEl = queueCard.createDiv({ cls: 'vaultshare-status-primary' });
 		const latencyEl = queueCard.createDiv({ cls: 'vaultshare-muted' });
-		const pollIntervalEl = queueCard.createDiv({ cls: 'vaultshare-muted' });
+		const syncModeEl = queueCard.createDiv({ cls: 'vaultshare-muted' });
 		const catchUpEl = queueCard.createDiv({ cls: 'vaultshare-muted' });
 
 		// Conflicts card (Reconcile button at top right when conflicts > 0).
@@ -189,18 +215,38 @@ export class SyncStatusView extends ItemView {
 		return {
 			errorEl,
 			cardsEl,
+			deleteGuardCardEl,
+			deleteGuardDescEl,
+			deleteGuardConfirmBtn,
+			deleteGuardKeepBtn,
 			stateBadgeEl,
 			stateActionBtn,
 			scanProgressEl,
 			scanLabelEl,
 			queueCountsEl,
 			latencyEl,
-			pollIntervalEl,
+			syncModeEl,
 			catchUpEl,
 			conflictsCountsEl,
 			reconcileBtn,
 			metricCountEls,
 		};
+	}
+
+	private async resolveDeleteGuard(confirmDelete: boolean): Promise<void> {
+		const bridge = this.plugin.getBridge();
+		if (!bridge) {
+			return;
+		}
+		this.refs?.deleteGuardConfirmBtn.setDisabled(true);
+		this.refs?.deleteGuardKeepBtn.setDisabled(true);
+		try {
+			await bridge.resolveInitialDeleteGuard(confirmDelete);
+			await this.refreshSnapshot();
+		} finally {
+			this.refs?.deleteGuardConfirmBtn.setDisabled(false);
+			this.refs?.deleteGuardKeepBtn.setDisabled(false);
+		}
 	}
 
 	private async refreshSnapshot(): Promise<void> {
@@ -231,11 +277,29 @@ export class SyncStatusView extends ItemView {
 		r.errorEl.addClass('is-hidden');
 		r.cardsEl.removeClass('is-hidden');
 
+		// Initial sync >20-file deletion confirmation banner.
+		if (snap.pendingInitialDeletes) {
+			const sideLabel = snap.pendingInitialDeletes.side === 'local' ? 'local' : 'Google Drive';
+			r.deleteGuardCardEl.removeClass('is-hidden');
+			r.deleteGuardDescEl.setText(
+				`${snap.pendingInitialDeletes.count} unmatched ${sideLabel} files would be moved to trash by your initial sync choice.`,
+			);
+			r.deleteGuardConfirmBtn.setButtonText(
+				`Move ${snap.pendingInitialDeletes.count} files to trash`,
+			);
+		} else {
+			r.deleteGuardCardEl.addClass('is-hidden');
+		}
+
 		// Engine state & primary button.
 		if (snap.needsLogin) {
 			this.engineActionMode = 'login';
 			r.stateBadgeEl.setText('Authorization required');
 			r.stateActionBtn.setButtonText('Log in').setCta();
+		} else if (snap.awaitingInitialSync) {
+			this.engineActionMode = 'initialSync';
+			r.stateBadgeEl.setText('Initial sync setup required');
+			r.stateActionBtn.setButtonText('Choose initial sync').setCta();
 		} else if (snap.paused) {
 			this.engineActionMode = 'resume';
 			r.stateBadgeEl.setText('Paused');
@@ -268,7 +332,9 @@ export class SyncStatusView extends ItemView {
 			'title',
 			`Last: ${snap.highPriLatencyMs.last.toFixed(1)} ms • Max: ${snap.highPriLatencyMs.max.toFixed(1)} ms`,
 		);
-		r.pollIntervalEl.setText(`Drive check interval: ${formatInterval(snap.pollIntervalMs)}`);
+		r.syncModeEl.setText(
+			`Sync mode: ${this.plugin.settings.continuousSyncMode === 'multi' ? 'Multiple active clients' : 'Single active client'}`,
+		);
 
 		// Startup catch-up: local changes diff plus the first Drive changes drain,
 		// during which nothing else syncs.
@@ -297,9 +363,4 @@ export class SyncStatusView extends ItemView {
 			r.metricCountEls.get(key)?.setText(String(snap.sessionResolutions[key]));
 		}
 	}
-}
-
-/** Formats a poll interval as seconds under two minutes, else minutes. */
-function formatInterval(ms: number): string {
-	return ms < 120_000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60_000)} min`;
 }

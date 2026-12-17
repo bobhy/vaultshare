@@ -55,7 +55,14 @@ describe('GoWasmBridge', () => {
 	});
 
 	it('initializes lazily once across concurrent RPCs and marshals payloads', async () => {
-		const statusPayload = { paused: false, needsLogin: false, conflictsTotal: 0, pendingWork: 1, catchingUp: false };
+		const statusPayload = {
+			paused: false,
+			needsLogin: false,
+			awaitingInitialSync: false,
+			conflictsTotal: 0,
+			pendingWork: 1,
+			catchingUp: false,
+		};
 		invokeMock.mockResolvedValue(JSON.stringify(statusPayload));
 
 		const bridge = new GoWasmBridge({} as App);
@@ -82,7 +89,14 @@ describe('GoWasmBridge', () => {
 				return Promise.resolve();
 			}
 		};
-		const statusPayload = { paused: true, needsLogin: false, conflictsTotal: 0, pendingWork: 0, catchingUp: false };
+		const statusPayload = {
+			paused: true,
+			needsLogin: false,
+			awaitingInitialSync: false,
+			conflictsTotal: 0,
+			pendingWork: 0,
+			catchingUp: false,
+		};
 		invokeMock.mockResolvedValue(JSON.stringify(statusPayload));
 		expect(await bridge.pause()).toEqual(statusPayload);
 	});
@@ -103,7 +117,7 @@ describe('GoWasmBridge', () => {
 		bridge.on('logEntry', (entry) => logs.push(entry));
 		bridge.on('customEvent', (payload) => custom.push(payload));
 
-		await bridge.flushHighPriority();
+		await bridge.flushPending({ poll: false });
 		const host = fakeWindow.__vaultshareHost;
 		expect(host).toBeDefined();
 
@@ -116,7 +130,14 @@ describe('GoWasmBridge', () => {
 		host?.emitEvent('notice', JSON.stringify({ message: 'Sync paused' }));
 		expect(getRecordedNotices()).toEqual([{ message: 'Sync paused', duration: 0 }]);
 
-		const ev = { paused: false, needsLogin: false, conflictsTotal: 2, pendingWork: 0, catchingUp: false };
+		const ev = {
+			paused: false,
+			needsLogin: false,
+			awaitingInitialSync: false,
+			conflictsTotal: 2,
+			pendingWork: 0,
+			catchingUp: false,
+		};
 		host?.emitEvent('globalStatus', JSON.stringify(ev));
 		expect(statuses).toEqual([ev]);
 
@@ -136,16 +157,49 @@ describe('GoWasmBridge', () => {
 		expect(fakeWindow.__vaultshareHost).toBeUndefined();
 	});
 
-	it('marshals flushPath and setVisible(visible, longAbsence)', async () => {
+	it('marshals triggerEventSync, initial sync RPCs, and setVisible(visible, longAbsence)', async () => {
 		invokeMock.mockResolvedValue(JSON.stringify({}));
 		const bridge = new GoWasmBridge({} as App);
 
-		await bridge.flushPath('Notes/a.md');
+		await bridge.triggerEventSync({ reason: 'open', path: 'Notes/a.md' });
 		await bridge.setVisible(true);
 		await bridge.setVisible(true, true);
 
-		expect(invokeMock).toHaveBeenCalledWith('flushPath', JSON.stringify({ path: 'Notes/a.md' }));
+		expect(invokeMock).toHaveBeenCalledWith(
+			'triggerEventSync',
+			JSON.stringify({ reason: 'open', path: 'Notes/a.md' }),
+		);
 		expect(invokeMock).toHaveBeenCalledWith('setVisible', JSON.stringify({ visible: true }));
 		expect(invokeMock).toHaveBeenCalledWith('setVisible', JSON.stringify({ visible: true, longAbsence: true }));
+
+		invokeMock.mockResolvedValueOnce(
+			JSON.stringify({ localStatus: 'populated', driveStatus: 'scanning' }),
+		);
+		expect(await bridge.getInitialSyncSummary()).toEqual({
+			localStatus: 'populated',
+			driveStatus: 'scanning',
+		});
+
+		const doneStatus = {
+			paused: false,
+			needsLogin: false,
+			awaitingInitialSync: false,
+			conflictsTotal: 0,
+			pendingWork: 0,
+			catchingUp: false,
+		};
+		invokeMock.mockResolvedValueOnce(JSON.stringify(doneStatus));
+		expect(await bridge.confirmInitialSync({ policy: 'merge', deleteUnmatched: false })).toEqual(doneStatus);
+		expect(invokeMock).toHaveBeenCalledWith(
+			'confirmInitialSync',
+			JSON.stringify({ policy: 'merge', deleteUnmatched: false }),
+		);
+
+		invokeMock.mockResolvedValueOnce(JSON.stringify(doneStatus));
+		expect(await bridge.resolveInitialDeleteGuard(true)).toEqual(doneStatus);
+		expect(invokeMock).toHaveBeenCalledWith(
+			'resolveInitialDeleteGuard',
+			JSON.stringify({ confirmDelete: true }),
+		);
 	});
 });

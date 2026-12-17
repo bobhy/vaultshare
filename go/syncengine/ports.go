@@ -32,6 +32,7 @@ type VaultPort interface {
 
 // DrivePort abstracts Google Drive v3 operations (satisfied directly by *gdrive.Client).
 type DrivePort interface {
+	FindSyncRoot(ctx context.Context, syncRootFolder string) (gdrive.SyncRootIDs, bool, error)
 	EnsureSyncRoot(ctx context.Context, syncRootFolder string) (gdrive.SyncRootIDs, error)
 	ListChildren(ctx context.Context, folderID string) (folders []gdrive.DriveFile, files []gdrive.DriveFile, err error)
 	FindInParents(ctx context.Context, parentIDs []string, name string) ([]gdrive.DriveFile, error)

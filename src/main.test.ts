@@ -1,19 +1,73 @@
 /**
- * Unit tests for `VaultSharePlugin` lifecycle: V1 coexistence mutual exclusion
- * and deferred Wasm initialization via `onLayoutReady`.
+ * Unit tests for `VaultSharePlugin` lifecycle, single-instance view focusing,
+ * commands, and initial sync modal triggers.
  *
  * @packageDocumentation
  */
 
-import type { App, PluginManifest } from 'obsidian';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { App, PluginManifest, WorkspaceLeaf } from 'obsidian';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LEGACY_VAULT_SHARE_PLUGIN_ID } from './auth/oauth';
 import VaultSharePlugin from './main';
 import { getRecordedNotices, makeVaultApp, resetRecordedNotices } from './test-helpers';
+import { VIEW_TYPE_LOG_VIEW } from './ui/log-view';
+import { VIEW_TYPE_RECONCILE } from './ui/reconcile-view';
+import { VIEW_TYPE_SYNC_STATUS } from './ui/sync-status-view';
+
+function createDeferred<T>(): { promise: Promise<T>; resolve: (val: T) => void } {
+	let resolve!: (val: T) => void;
+	const promise = new Promise<T>((r) => {
+		resolve = r;
+	});
+	return { promise, resolve };
+}
+
+function makeWorkspaceTestHarness(options?: {
+	loadedLeaves?: Record<string, WorkspaceLeaf[]>;
+	allLeaves?: WorkspaceLeaf[];
+}) {
+	const tabLeaves: WorkspaceLeaf[] = [];
+	const revealLeaf = vi.fn(() => Promise.resolve());
+	const setActiveLeaf = vi.fn();
+	const getLeaf = vi.fn(() => {
+		const created = {
+			view: undefined,
+			setViewState: vi.fn(() => Promise.resolve()),
+			getViewState: () => ({ type: 'empty' }),
+		} as unknown as WorkspaceLeaf;
+		tabLeaves.push(created);
+		return created;
+	});
+
+	const workspace = {
+		getLeavesOfType: vi.fn((type: string) => options?.loadedLeaves?.[type] ?? []),
+		iterateAllLeaves: vi.fn((cb: (leaf: WorkspaceLeaf) => void) => {
+			for (const leaf of options?.allLeaves ?? []) {
+				cb(leaf);
+			}
+		}),
+		getLeaf,
+		revealLeaf,
+		setActiveLeaf,
+		onLayoutReady: vi.fn(),
+		on: vi.fn(),
+	};
+
+	const app = Object.assign(makeVaultApp({}), { workspace }) as unknown as App;
+	const plugin = new VaultSharePlugin(app, { id: 'vaultshare', version: '0.1.0' } as PluginManifest);
+	return { plugin, app, workspace, getLeaf, revealLeaf, setActiveLeaf, tabLeaves };
+}
 
 describe('VaultSharePlugin lifecycle', () => {
 	beforeEach(() => {
 		resetRecordedNotices();
+		document.body.innerHTML = '';
+		vi.stubGlobal('activeDocument', document);
+		vi.stubGlobal('activeWindow', window);
+	});
+
+	afterEach(() => {
+		vi.unstubAllGlobals();
 	});
 
 	it('remains dormant and shows a persistent Notice when legacy vault-share is enabled', async () => {
@@ -44,4 +98,168 @@ describe('VaultSharePlugin lifecycle', () => {
 		expect(registerView).not.toHaveBeenCalled();
 		expect(addSettingTab).not.toHaveBeenCalled();
 	});
+
+	it('registers workspace views before loadData resolves and exposes reset-sync-history command', async () => {
+		const events: string[] = [];
+		const loadDataDeferred = createDeferred<Record<string, unknown>>();
+		const { plugin } = makeWorkspaceTestHarness();
+		const commands: Array<{ id: string; name: string; callback?: () => void }> = [];
+		const clearAllState = vi.fn(() =>
+			Promise.resolve({
+				paused: false,
+				needsLogin: false,
+				awaitingInitialSync: true,
+				conflictsTotal: 0,
+				pendingWork: 0,
+				catchingUp: false,
+			}),
+		);
+
+		Object.assign(plugin, {
+			loadData: () => {
+				events.push('loadData:start');
+				return loadDataDeferred.promise;
+			},
+			registerView: vi.fn((type: string) => {
+				events.push(`registerView:${type}`);
+			}),
+			addCommand: vi.fn((cmd: { id: string; name: string; callback?: () => void }) => {
+				commands.push(cmd);
+			}),
+			addSettingTab: vi.fn(),
+			registerEditorExtension: vi.fn(),
+			addStatusBarItem: vi.fn(() => document.createElement('div')),
+			addRibbonIcon: vi.fn(() => document.createElement('div')),
+			registerObsidianProtocolHandler: vi.fn(),
+			registerEvent: vi.fn(),
+			registerDomEvent: vi.fn(),
+			register: vi.fn(),
+		});
+
+		const loadPromise = plugin.onload();
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(events.indexOf(`registerView:${VIEW_TYPE_SYNC_STATUS}`)).toBeGreaterThanOrEqual(0);
+		expect(events.indexOf(`registerView:${VIEW_TYPE_LOG_VIEW}`)).toBeGreaterThanOrEqual(0);
+		expect(events.indexOf(`registerView:${VIEW_TYPE_RECONCILE}`)).toBeGreaterThanOrEqual(0);
+		expect(events.indexOf('loadData:start')).toBeGreaterThan(
+			events.indexOf(`registerView:${VIEW_TYPE_RECONCILE}`),
+		);
+
+		loadDataDeferred.resolve({});
+		await loadPromise;
+
+		const resetCmd = commands.find((c) => c.id === 'reset-sync-history');
+		expect(resetCmd).toBeDefined();
+		expect(resetCmd?.name).toBe('Reset sync history and run initial sync');
+
+		Object.assign(plugin, { wasmBridge: { clearAllState } });
+		resetCmd?.callback?.();
+		await Promise.resolve();
+		expect(clearAllState).toHaveBeenCalledTimes(1);
+	});
+
+	it('opens InitialSyncModal once when globalStatus transitions awaitingInitialSync from false to true', () => {
+		const { plugin } = makeWorkspaceTestHarness();
+		const getInitialSyncSummary = vi.fn(() =>
+			Promise.resolve({ localStatus: 'populated', driveStatus: 'scanning' }),
+		);
+		Object.assign(plugin, {
+			wasmBridge: { getInitialSyncSummary, confirmInitialSync: vi.fn(), unload: vi.fn() },
+		});
+
+		const apply = (plugin as unknown as { applyGlobalStatus: (ev: unknown) => void }).applyGlobalStatus.bind(plugin);
+		apply({
+			paused: false,
+			needsLogin: false,
+			awaitingInitialSync: true,
+			conflictsTotal: 0,
+			pendingWork: 0,
+			catchingUp: false,
+		});
+		// Repeated status updates while already awaiting must not open a second modal.
+		apply({
+			paused: false,
+			needsLogin: false,
+			awaitingInitialSync: true,
+			conflictsTotal: 0,
+			pendingWork: 1,
+			catchingUp: false,
+		});
+
+		expect(document.body.querySelectorAll('.vaultshare-initial-sync-modal')).toHaveLength(1);
+		plugin.onunload();
+		expect(document.body.querySelectorAll('.vaultshare-initial-sync-modal')).toHaveLength(0);
+	});
 });
+
+describe('VaultSharePlugin single-instance view focusing', () => {
+	it.each([
+		{ name: 'Sync status', viewType: VIEW_TYPE_SYNC_STATUS, open: (p: VaultSharePlugin) => p.openSyncStatusView() },
+		{ name: 'Sync log', viewType: VIEW_TYPE_LOG_VIEW, open: (p: VaultSharePlugin) => p.openLogView() },
+		{ name: 'Reconcile conflicts', viewType: VIEW_TYPE_RECONCILE, open: (p: VaultSharePlugin) => p.openReconcileView() },
+	])('focuses an already-open loaded $name leaf without opening a second tab', async ({ viewType, open }) => {
+		const existingLeaf = {
+			view: { getViewType: () => viewType },
+			getViewState: () => ({ type: viewType }),
+			setViewState: vi.fn(() => Promise.resolve()),
+		} as unknown as WorkspaceLeaf;
+
+		const { plugin, getLeaf, revealLeaf, setActiveLeaf } = makeWorkspaceTestHarness({
+			loadedLeaves: { [viewType]: [existingLeaf] },
+		});
+
+		await open(plugin);
+
+		expect(getLeaf).not.toHaveBeenCalled();
+		expect(revealLeaf).toHaveBeenCalledWith(existingLeaf);
+		expect(setActiveLeaf).toHaveBeenCalledWith(existingLeaf, { focus: true });
+	});
+
+	it('reuses a deferred/placeholder leaf via iterateAllLeaves and loads + focuses it', async () => {
+		const loadIfDeferred = vi.fn(() => Promise.resolve());
+		const deferredLeaf = {
+			view: { getViewType: () => 'deferred' },
+			isDeferred: true,
+			loadIfDeferred,
+			getViewState: () => ({ type: VIEW_TYPE_SYNC_STATUS }),
+			setViewState: vi.fn(() => Promise.resolve()),
+		} as unknown as WorkspaceLeaf;
+
+		const { plugin, getLeaf, revealLeaf, setActiveLeaf } = makeWorkspaceTestHarness({
+			loadedLeaves: {},
+			allLeaves: [deferredLeaf],
+		});
+
+		await plugin.openSyncStatusView();
+
+		expect(getLeaf).not.toHaveBeenCalled();
+		expect(loadIfDeferred).toHaveBeenCalledTimes(1);
+		expect(revealLeaf).toHaveBeenCalledWith(deferredLeaf);
+		expect(setActiveLeaf).toHaveBeenCalledWith(deferredLeaf, { focus: true });
+	});
+
+	it('coalesces concurrent open calls for the same view into one new tab', async () => {
+		const setViewDeferred = createDeferred<void>();
+		const tabLeaf = {
+			view: undefined,
+			setViewState: vi.fn(() => setViewDeferred.promise),
+			getViewState: () => ({ type: VIEW_TYPE_LOG_VIEW }),
+		} as unknown as WorkspaceLeaf;
+
+		const { plugin, workspace, revealLeaf, setActiveLeaf } = makeWorkspaceTestHarness();
+		workspace.getLeaf = vi.fn(() => tabLeaf);
+
+		const p1 = plugin.openLogView();
+		const p2 = plugin.openLogView();
+		expect(workspace.getLeaf).toHaveBeenCalledTimes(1);
+
+		setViewDeferred.resolve();
+		await Promise.all([p1, p2]);
+
+		expect(revealLeaf).toHaveBeenCalledTimes(1);
+		expect(setActiveLeaf).toHaveBeenCalledWith(tabLeaf, { focus: true });
+	});
+});
+

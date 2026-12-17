@@ -3,8 +3,8 @@ package syncengine
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -14,13 +14,9 @@ import (
 	"vaultshare/go/syncstate"
 )
 
-// Poll cadence and triggers (rewrite plan P4.5; remediation B2.1), on a virtual
-// clock: synctest advances time whenever every goroutine of the engine is
-// blocked, so half an hour of cadence runs in milliseconds.
+// Poll cadence, continuous sync modes, triggers, and periodic Full Scan timer
+// on synctest's virtual clock.
 
-// cadenceRun starts a live engine with cfg, runs act, lets virtual time pass for
-// d, and returns how many changes.list calls were made and whether the engine
-// ended offline.
 func cadenceRun(t *testing.T, cfg settings.PluginSettings, d time.Duration, act func(eng *Engine)) (polls int32, offline bool) {
 	t.Helper()
 	times, offline := cadenceRecord(t, cfg, d, func(_ *testing.T, eng *Engine, _ *fakeDrive, _ *fakeVault) {
@@ -31,9 +27,6 @@ func cadenceRun(t *testing.T, cfg settings.PluginSettings, d time.Duration, act 
 	return int32(len(times)), offline
 }
 
-// cadenceRecord is cadenceRun with access to the fakes, returning when
-// each changes.list call was made, counted from just after the startup drain
-// (the startup drain itself is at a negative or zero offset).
 func cadenceRecord(t *testing.T, cfg settings.PluginSettings, d time.Duration, act func(t *testing.T, eng *Engine, drive *fakeDrive, vault *fakeVault)) (times []time.Duration, offline bool) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
@@ -63,10 +56,6 @@ func cadenceRecord(t *testing.T, cfg settings.PluginSettings, d time.Duration, a
 	return times, offline
 }
 
-// virtualEngine starts an engine with its loops on fakes, inside a synctest
-// bubble (virtual clock), and waits for its startup job and first drain. The
-// fake Drive records a real change feed, so other clients' writes show up;
-// prep can adjust it before the engine starts.
 func virtualEngine(t *testing.T, cfg settings.PluginSettings, prep func(drive *fakeDrive)) (*Engine, *fakeDrive, *fakeVault, *fakeSink) {
 	t.Helper()
 	drive := newFakeDrive()
@@ -81,24 +70,25 @@ func virtualEngine(t *testing.T, cfg settings.PluginSettings, prep func(drive *f
 		Auth:        &fakeAuth{token: "refresh-tok"},
 		Store:       syncstate.NewMemoryStore(),
 		Sink:        sink,
-		Now:         time.Now, // the bubble's virtual clock
+		Now:         time.Now,
 		WorkerCount: 1,
 	})
-	t.Cleanup(eng.Close) // also on failure, or the bubble never empties
+	t.Cleanup(eng.Close)
 	if err := eng.Start(context.Background(), cfg, "MyVault", true); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	synctest.Wait() // the startup job and its first drain
+	synctest.Wait()
 	return eng, drive, vault, sink
 }
 
-func cadenceSettings(activeMs, idleMs int) settings.PluginSettings {
+func multiModeSettings(pollIntervalMs int) settings.PluginSettings {
 	cfg := settings.DefaultSettings()
-	cfg.DrivePollActiveMs, cfg.DrivePollIdleMs = activeMs, idleMs
+	cfg.ContinuousSyncMode = settings.ContinuousSyncMulti
+	cfg.DrivePollIntervalMs = pollIntervalMs
 	return cfg
 }
 
-func TestCadenceTimerSurvivesHeartbeat(t *testing.T) {
+func TestCadenceModesAndHeartbeat(t *testing.T) {
 	cases := []struct {
 		name        string
 		cfg         settings.PluginSettings
@@ -108,23 +98,29 @@ func TestCadenceTimerSurvivesHeartbeat(t *testing.T) {
 		wantOffline bool
 	}{
 		{
-			// Idle cadence 10 min: before B2.1's fix the 1-minute heartbeat reset
-			// the timer, so it never fired.
-			name: "default idle cadence fires", cfg: settings.DefaultSettings(),
-			atLeast: 4, atMost: 5, wantOffline: false,
+			name:    "single active client (default) runs no timer polls",
+			cfg:     settings.DefaultSettings(),
+			atLeast: 1, atMost: 1, wantOffline: false,
 		},
 		{
-			name: "a 90 s interval fires", cfg: cadenceSettings(90_000, 90_000),
+			name:    "multi mode default 30s polls repeatedly and survives heartbeat",
+			cfg:     multiModeSettings(30_000),
+			atLeast: 60, atMost: 64, wantOffline: false,
+		},
+		{
+			name:    "multi mode 90s interval fires",
+			cfg:     multiModeSettings(90_000),
 			atLeast: 18, atMost: 23, wantOffline: false,
 		},
 		{
-			// Offline uses the idle cadence and a successful poll ends it.
-			name: "recovers after going offline", cfg: cadenceSettings(90_000, 90_000),
+			name:    "multi mode recovers after going offline",
+			cfg:     multiModeSettings(90_000),
 			act:     func(eng *Engine) { eng.setOffline(true) },
 			atLeast: 18, atMost: 23, wantOffline: false,
 		},
 		{
-			name: "no timer polls while hidden", cfg: cadenceSettings(90_000, 90_000),
+			name:    "multi mode suppresses timer polls while hidden",
+			cfg:     multiModeSettings(90_000),
 			act:     func(eng *Engine) { eng.SetVisible(false) },
 			atLeast: 1, atMost: 1, wantOffline: false,
 		},
@@ -142,28 +138,165 @@ func TestCadenceTimerSurvivesHeartbeat(t *testing.T) {
 	}
 }
 
-// TestCadenceActiveAfterLocalActivity: local editing switches to the active
-// cadence for activityWindow, then back to idle.
-func TestCadenceActiveAfterLocalActivity(t *testing.T) {
-	// 30 s active, 10 min idle; activity at the start: about 10 polls in the
-	// first 5 minutes, then none until the idle timer.
-	polls, _ := cadenceRun(t, cadenceSettings(30_000, 600_000), 9*time.Minute, func(eng *Engine) {
-		eng.noteActivity(activityLocal)
+func TestSingleModeDirtyLocalIdleFlushAndMobileWake(t *testing.T) {
+	t.Run("trailing idle-flush timer resets across edits and flushes batch at LocalMaxWaitMs", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cfg := settings.DefaultSettings()
+			cfg.ContinuousSyncMode = settings.ContinuousSyncSingle
+			cfg.LocalMaxWaitMs = 60_000
+			eng, drive, vault, _ := virtualEngine(t, cfg, nil)
+
+			localEdit(t, eng, vault, "a.md", "alpha", "create")
+			time.Sleep(40 * time.Second)
+			synctest.Wait()
+			if driveHasFile(drive, "a.md", "alpha") {
+				t.Fatal("a.md flushed before LocalMaxWaitMs")
+			}
+
+			// Second edit resets trailing idle timer to another 60s (total 100s from start).
+			localEdit(t, eng, vault, "b.md", "beta", "create")
+			time.Sleep(40 * time.Second)
+			synctest.Wait()
+			if driveHasFile(drive, "a.md", "alpha") || driveHasFile(drive, "b.md", "beta") {
+				t.Fatal("dirtyLocal flushed before trailing idle deadline")
+			}
+
+			time.Sleep(25 * time.Second)
+			synctest.Wait()
+			if !driveHasFile(drive, "a.md", "alpha") || !driveHasFile(drive, "b.md", "beta") {
+				t.Fatalf("dirtyLocal batch did not flush after trailing idle wait")
+			}
+		})
 	})
-	if polls < 9 || polls > 13 {
-		t.Fatalf("%d polls, want about 10 at the active cadence then idle", polls)
-	}
+
+	t.Run("SetVisible(true) flushes dirtyLocal immediately when wall-clock age exceeds LocalMaxWaitMs", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var clockMu sync.Mutex
+			now := time.Unix(1_700_000_000, 0)
+			getNow := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return now
+			}
+			advanceWallClock := func(d time.Duration) {
+				clockMu.Lock()
+				now = now.Add(d)
+				clockMu.Unlock()
+			}
+
+			drive := newFakeDrive()
+			drive.recordFeed = true
+			vault := newFakeVault()
+			eng := NewEngine(EngineDeps{
+				Vault: vault, Drive: drive, Auth: &fakeAuth{token: "refresh-tok"},
+				Store: syncstate.NewMemoryStore(), Sink: &fakeSink{}, Now: getNow, WorkerCount: 1,
+			})
+			t.Cleanup(eng.Close)
+			cfg := settings.DefaultSettings()
+			cfg.LocalMaxWaitMs = 300_000
+			if err := eng.Start(context.Background(), cfg, "MyVault", true); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			synctest.Wait()
+
+			eng.SetVisible(false)
+			localEdit(t, eng, vault, "mobile.md", "offline edit", "create")
+			// Simulate mobile OS freezing background timers while 6 minutes pass on wall clock.
+			advanceWallClock(6 * time.Minute)
+			eng.SetVisible(true)
+			synctest.Wait()
+
+			if !driveHasFile(drive, "mobile.md", "offline edit") {
+				t.Fatal("SetVisible(true) did not flush wall-clock expired dirtyLocal entry")
+			}
+		})
+	})
+
+	t.Run("SetVisible(true) immediately wakes retries waiting on backoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			eng, drive, vault, _ := virtualEngine(t, settings.DefaultSettings(), nil)
+			drive.mu.Lock()
+			df := drive.seedFileLocked(drive.rootID, "wake.md", []byte("recovered"), 1_700_000_000_100, "")
+			drive.failDownloadID = df.ID
+			drive.changes = []gdrive.ChangeItem{{FileID: df.ID, File: &df}}
+			drive.mu.Unlock()
+
+			time.Sleep(minPollSpacing)
+			eng.TriggerEventSync(context.Background(), "focus", "")
+			synctest.Wait()
+			if eng.retryAttemptsForTest("wake.md") != 1 {
+				t.Fatalf("setup: expected wake.md in retry set, got attempts=%d", eng.retryAttemptsForTest("wake.md"))
+			}
+			if _, ok := vault.GetText("wake.md"); ok {
+				t.Fatal("setup: download should have failed")
+			}
+
+			drive.mu.Lock()
+			drive.failDownloadID = ""
+			drive.mu.Unlock()
+
+			// Retry backoff is 30s; advance only 2s then foreground the app.
+			eng.SetVisible(false)
+			time.Sleep(2 * time.Second)
+			eng.SetVisible(true)
+			synctest.Wait()
+
+			if txt, ok := vault.GetText("wake.md"); !ok || txt != "recovered" {
+				t.Fatalf("SetVisible(true) did not wake retry immediately (ok=%v txt=%q)", ok, txt)
+			}
+		})
+	})
 }
 
-// TestCadenceTriggersCoalesce: a burst of triggers costs at most two polls (one
-// now, one after minPollSpacing), and the window becoming visible polls at once.
+func TestLiveSettingsSwitchBetweenSingleAndMulti(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		cfg := settings.DefaultSettings()
+		cfg.ContinuousSyncMode = settings.ContinuousSyncSingle
+		cfg.LocalMaxWaitMs = 300_000
+		cfg.DrivePollIntervalMs = 30_000
+
+		var polls atomic.Int32
+		eng, drive, vault, _ := virtualEngine(t, cfg, func(d *fakeDrive) {
+			d.beforeListChanges = func(string) error {
+				polls.Add(1)
+				return nil
+			}
+		})
+
+		localEdit(t, eng, vault, "queued-by-switch.md", "switch me", "create")
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if driveHasFile(drive, "queued-by-switch.md", "switch me") {
+			t.Fatal("setup: expected edit to remain in dirtyLocal")
+		}
+
+		// Switch live to Multi active clients mode: flushes dirtyLocal and starts 30s polls.
+		next := cfg
+		next.ContinuousSyncMode = settings.ContinuousSyncMulti
+		if err := eng.UpdateSettings(ctx, next); err != nil {
+			t.Fatalf("UpdateSettings: %v", err)
+		}
+		synctest.Wait()
+		if !driveHasFile(drive, "queued-by-switch.md", "switch me") {
+			t.Fatal("mode switch did not flush dirtyLocal")
+		}
+
+		before := polls.Load()
+		time.Sleep(65 * time.Second)
+		synctest.Wait()
+		if polls.Load()-before < 2 {
+			t.Fatalf("multi mode poll timer did not run after mode switch (delta polls=%d)", polls.Load()-before)
+		}
+	})
+}
+
 func TestCadenceTriggersCoalesce(t *testing.T) {
 	polls, _ := cadenceRun(t, settings.DefaultSettings(), 10*time.Second, func(eng *Engine) {
 		for range 20 {
-			eng.RequestPoll("focus")
+			eng.TriggerEventSync(context.Background(), "focus", "")
 		}
 	})
-	// 1 startup drain + at most 2 for the burst.
 	if polls < 2 || polls > 3 {
 		t.Fatalf("%d polls for a burst of 20 triggers, want 2..3", polls)
 	}
@@ -171,15 +304,13 @@ func TestCadenceTriggersCoalesce(t *testing.T) {
 	polls, _ = cadenceRun(t, settings.DefaultSettings(), 10*time.Second, func(eng *Engine) {
 		eng.SetVisible(false)
 		time.Sleep(time.Minute)
-		eng.RequestPoll("visible")
+		eng.SetVisible(true)
 	})
 	if polls != 2 {
 		t.Fatalf("%d polls, want the startup drain plus one when the window is shown", polls)
 	}
 }
 
-// TestFailedPathRetriedAfterBackoff covers B2.10: a path whose task failed runs
-// again after its backoff without any new event for it.
 func TestFailedPathRetriedAfterBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		vault := newFakeVault()
@@ -198,7 +329,7 @@ func TestFailedPathRetriedAfterBackoff(t *testing.T) {
 		drive.failDownloadID = df.ID
 		drive.changes = []gdrive.ChangeItem{{FileID: df.ID, File: &df}}
 		drive.mu.Unlock()
-		eng.RequestPoll("focus")
+		eng.TriggerEventSync(context.Background(), "focus", "")
 		synctest.Wait()
 		if _, ok := vault.GetText("flaky.md"); ok {
 			t.Fatalf("setup: the download should have failed")
@@ -214,102 +345,58 @@ func TestFailedPathRetriedAfterBackoff(t *testing.T) {
 	})
 }
 
-// gapsAfter returns the gaps between consecutive polls made after from.
-func gapsAfter(times []time.Duration, from time.Duration) []time.Duration {
-	var gaps []time.Duration
-	var prev time.Duration = -1
-	for _, at := range times {
-		if at < from {
-			continue
+func TestPeriodicFullScanTimerInSingleMode(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		store := syncstate.NewMemoryStore()
+		start := time.Now()
+		if err := store.PutMeta(ctx, syncstate.MetaKeySession, syncstate.SessionMeta{
+			State:             syncstate.SessionStateDone,
+			Policy:            syncstate.InitialPolicyMerge,
+			LastCompletedAtMs: start.Add(-time.Minute).UnixMilli(),
+		}); err != nil {
+			t.Fatal(err)
 		}
-		if prev >= 0 {
-			gaps = append(gaps, (at - prev).Round(time.Second))
-		}
-		prev = at
-	}
-	return gaps
-}
-
-// seedAndPull creates a file on Drive as another client would (stamped, and in
-// the change feed) and polls once, so it is synced and the poll finds work.
-func seedAndPull(t *testing.T, eng *Engine, drive *fakeDrive, name string) {
-	t.Helper()
-	if _, err := drive.CreateFile(context.Background(), drive.rootID, name, gdrive.ContentMimeType(name),
-		time.Now().UnixMilli(), []byte("v0"), syncstate.Stamp{Client: "peer-client"}); err != nil {
-		t.Fatalf("peer create: %v", err)
-	}
-	eng.RequestPoll("focus")
-	synctest.Wait()
-}
-
-// TestAdaptivePoll (rewrite plan P8.5) covers adaptive poll cadence backoff,
-// staying fast on peer edits, and ignoring this client's own uploads.
-func TestAdaptivePoll(t *testing.T) {
-	t.Run("backs off from fast poll to idle", func(t *testing.T) {
-		times, _ := cadenceRecord(t, cadenceSettings(30_000, 600_000), 25*time.Minute,
-			func(t *testing.T, eng *Engine, drive *fakeDrive, _ *fakeVault) {
-				seedAndPull(t, eng, drive, "peer.md")
-			})
-		// From the triggered poll that found the file (minPollSpacing after the
-		// request): 5 s, then doubling, then the idle cadence.
-		want := []time.Duration{5, 10, 20, 40, 80, 160, 320, 600}
-		got := gapsAfter(times, minPollSpacing)
-		if len(got) < len(want) {
-			t.Fatalf("gaps %v, want at least %v s", got, want)
-		}
-		for i, w := range want {
-			if got[i] != w*time.Second {
-				t.Fatalf("gaps %v, want %v s first", got, want)
+		var scanMu sync.Mutex
+		scanAt := []time.Time{}
+		drive := newFakeDrive()
+		drive.onListChildren = func(id string) {
+			if id == drive.rootID {
+				scanMu.Lock()
+				scanAt = append(scanAt, time.Now())
+				scanMu.Unlock()
 			}
 		}
-	})
-
-	t.Run("stays fast while a peer writes", func(t *testing.T) {
-		times, _ := cadenceRecord(t, cadenceSettings(30_000, 600_000), 3*time.Minute,
-			func(t *testing.T, eng *Engine, drive *fakeDrive, _ *fakeVault) {
-				seedAndPull(t, eng, drive, "peer.md")
-				go func() {
-					for i := range 10 {
-						time.Sleep(12 * time.Second)
-						drive.ExternalEdit(t, "peer.md", fmt.Sprintf("v%d", i+1))
-					}
-				}()
-			})
-		during := 0
-		for _, at := range times {
-			if at > 0 && at <= 2*time.Minute {
-				during++
-			}
+		eng := NewEngine(EngineDeps{
+			Vault: newFakeVault(), Drive: drive, Auth: &fakeAuth{token: "refresh-tok"},
+			Store: store, Sink: &fakeSink{}, Now: time.Now, WorkerCount: 1,
+		})
+		t.Cleanup(eng.Close)
+		cfg := settings.DefaultSettings()
+		cfg.ContinuousSyncMode = settings.ContinuousSyncSingle
+		cfg.FullScanIntervalMin = 10
+		if err := eng.Start(ctx, cfg, "MyVault", true); err != nil {
+			t.Fatalf("Start: %v", err)
 		}
-		if during < 12 {
-			t.Fatalf("%d polls in the 2 minutes of peer edits (times %v), want at least 12", during, times)
-		}
-	})
+		synctest.Wait()
 
-	t.Run("ignores own uploads", func(t *testing.T) {
-		cfg := cadenceSettings(30_000, 600_000)
-		cfg.LocalDebounceMs = 10_000
-		times, _ := cadenceRecord(t, cfg, 4*time.Minute,
-			func(t *testing.T, eng *Engine, _ *fakeDrive, vault *fakeVault) {
-				go func() {
-					// Offset from t=0 and use 13s spacing so debounced uploads (t+10s)
-					// never land on the exact same virtual tick as the 30s poll timer.
-					time.Sleep(2 * time.Second)
-					for i := range 10 {
-						content := fmt.Sprintf("local %d", i)
-						kind := "modify"
-						if i == 0 {
-							kind = "create"
-						}
-						localEdit(t, eng, vault, "mine.md", content, kind)
-						time.Sleep(13 * time.Second)
-					}
-				}()
-			})
-		for _, g := range gapsAfter(times, 0) {
-			if g > 0 && g <= 2*fastPollInterval {
-				t.Fatalf("poll gaps %v: a fast-cadence gap after own uploads", gapsAfter(times, 0))
-			}
+		time.Sleep(8 * time.Minute)
+		synctest.Wait()
+		scanMu.Lock()
+		countBefore := len(scanAt)
+		scanMu.Unlock()
+		if countBefore != 0 {
+			t.Fatalf("expected 0 periodic scans at +8m, got %d", countBefore)
+		}
+
+		// Should fire at +9m (10m interval - 1m already elapsed before start).
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		scanMu.Lock()
+		countAfter := len(scanAt)
+		scanMu.Unlock()
+		if countAfter != 1 {
+			t.Fatalf("expected 1 periodic scan by +10m, got %d", countAfter)
 		}
 	})
 }
@@ -336,8 +423,6 @@ func TestHeartbeatPausesWhileHidden(t *testing.T) {
 		t.Cleanup(eng.Close)
 		synctest.Wait()
 
-		// Hide the window, heal the network, and advance past several heartbeat periods:
-		// no account check should run while hidden.
 		eng.SetVisible(false)
 		d.mu.Lock()
 		d.accountErr = nil
@@ -348,7 +433,6 @@ func TestHeartbeatPausesWhileHidden(t *testing.T) {
 			t.Fatalf("heartbeat ran retryAccountCheck while hidden")
 		}
 
-		// Returning visible triggers an immediate check and restarts the heartbeat.
 		eng.SetVisible(true)
 		synctest.Wait()
 		if eng.holds().loginPending || eng.syncBlocked() {

@@ -106,8 +106,11 @@ func TestStartupAccountSwitchResetsAndRediffs(t *testing.T) {
 	if eng.cache.DriveAccount().PermissionID != "acct-1" {
 		t.Fatalf("the new account wasn't recorded")
 	}
+	if err := eng.TriggerFullScan(ctx); err != nil {
+		t.Fatalf("initial Full Scan after reset: %v", err)
+	}
 	if !eng.isQueuedForTest("a.md") {
-		t.Fatalf("the vault wasn't diffed again after the reset")
+		t.Fatalf("the vault wasn't scanned again after the reset")
 	}
 }
 

@@ -9,18 +9,22 @@ import type { App } from 'obsidian';
 import '../../build/wasm_exec.js';
 import wasmBytes from '../../build/plugin.wasm';
 import type {
+	ConfirmInitialSyncRequest,
 	ConflictItem,
+	FlushPendingRequest,
 	FlushResult,
 	GetConflictContentRequest,
 	GetConflictContentResult,
 	GlobalStatusEvent,
+	InitialSyncSummary,
 	LogEntry,
 	PluginSettings,
-	RequestPollRequest,
+	ResolveInitialDeleteGuardRequest,
 	ResolveVersionConflictRequest,
 	SetOpenPathsRequest,
 	SetVisibleRequest,
 	SyncStatusSnapshot,
+	TriggerEventSyncRequest,
 	VaultEventPayload,
 } from '../settings.generated';
 import type { WasmBridgeApi, WasmWindowGlobals } from './types';
@@ -29,6 +33,7 @@ import {
 	parseFlushResult,
 	parseGetConflictContentResult,
 	parseGlobalStatusEvent,
+	parseInitialSyncSummary,
 	parseLogEntries,
 	parseLogEntry,
 	parseSyncStatusSnapshot,
@@ -43,9 +48,6 @@ export type OpenFileLockHandler = (path: string, fn: () => Promise<void>) => Pro
 function wasmGlobals(): WasmWindowGlobals {
 	return window as unknown as WasmWindowGlobals;
 }
-
-/** Why a Drive changes poll is requested: window shown, back online, or active editor changed. */
-export type PollReason = 'visible' | 'online' | 'focus';
 
 /**
  * Manages the lifecycle of the Go WebAssembly runtime and marshals Promise-based
@@ -104,29 +106,35 @@ export class GoWasmBridge {
 		return parseGlobalStatusEvent(await this.invoke('logout', {}));
 	}
 
-	/** Delivers an Obsidian Vault or Workspace event to Go's debouncer and priority queue. */
+	/** Delivers an Obsidian Vault mutation event to Go's debouncer / dirtyLocal set. */
 	async onVaultEvent(payload: VaultEventPayload): Promise<void> {
 		await this.invoke('onVaultEvent', payload);
 	}
 
-	/** Flushes local debounces and waits for all High-priority sync tasks to drain. */
-	async flushHighPriority(): Promise<FlushResult> {
-		return parseFlushResult(await this.invoke('flushHighPriority', {}));
+	/** Flushes all dirty local edits / debounces and requests a coalesced Drive poll. */
+	async triggerEventSync(req: TriggerEventSyncRequest): Promise<void> {
+		await this.invoke('triggerEventSync', req);
 	}
 
-	/** Flushes any pending local debounce timer for `path` immediately. */
-	async flushPath(path: string): Promise<void> {
-		await this.invoke('flushPath', { path });
+	/** Drains local edits and High-priority sync tasks, optionally polling Drive first. */
+	async flushPending(req: FlushPendingRequest): Promise<FlushResult> {
+		return parseFlushResult(await this.invoke('flushPending', req));
 	}
 
-	/**
-	 * Flushes local debounces, asks for a Drive poll and waits for it, then waits
-	 * for High-priority work (including what the poll found) to drain.
-	 * Pass `timeoutMs` to override the default 15 s server-side deadline.
-	 */
-	async flushAndPoll(timeoutMs?: number): Promise<FlushResult> {
-		const payload = timeoutMs && timeoutMs > 0 ? { timeoutMs } : {};
-		return parseFlushResult(await this.invoke('flushAndPoll', payload));
+	/** Fetches qualitative local and progressive Drive inventory for Initial Sync UI. */
+	async getInitialSyncSummary(): Promise<InitialSyncSummary> {
+		return parseInitialSyncSummary(await this.invoke('getInitialSyncSummary', {}));
+	}
+
+	/** Confirms the user's chosen initial sync policy and starts sync. */
+	async confirmInitialSync(req: ConfirmInitialSyncRequest): Promise<GlobalStatusEvent> {
+		return parseGlobalStatusEvent(await this.invoke('confirmInitialSync', req));
+	}
+
+	/** Resolves the >20-file unmatched deletion guard raised during initial sync. */
+	async resolveInitialDeleteGuard(confirmDelete: boolean): Promise<GlobalStatusEvent> {
+		const req: ResolveInitialDeleteGuardRequest = { confirmDelete };
+		return parseGlobalStatusEvent(await this.invoke('resolveInitialDeleteGuard', req));
 	}
 
 	/** Pauses conflict resolution and persists pause state in IndexedDB. */
@@ -163,18 +171,9 @@ export class GoWasmBridge {
 	}
 
 	/**
-	 * Asks the engine for a Drive changes poll; it returns at once, and the engine
-	 * coalesces bursts and ignores the request while paused or signed out.
-	 */
-	async requestPoll(reason: PollReason): Promise<void> {
-		const req: RequestPollRequest = { reason };
-		await this.invoke('requestPoll', req);
-	}
-
-	/**
-	 * Reports window visibility: while hidden the engine runs no timer polls;
-	 * when `visible` and `longAbsence` are both true, also diffs local stats and
-	 * closes the drain gate before polling.
+	 * Reports window visibility: while hidden the engine runs no timer polls or
+	 * periodic scans; when `visible` is true, wakes expired dirtyLocal/retries
+	 * and polls (plus local diff + gate close on `longAbsence`).
 	 */
 	async setVisible(visible: boolean, longAbsence?: boolean): Promise<void> {
 		const req: SetVisibleRequest = longAbsence ? { visible, longAbsence } : { visible };

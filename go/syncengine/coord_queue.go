@@ -166,11 +166,13 @@ type (
 		reply       chan *SyncTask
 	}
 	// jobDoneResult is msgJobDone's reply: a change token to commit when the task
-	// completed its batch, plus updated persisted retry paths when c.retries changed.
+	// completed its batch, plus updated persisted retry paths when c.retries changed,
+	// plus whether an initial-sync scan cycle's final queued task just drained.
 	jobDoneResult struct {
-		commitToken  string
-		retryPaths   []string
-		retryChanged bool
+		commitToken            string
+		retryPaths             []string
+		retryChanged           bool
+		completeInitialSession bool
 	}
 	// msgJobDone reports a finished task.
 	msgJobDone struct {
@@ -211,7 +213,7 @@ type (
 	// msgPollAndWait asks for a poll and replies, with a
 	// settings.FlushResult.DriveCheck value, once a poll cycle handed out after
 	// it has finished; at once with DriveCheckDeferred while a Full Scan runs,
-	// or "" when blocked or stopped (FlushAndPoll).
+	// or "" when blocked or stopped (FlushPending with poll=true).
 	msgPollAndWait struct{ reply chan string }
 	// msgWaitHighDrained is answered once no High task is queued or running.
 	msgWaitHighDrained struct{ reply chan bool }
@@ -327,7 +329,7 @@ func (c *coState) handleQueue(m any) bool {
 		m.reply <- queued
 	case msgQueueCounts:
 		high, bulk, inFlight := c.queue.Counts()
-		m.reply <- queueStatus{high: high, bulk: bulk, inFlight: inFlight, pollInterval: c.pollInterval()}
+		m.reply <- queueStatus{high: high, bulk: bulk, inFlight: inFlight}
 	case msgGlobalStatus:
 		m.reply <- c.globalStatus()
 	case msgPollAndWait:
@@ -357,6 +359,12 @@ func (c *coState) handleQueue(m any) bool {
 		c.stopRetries()
 		c.fileTakers = nil
 		c.local.deferredFolderTrash = make(map[string]bool)
+		c.initialScanCycleDone = false
+		c.initialDeleteCandidates = nil
+		c.initialDeleteSide = ""
+		c.h.pendingInitDelCount = 0
+		c.h.pendingInitDelSide = ""
+		c.publish()
 		c.afterRelease()
 		m.reply <- ack{}
 	case msgHasActiveBatch:
@@ -528,6 +536,13 @@ func (c *coState) jobDone(task *SyncTask, taskErr error) jobDoneResult {
 	if retryChanged {
 		res.retryPaths = slices.Sorted(maps.Keys(c.retries))
 	}
+	if c.initialScanCycleDone && c.h.pendingInitDelCount == 0 {
+		high, bulk, inFlight := c.queue.Counts()
+		if high == 0 && bulk == 0 && inFlight == 0 {
+			c.initialScanCycleDone = false
+			res.completeInitialSession = true
+		}
+	}
 	return res
 }
 
@@ -697,9 +712,7 @@ func (c *coState) retryDeferredFolderTrash() {
 	}
 }
 
-// queueStatus answers msgQueueCounts for the status snapshot: task counts and
-// the poll timer's current interval.
+// queueStatus answers msgQueueCounts for the status snapshot.
 type queueStatus struct {
 	high, bulk, inFlight int
-	pollInterval         time.Duration
 }

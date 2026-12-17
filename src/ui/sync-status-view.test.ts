@@ -14,10 +14,10 @@ import { SyncStatusView } from './sync-status-view';
 const sampleSnapshot: SyncStatusSnapshot = {
 	paused: false,
 	needsLogin: false,
+	awaitingInitialSync: false,
 	fullScan: { active: false, scanned: 10, total: 10, filesPerSec: 0 },
 	queued: { high: 1, bulk: 2 },
 	inFlight: 1,
-	pollIntervalMs: 30_000,
 	highPriLatencyMs: { ewma: 10, last: 12, max: 25 },
 	startupCatchUp: { running: false, lastMs: 800, maxMs: 1200 },
 	sessionResolutions: {
@@ -50,13 +50,18 @@ describe('SyncStatusView', () => {
 		const getStatusSnapshot = vi.fn(() => Promise.resolve(snapshot));
 		const startFullScan = vi.fn(() => Promise.resolve());
 		const flushPendingSync = vi.fn(() => Promise.resolve());
+		const openInitialSyncModal = vi.fn();
+		const resolveInitialDeleteGuard = vi.fn(() => Promise.resolve());
 		const plugin = {
+			settings: { continuousSyncMode: 'single' },
 			getBridge: () => ({
 				on: (name: string, cb: (...data: unknown[]) => unknown) => events.on(name, cb),
 				getStatusSnapshot,
+				resolveInitialDeleteGuard,
 			}),
 			startFullScan,
 			flushPendingSync,
+			openInitialSyncModal,
 			pauseSync: vi.fn(() => Promise.resolve()),
 			resumeSync: vi.fn(() => Promise.resolve()),
 			startGoogleLogin: vi.fn(),
@@ -68,6 +73,7 @@ describe('SyncStatusView', () => {
 
 		expect(getStatusSnapshot).toHaveBeenCalledTimes(1);
 		expect(view.contentEl.textContent).toContain('Sync status');
+		expect(view.contentEl.textContent).toContain('Sync mode: Single active client');
 		expect(view.contentEl.textContent).not.toContain('Refresh');
 
 		// Verify Scan now is inside Full scan card and Flush and sync now is inside Queues and latency card.
@@ -96,6 +102,24 @@ describe('SyncStatusView', () => {
 		await Promise.resolve();
 		expect(startFullScan).toHaveBeenCalledTimes(1);
 		expect(flushPendingSync).toHaveBeenCalledTimes(1);
+
+		// Awaiting initial sync & delete-guard confirmation banner updates.
+		snapshot = {
+			...sampleSnapshot,
+			awaitingInitialSync: true,
+			pendingInitialDeletes: { count: 21, side: 'local' },
+		};
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(view.contentEl.textContent).toContain('Initial sync setup required');
+		expect(view.contentEl.textContent).toContain('21 unmatched local files');
+
+		const allButtons = [...view.contentEl.querySelectorAll<HTMLButtonElement>('button')];
+		allButtons.find((b) => b.textContent === 'Choose initial sync')?.click();
+		expect(openInitialSyncModal).toHaveBeenCalledTimes(1);
+
+		allButtons.find((b) => b.textContent === 'Move 21 files to trash')?.click();
+		await Promise.resolve();
+		expect(resolveInitialDeleteGuard).toHaveBeenCalledWith(true);
 
 		await view.onClose();
 	});

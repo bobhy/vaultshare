@@ -253,7 +253,7 @@ func (h *harness) Step(dev *device) {
 	if dev.offline {
 		return
 	}
-	dev.eng.FlushDebounces()
+	dev.eng.FlushLocalChanges()
 	dev.eng.FlushPendingDeletes()
 	h.drain(dev)
 	if err := dev.eng.pollDriveChangesOnce(h.ctx); err != nil {

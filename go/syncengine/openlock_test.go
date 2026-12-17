@@ -184,10 +184,9 @@ func TestOpenFileLockReleasedAtLimit(t *testing.T) {
 	})
 }
 
-// TestFlushPathFlushesOnlyTargetAndDrainsEventCh verifies FlushPath cancels
-// only the target file's debounce (leaving other debounces intact) and waits
-// for already-queued vault events on eventCh.
-func TestFlushPathFlushesOnlyTargetAndDrainsEventCh(t *testing.T) {
+// TestTriggerEventSyncFlushesLocalAndDrainsEventCh verifies TriggerEventSync
+// waits for already-queued vault events on eventCh and flushes dirtyLocal/debounces.
+func TestTriggerEventSyncFlushesLocalAndDrainsEventCh(t *testing.T) {
 	ctx := context.Background()
 	eng, v, _, _ := startedEngine(t, settings.DefaultSettings())
 	v.SetFile("a.md", "alpha", 1_700_000_000_100)
@@ -199,17 +198,9 @@ func TestFlushPathFlushesOnlyTargetAndDrainsEventCh(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if flushed := eng.FlushPath(ctx, "missing.md"); flushed {
-		t.Fatalf("FlushPath(missing.md) = true, want false")
-	}
-	if flushed := eng.FlushPath(ctx, "a.md"); !flushed {
-		t.Fatalf("FlushPath(a.md) = false, want true")
-	}
-	if !eng.isQueuedForTest("a.md") {
-		t.Fatalf("expected a.md queued after FlushPath")
-	}
-	if eng.isQueuedForTest("b.md") {
-		t.Fatalf("expected b.md to remain debounced")
+	eng.TriggerEventSync(ctx, "open", "a.md")
+	if !eng.isQueuedForTest("a.md") || !eng.isQueuedForTest("b.md") {
+		t.Fatalf("expected both dirty files queued after TriggerEventSync (a=%v, b=%v)", eng.isQueuedForTest("a.md"), eng.isQueuedForTest("b.md"))
 	}
 }
 

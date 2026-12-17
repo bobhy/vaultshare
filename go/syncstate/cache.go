@@ -33,7 +33,7 @@ type Cache struct {
 	changeToken  ChangeTokenMeta
 	engineState  EngineStateMeta
 	clientID     ClientIDMeta
-	fullScan     FullScanMeta
+	session      SessionMeta
 	retryPaths   RetryPathsMeta
 	driveAccount DriveAccountMeta
 }
@@ -102,7 +102,7 @@ func (c *Cache) loadAllLocked(ctx context.Context) error {
 	var changeToken ChangeTokenMeta
 	var engineState EngineStateMeta
 	var clientID ClientIDMeta
-	var fullScan FullScanMeta
+	var session SessionMeta
 	var retryPaths RetryPathsMeta
 	var driveAccount DriveAccountMeta
 
@@ -118,8 +118,11 @@ func (c *Cache) loadAllLocked(ctx context.Context) error {
 	if err := unmarshalMeta(snap.Meta, MetaKeyClientID, &clientID); err != nil {
 		return err
 	}
-	if err := unmarshalMeta(snap.Meta, MetaKeyFullScan, &fullScan); err != nil {
+	if err := unmarshalMeta(snap.Meta, MetaKeySession, &session); err != nil {
 		return err
+	}
+	if session.State == "" {
+		session.State = SessionStatePending
 	}
 	if err := unmarshalMeta(snap.Meta, MetaKeyRetryPaths, &retryPaths); err != nil {
 		return err
@@ -138,7 +141,7 @@ func (c *Cache) loadAllLocked(ctx context.Context) error {
 	c.changeToken = changeToken
 	c.engineState = engineState
 	c.clientID = clientID
-	c.fullScan = fullScan
+	c.session = session
 	c.retryPaths = retryPaths
 	c.driveAccount = driveAccount
 	c.mu.Unlock()
@@ -544,21 +547,28 @@ func (c *Cache) PutDriveAccount(ctx context.Context, meta DriveAccountMeta) erro
 	})
 }
 
-// FullScan returns the cached FullScanMeta.
-func (c *Cache) FullScan() FullScanMeta {
+// Session returns the cached SessionMeta (normalizing an empty State to pending).
+func (c *Cache) Session() SessionMeta {
 	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.fullScan
+	s := c.session
+	c.mu.RUnlock()
+	if s.State == "" {
+		s.State = SessionStatePending
+	}
+	return s
 }
 
-// PutFullScan persists FullScanMeta and updates the cache.
-func (c *Cache) PutFullScan(ctx context.Context, meta FullScanMeta) error {
+// PutSession persists SessionMeta and updates the cache.
+func (c *Cache) PutSession(ctx context.Context, meta SessionMeta) error {
+	if meta.State == "" {
+		meta.State = SessionStatePending
+	}
 	return c.withWriteGate(ctx, func() error {
-		if err := c.store.PutMeta(ctx, MetaKeyFullScan, meta); err != nil {
+		if err := c.store.PutMeta(ctx, MetaKeySession, meta); err != nil {
 			return err
 		}
 		c.mu.Lock()
-		c.fullScan = meta
+		c.session = meta
 		c.mu.Unlock()
 		return nil
 	})
@@ -595,8 +605,9 @@ func (c *Cache) PutRetryPaths(ctx context.Context, paths []string) error {
 	})
 }
 
-// ResetSyncScope clears files, folders, syncRoot, changeToken, and fullScan
-// in Store and Cache while preserving clientId, engineState, and driveAccount.
+// ResetSyncScope clears files, folders, syncRoot, changeToken, and retryPaths
+// in Store and Cache while preserving clientId, engineState, and driveAccount,
+// and resets session to {State: "pending", ForcePrompt: false}.
 func (c *Cache) ResetSyncScope(ctx context.Context) error {
 	return c.withWriteGate(ctx, func() error {
 		if err := c.store.ResetSyncScope(ctx); err != nil {
@@ -610,7 +621,7 @@ func (c *Cache) ResetSyncScope(ctx context.Context) error {
 		c.conflictPaths = make(map[string]string)
 		c.syncRoot = SyncRootMeta{}
 		c.changeToken = ChangeTokenMeta{}
-		c.fullScan = FullScanMeta{}
+		c.session = DefaultSessionMeta(false)
 		c.retryPaths = RetryPathsMeta{}
 		c.mu.Unlock()
 		return nil
@@ -618,7 +629,7 @@ func (c *Cache) ResetSyncScope(ctx context.Context) error {
 }
 
 // ClearAll clears all 3 stores and resets all in-memory maps and metadata except
-// driveAccount, which the store keeps in the same write (see ClearAllMetaKeys).
+// driveAccount, setting session to {State: "pending", ForcePrompt: true}.
 func (c *Cache) ClearAll(ctx context.Context) error {
 	return c.withWriteGate(ctx, func() error {
 		if err := c.store.ClearAll(ctx); err != nil {
@@ -634,7 +645,7 @@ func (c *Cache) ClearAll(ctx context.Context) error {
 		c.changeToken = ChangeTokenMeta{}
 		c.engineState = EngineStateMeta{}
 		c.clientID = ClientIDMeta{}
-		c.fullScan = FullScanMeta{}
+		c.session = DefaultSessionMeta(true)
 		c.retryPaths = RetryPathsMeta{}
 		c.mu.Unlock()
 		return nil

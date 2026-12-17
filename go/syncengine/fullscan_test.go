@@ -68,13 +68,21 @@ func liveInBubble(t *testing.T, store syncstate.Store, drainDelay time.Duration)
 	return eng, calls
 }
 
-// TestFirstScanWaitsForTheDrain: a session's first Full Scan starts only after
-// its first changes.list drain has been applied, and the catch-up statistic
-// times the startup diff plus that drain.
+// TestFirstScanWaitsForTheDrain: a session's first Full Scan (when overdue or
+// resuming an interrupted initial sync) starts only after its first changes.list
+// drain has been applied, and the catch-up statistic times that drain.
 func TestFirstScanWaitsForTheDrain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
-		eng, calls := liveInBubble(t, syncstate.NewMemoryStore(), 30*time.Second)
+		store := syncstate.NewMemoryStore()
+		if err := store.PutMeta(context.Background(), syncstate.MetaKeySession, syncstate.SessionMeta{
+			State:             syncstate.SessionStateDone,
+			Policy:            syncstate.InitialPolicyMerge,
+			LastCompletedAtMs: start.Add(-25 * time.Hour).UnixMilli(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		eng, calls := liveInBubble(t, store, 30*time.Second)
 		if !eng.metrics.CatchUp().Running {
 			t.Fatalf("the catch-up should be running right after Start")
 		}
@@ -95,21 +103,21 @@ func TestFirstScanWaitsForTheDrain(t *testing.T) {
 	})
 }
 
-// TestAutoScanSpacingAcrossSessions covers Simplification 2 + scan spacing:
+// TestPeriodicScanAndInitialResumeAcrossSessions verifies:
 //   - when a scan completed recently (within FullScanIntervalMin), startup does
-//     not run a routine Full Scan even after autoScanRetrySpacing passes;
-//   - when a scan is overdue (overdue beyond FullScanIntervalMin), and the previous
-//     session started one 2 minutes ago, it waits until autoScanRetrySpacing;
-//   - when Initialized is false (interrupted initial setup), startup resumes
-//     without waiting for autoScanRetrySpacing.
-func TestAutoScanSpacingAcrossSessions(t *testing.T) {
+//     not run a Full Scan;
+//   - when a scan is overdue (> FullScanIntervalMin), startup runs it right
+//     after the drain (no 10-minute cross-session retry spacing);
+//   - when session State is "running" (interrupted initial setup), startup
+//     resumes the initial Full Scan right away after the drain.
+func TestPeriodicScanAndInitialResumeAcrossSessions(t *testing.T) {
 	t.Run("recent scan is not repeated on startup", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			store := syncstate.NewMemoryStore()
 			start := time.Now()
-			if err := store.PutMeta(context.Background(), syncstate.MetaKeyFullScan, syncstate.FullScanMeta{
-				Initialized:       true,
-				LastStartedAtMs:   start.Add(-2 * time.Minute).UnixMilli(),
+			if err := store.PutMeta(context.Background(), syncstate.MetaKeySession, syncstate.SessionMeta{
+				State:             syncstate.SessionStateDone,
+				Policy:            syncstate.InitialPolicyMerge,
 				LastCompletedAtMs: start.Add(-time.Minute).UnixMilli(),
 			}); err != nil {
 				t.Fatal(err)
@@ -123,42 +131,36 @@ func TestAutoScanSpacingAcrossSessions(t *testing.T) {
 		})
 	})
 
-	t.Run("overdue scan respects spacing across sessions", func(t *testing.T) {
+	t.Run("overdue scan runs right after drain without 10-min spacing", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			store := syncstate.NewMemoryStore()
 			start := time.Now()
-			if err := store.PutMeta(context.Background(), syncstate.MetaKeyFullScan, syncstate.FullScanMeta{
-				Initialized:       true,
-				LastStartedAtMs:   start.Add(-2 * time.Minute).UnixMilli(),
+			if err := store.PutMeta(context.Background(), syncstate.MetaKeySession, syncstate.SessionMeta{
+				State:             syncstate.SessionStateDone,
+				Policy:            syncstate.InitialPolicyMerge,
 				LastCompletedAtMs: start.Add(-25 * time.Hour).UnixMilli(),
 			}); err != nil {
 				t.Fatal(err)
 			}
 			_, calls := liveInBubble(t, store, 0)
-			time.Sleep(7 * time.Minute)
-			synctest.Wait()
-			if at, ok := calls.first("scan"); ok {
-				t.Fatalf("a scan ran at +%s, within the spacing", at.Sub(start))
-			}
-			time.Sleep(2 * time.Minute)
 			synctest.Wait()
 			at, ok := calls.first("scan")
 			if !ok {
-				t.Fatalf("no scan once the spacing had passed")
+				t.Fatalf("expected overdue scan right after startup drain")
 			}
-			if d := at.Sub(start); d < 8*time.Minute || d > 8*time.Minute+5*time.Second {
-				t.Fatalf("the scan ran at +%s, want +8m (10m after the last scan started)", d)
+			if d := at.Sub(start); d > time.Minute {
+				t.Fatalf("overdue scan waited %s, want immediate after drain", d)
 			}
 		})
 	})
 
-	t.Run("interrupted initial scan resumes without waiting for retry spacing", func(t *testing.T) {
+	t.Run("interrupted initial scan resumes without waiting", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			store := syncstate.NewMemoryStore()
 			start := time.Now()
-			if err := store.PutMeta(context.Background(), syncstate.MetaKeyFullScan, syncstate.FullScanMeta{
-				Initialized:     false,
-				LastStartedAtMs: start.Add(-2 * time.Minute).UnixMilli(),
+			if err := store.PutMeta(context.Background(), syncstate.MetaKeySession, syncstate.SessionMeta{
+				State:  syncstate.SessionStateRunning,
+				Policy: syncstate.InitialPolicyMerge,
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -166,7 +168,7 @@ func TestAutoScanSpacingAcrossSessions(t *testing.T) {
 			synctest.Wait()
 			at, ok := calls.first("scan")
 			if !ok {
-				t.Fatalf("uninitialized vault did not resume initial Full Scan")
+				t.Fatalf("interrupted initial session did not resume Full Scan")
 			}
 			if d := at.Sub(start); d > time.Minute {
 				t.Fatalf("initial scan waited %s, want immediate resume", d)
@@ -212,6 +214,9 @@ func TestFullScanCycleResumesAndWraps(t *testing.T) {
 
 	// Session 1 is cut short at its third folder, whose listing fails: the first
 	// two are recorded as done, the interrupted one is not.
+	if err := eng.cache.PutSession(context.Background(), syncstate.SessionMeta{State: syncstate.SessionStateRunning, Policy: syncstate.InitialPolicyMerge}); err != nil {
+		t.Fatal(err)
+	}
 	first := &listedFolders{}
 	d.onListChildren = first.hook(nil)
 	d.mu.Lock()
@@ -227,11 +232,11 @@ func TestFullScanCycleResumesAndWraps(t *testing.T) {
 	if !slices.Equal(first.ids, all[:3]) {
 		t.Fatalf("session 1 listed %v, want the first three folders in ID order %v", first.ids, all[:3])
 	}
-	if got := eng.cache.FullScan().NextFolderID; got != all[2] {
+	if got := eng.cache.Session().NextFolderID; got != all[2] {
 		t.Fatalf("cursor after session 1 = %q, want %q", got, all[2])
 	}
-	if eng.cache.FullScan().Initialized {
-		t.Fatalf("an interrupted cycle must not count as completed")
+	if eng.cache.Session().State == syncstate.SessionStateDone {
+		t.Fatalf("an interrupted cycle must not mark session done")
 	}
 
 	// Session 2 resumes there and goes all the way round.
@@ -244,9 +249,9 @@ func TestFullScanCycleResumesAndWraps(t *testing.T) {
 	if !slices.Equal(second.ids, want) {
 		t.Fatalf("session 2 listed %v, want a full cycle from the cursor %v", second.ids, want)
 	}
-	meta := eng.cache.FullScan()
-	if !meta.Initialized || meta.LastCompletedAtMs == 0 {
-		t.Fatalf("a full cycle must mark the scan completed: %+v", meta)
+	meta := eng.cache.Session()
+	if meta.State != syncstate.SessionStateDone || meta.LastCompletedAtMs == 0 {
+		t.Fatalf("a full cycle must mark session done: %+v", meta)
 	}
 	if meta.NextFolderID != all[2] {
 		t.Fatalf("after a full cycle the cursor should be back at %q, got %q", all[2], meta.NextFolderID)
@@ -295,6 +300,9 @@ func TestFullScanCycleFindsLocalOnlyFiles(t *testing.T) {
 // the rest of the cycle still runs, and the cycle doesn't count as complete.
 func TestFullScanStepsPastAFailingFolder(t *testing.T) {
 	eng, _, d, _ := startedEngine(t, settings.DefaultSettings())
+	if err := eng.cache.PutSession(context.Background(), syncstate.SessionMeta{State: syncstate.SessionStateRunning, Policy: syncstate.InitialPolicyMerge}); err != nil {
+		t.Fatal(err)
+	}
 	ids := seedCachedFolders(t, eng, d, "A", "B", "C")
 	d.mu.Lock()
 	d.failListChildrenID = ids[0] // a generic error: not offline, not auth
@@ -309,7 +317,7 @@ func TestFullScanStepsPastAFailingFolder(t *testing.T) {
 			t.Fatalf("folder %s after the failing one wasn't scanned: %v", id, seen.ids)
 		}
 	}
-	if eng.cache.FullScan().Initialized {
+	if eng.cache.Session().State == syncstate.SessionStateDone {
 		t.Fatalf("a cycle with an unlisted folder must not count as complete")
 	}
 }

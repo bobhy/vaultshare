@@ -10,6 +10,7 @@ import {
 	parseFlushResult,
 	parseGetConflictContentResult,
 	parseGlobalStatusEvent,
+	parseInitialSyncSummary,
 	parseLogEntries,
 	parseLogEntry,
 	parseSyncStatusSnapshot,
@@ -18,10 +19,10 @@ import {
 const validSnapshot = {
 	paused: false,
 	needsLogin: false,
+	awaitingInitialSync: false,
 	fullScan: { active: true, scanned: 12, total: 50, filesPerSec: 8.5 },
 	queued: { high: 1, bulk: 4 },
 	inFlight: 2,
-	pollIntervalMs: 5000,
 	highPriLatencyMs: { ewma: 15.2, last: 12.0, max: 40.0 },
 	startupCatchUp: { running: false, lastMs: 1250, maxMs: 4000 },
 	sessionResolutions: {
@@ -40,10 +41,22 @@ const validSnapshot = {
 };
 
 describe('Wasm JSON validators', () => {
-	it('parses valid GlobalStatusEvent and FlushResult payloads', () => {
-		const status = { paused: false, needsLogin: true, conflictsTotal: 3, pendingWork: 2, catchingUp: true };
+	it('parses valid GlobalStatusEvent, FlushResult, and InitialSyncSummary payloads', () => {
+		const status = {
+			paused: false,
+			needsLogin: true,
+			awaitingInitialSync: true,
+			pendingInitialDeletes: { count: 21, side: 'local' },
+			conflictsTotal: 3,
+			pendingWork: 2,
+			catchingUp: true,
+		};
 		expect(parseGlobalStatusEvent(status)).toEqual(status);
 		expect(parseFlushResult({ drained: true, driveCheck: 'done' })).toEqual({ drained: true, driveCheck: 'done' });
+		expect(parseInitialSyncSummary({ localStatus: 'populated', driveStatus: 'notCreated' })).toEqual({
+			localStatus: 'populated',
+			driveStatus: 'notCreated',
+		});
 	});
 
 	it.each([
@@ -52,7 +65,14 @@ describe('Wasm JSON validators', () => {
 		{ name: 'wrong bool type', input: { paused: 'no' }, error: /GlobalStatusEvent\.paused/ },
 		{
 			name: 'NaN number field',
-			input: { paused: false, needsLogin: false, conflictsTotal: Number.NaN, pendingWork: 0, catchingUp: false },
+			input: {
+				paused: false,
+				needsLogin: false,
+				awaitingInitialSync: false,
+				conflictsTotal: Number.NaN,
+				pendingWork: 0,
+				catchingUp: false,
+			},
 			error: /GlobalStatusEvent\.conflictsTotal/,
 		},
 	])('rejects malformed GlobalStatusEvent ($name)', ({ input, error }) => {
@@ -70,7 +90,7 @@ describe('Wasm JSON validators', () => {
 		const snap = parseSyncStatusSnapshot(validSnapshot);
 		expect(snap.fullScan.filesPerSec).toBe(8.5);
 		expect(snap.conflicts.total).toBe(3);
-		expect(snap.pollIntervalMs).toBe(5000);
+		expect(snap.awaitingInitialSync).toBe(false);
 		expect(snap.startupCatchUp).toEqual({ running: false, lastMs: 1250, maxMs: 4000 });
 	});
 

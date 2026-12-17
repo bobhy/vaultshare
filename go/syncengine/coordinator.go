@@ -31,22 +31,26 @@ const coordinatorInboxSize = 1024
 // settings and holds. The coordinator publishes an immutable copy after every
 // change, so reads cost no message.
 type holdState struct {
-	cfg              settings.PluginSettings
-	vaultName        string
-	paused           bool
-	needsLogin       bool
-	loginPending     bool
-	offline          bool
-	syncRootVerified bool
-	syncRootTrashed  bool
-	syncRootMissing  bool
+	cfg                 settings.PluginSettings
+	vaultName           string
+	paused              bool
+	needsLogin          bool
+	loginPending        bool
+	offline             bool
+	initialSyncChecking bool
+	awaitingInitialSync bool
+	pendingInitDelCount int
+	pendingInitDelSide  string
+	syncRootVerified    bool
+	syncRootTrashed     bool
+	syncRootMissing     bool
 	// loopsActive is true while workers run (Start with runLoops, until Stop).
 	loopsActive bool
 }
 
 // blocked reports whether workers, the poll and Full Scan must hold off.
 func (h *holdState) blocked() bool {
-	return h.paused || h.needsLogin || h.loginPending
+	return h.paused || h.needsLogin || h.loginPending || h.initialSyncChecking || h.awaitingInitialSync || h.pendingInitDelCount > 0
 }
 
 // coordinator is the engine's handle on the coordinator goroutine.
@@ -82,11 +86,11 @@ type coState struct {
 	lease leaseTable
 	// fileTakers are idle file workers waiting for a job.
 	fileTakers []chan *SyncTask
-	// drainWaiters are FlushHighPriority calls waiting for the High lane to drain.
+	// drainWaiters are FlushPending calls waiting for the High lane to drain.
 	drainWaiters []chan bool
 	// pollWaiters wait for a poll cycle not handed out yet; cycleWaiters for the
-	// one running (FlushAndPoll). Both get true when it ends, false when the
-	// loops stop.
+	// one running (FlushPending with poll). Both get true when it ends, false when
+	// the loops stop.
 	pollWaiters, cycleWaiters []chan string
 
 	batch       *changeBatch
@@ -114,14 +118,13 @@ type coState struct {
 	// is in the Drive trash; they are queued again when it is restored.
 	rootTrashHeld map[string]bool
 
-	// Poll cadence inputs (dev-docs/sync-engine-design.md §2, Cadence).
-	hidden      bool      // window hidden: no timer polls
-	lastLocalAt time.Time // last local edit or open
-	// pollFound records that the poll cycle in progress found work (another
-	// client's or an outside change in the sync root); pollStep is the adaptive
-	// timer interval it leads to (0: none yet, use the cadence cap).
-	pollFound    bool
-	pollStep     time.Duration
+	// Initial sync guard & clean completion tracking.
+	initialScanCycleDone    bool
+	initialDeleteCandidates []string
+	initialDeleteSide       string
+
+	// Poll cadence inputs (dev-docs/sync-engine-design.md §2).
+	hidden       bool      // window hidden: no timer polls or periodic scans
 	lastPollAt   time.Time // when the last poll was handed out
 	pollTimerDue time.Time // when the armed poll timer fires
 
@@ -168,6 +171,7 @@ func (e *Engine) startCoordinator() {
 // Close stops the engine (as Stop) and then the coordinator. Every later call
 // that needs the coordinator returns a zero result. Call it once, at shutdown.
 func (e *Engine) Close() {
+	e.cancelDriveProbe()
 	e.Stop()
 	e.eventCancel()
 	select {
@@ -262,7 +266,10 @@ func (c *coState) run() {
 			c.dispatchSystem()
 		case <-scanC:
 			c.scanTimer = nil
-			c.requestAutoScan()
+			if c.h.loopsActive && !c.hidden && !c.h.blocked() && !c.gateClosed && c.cache.Session().State == syncstate.SessionStateDone {
+				c.sys.scanDue = true
+				c.dispatchSystem()
+			}
 		case <-statusC:
 			c.statusTimer = nil
 			c.emitStatus()
@@ -301,13 +308,93 @@ func (c *coState) handle(m any) {
 	// Holds, settings and status (this file).
 	case msgSetStartState:
 		c.h.cfg, c.h.vaultName, c.h.paused, c.h.needsLogin = m.cfg, m.vaultName, m.paused, m.needsLogin
+		c.h.initialSyncChecking, c.h.awaitingInitialSync = m.checking, m.awaiting
+		c.h.pendingInitDelCount, c.h.pendingInitDelSide = 0, ""
+		c.initialScanCycleDone = false
+		c.initialDeleteCandidates = nil
+		c.initialDeleteSide = ""
 		c.loginNotified = false
+		c.publish()
+		m.reply <- ack{}
+	case msgSetInitialHolds:
+		wasBlocked := c.h.blocked()
+		c.h.initialSyncChecking = m.checking
+		c.h.awaitingInitialSync = m.awaiting
+		c.publish()
+		if wasBlocked && !c.h.blocked() {
+			c.afterHoldsChanged()
+			c.armPollTimer()
+			c.armScanTimer(true)
+		} else {
+			c.emitStatus()
+		}
+		m.reply <- ack{}
+	case msgSetPendingInitialDeletes:
+		c.h.pendingInitDelCount = m.count
+		c.h.pendingInitDelSide = m.side
+		c.initialDeleteCandidates = slices.Clone(m.candidates)
+		c.initialDeleteSide = m.side
+		c.publish()
+		c.emitStatus()
+		m.reply <- ack{}
+	case msgPeekInitialDeleteCandidates:
+		m.reply <- initialDeletePayload{
+			candidates: slices.Clone(c.initialDeleteCandidates),
+			side:       c.initialDeleteSide,
+		}
+	case msgFinishInitialDeleteGuard:
+		c.initialDeleteCandidates = nil
+		c.initialDeleteSide = ""
+		wasBlocked := c.h.blocked()
+		c.h.pendingInitDelCount = 0
+		c.h.pendingInitDelSide = ""
+		c.publish()
+		high, bulk, inFlight := c.queue.Counts()
+		if high == 0 && bulk == 0 && inFlight == 0 {
+			c.initialScanCycleDone = false
+			m.reply <- true
+		} else {
+			c.initialScanCycleDone = true
+			m.reply <- false
+		}
+		if wasBlocked && !c.h.blocked() {
+			c.afterHoldsChanged()
+		}
+	case msgInitialScanCycleComplete:
+		high, bulk, inFlight := c.queue.Counts()
+		if c.h.pendingInitDelCount == 0 && high == 0 && bulk == 0 && inFlight == 0 {
+			c.initialScanCycleDone = false
+			m.reply <- true
+		} else {
+			c.initialScanCycleDone = true
+			m.reply <- false
+		}
+	case msgInitialSessionDone:
+		c.initialScanCycleDone = false
+		c.armScanTimer(true)
+		m.reply <- ack{}
+	case msgClearInitialState:
+		c.initialScanCycleDone = false
+		c.initialDeleteCandidates = nil
+		c.initialDeleteSide = ""
+		c.h.pendingInitDelCount = 0
+		c.h.pendingInitDelSide = ""
 		c.publish()
 		m.reply <- ack{}
 	case msgSetConfig:
 		prev := c.h.cfg
 		c.h.cfg = m.cfg
 		c.publish()
+		if prev.ContinuousSyncMode != m.cfg.ContinuousSyncMode {
+			c.flushLocalChanges()
+			c.armPollTimer()
+			c.armScanTimer(true)
+		} else if prev.DrivePollIntervalMs != m.cfg.DrivePollIntervalMs {
+			c.armPollTimer()
+		}
+		if prev.FullScanIntervalMin != m.cfg.FullScanIntervalMin {
+			c.armScanTimer(true)
+		}
 		m.reply <- prev
 	case msgSetPaused:
 		resumed := c.h.paused && !m.v
@@ -389,32 +476,46 @@ func (c *coState) handle(m any) {
 		c.syncHeartbeat()
 		c.armPollTimer()
 		if m.visible {
+			if len(c.local.dirtyLocal) > 0 {
+				var latest time.Time
+				for _, ent := range c.local.dirtyLocal {
+					if ent.lastDirtyAt.After(latest) {
+						latest = ent.lastDirtyAt
+					}
+				}
+				maxWait := time.Duration(c.h.cfg.LocalMaxWaitMs) * time.Millisecond
+				elapsed := c.now().Sub(latest)
+				if elapsed >= maxWait {
+					c.flushLocalChanges()
+				} else {
+					c.armIdleFlushTimer(maxWait - elapsed)
+				}
+			}
+			for p, r := range c.retries {
+				if r.timer != nil {
+					r.timer.Stop()
+					r.timer = nil
+					pri := PriorityHigh
+					if c.openPaths[p] {
+						pri = PriorityInteractive
+					}
+					c.queue.Enqueue(p, pri, "wake-retry", c.now(), 0)
+				}
+			}
+			c.dispatch()
 			if c.h.loopsActive {
 				c.sys.accountCheckDue = true
 			}
+			if c.h.initialSyncChecking && c.h.loopsActive && !c.h.needsLogin && !c.h.paused && c.sys.running != sysStartup {
+				c.sys.startupDue = true
+			}
+			c.armScanTimer(true)
 			c.requestPoll()
 			c.dispatchSystem()
+		} else {
+			c.stopScanTimer()
 		}
 		m.reply <- ack{}
-	case msgActivity:
-		wasActive := c.cadenceActive()
-		switch m.kind {
-		case activityLocal:
-			c.lastLocalAt = c.now()
-		case activityFeedWork:
-			c.pollFound = true
-		case activityUpload:
-			// Before the first upload after an idle stretch, look at the feed.
-			if c.now().Sub(c.lastPollAt) > time.Duration(c.h.cfg.DrivePollActiveMs)*time.Millisecond {
-				c.requestPoll()
-			}
-		}
-		if !wasActive && c.cadenceActive() {
-			// Switch to the active cadence now, unless a poll is already due sooner.
-			if d := c.pollInterval(); c.sys.pollTimer == nil || c.now().Add(d).Before(c.pollTimerDue) {
-				c.armPollTimer()
-			}
-		}
 	case msgRequestFullScan:
 		c.sys.scanDue = true
 		c.dispatchSystem()
@@ -442,8 +543,28 @@ type (
 		cfg                settings.PluginSettings
 		vaultName          string
 		paused, needsLogin bool
+		checking, awaiting bool
 		reply              chan ack
 	}
+	msgSetInitialHolds struct {
+		checking, awaiting bool
+		reply              chan ack
+	}
+	msgSetPendingInitialDeletes struct {
+		count      int
+		side       string
+		candidates []string
+		reply      chan ack
+	}
+	initialDeletePayload struct {
+		candidates []string
+		side       string
+	}
+	msgPeekInitialDeleteCandidates   struct{ reply chan initialDeletePayload }
+	msgFinishInitialDeleteGuard      struct{ reply chan bool }
+	msgInitialScanCycleComplete      struct{ reply chan bool }
+	msgInitialSessionDone          struct{ reply chan ack }
+	msgClearInitialState           struct{ reply chan ack }
 	// msgSetConfig replaces the settings; the reply is the previous ones.
 	msgSetConfig struct {
 		cfg   settings.PluginSettings
@@ -519,7 +640,7 @@ func (c *coState) closeGate() {
 	}
 	c.gateClosed = true
 	c.batch = nil
-	if !c.h.offline {
+	if !c.h.offline && !c.h.blocked() {
 		c.sys.pollDue = true
 		c.dispatchSystem()
 	}
@@ -533,33 +654,37 @@ func (c *coState) openGate() {
 	}
 	c.gateClosed = false
 	c.metrics.FinishCatchUp(c.now())
+	c.armScanTimer(true)
 	c.dispatch()
 	c.dispatchSystem()
 }
 
-// autoScanRetrySpacing is the shortest gap between two automatic Full Scans
-// for an initialized vault across sessions; interrupted initial (!Initialized)
-// scans resume without waiting, and a manual Full Scan never waits.
-const autoScanRetrySpacing = 10 * time.Minute
-
-// requestAutoScan asks for an automatic Full Scan, now if the vault is not yet
-// initialized or the last scan started at least autoScanRetrySpacing ago
-// (across sessions too), otherwise when that time comes.
-func (c *coState) requestAutoScan() {
-	meta := c.cache.FullScan()
-	wait := time.Duration(0)
-	if meta.Initialized && meta.LastStartedAtMs > 0 {
-		wait = autoScanRetrySpacing - c.now().Sub(time.UnixMilli(meta.LastStartedAtMs))
-	}
-	if wait <= 0 {
-		c.stopScanTimer()
-		c.sys.scanDue = true
-		c.dispatchSystem()
+// armScanTimer schedules the periodic audit Full Scan timer when session.State
+// is "done" and the window is visible, firing FullScanIntervalMin after
+// LastCompletedAtMs (or immediately if already overdue when allowImmediate is true).
+func (c *coState) armScanTimer(allowImmediate bool) {
+	c.stopScanTimer()
+	if !c.h.loopsActive || c.hidden || c.h.blocked() || c.gateClosed {
 		return
 	}
-	if c.scanTimer == nil {
-		c.scanTimer = time.NewTimer(wait)
+	sess := c.cache.Session()
+	if sess.State != syncstate.SessionStateDone {
+		return
 	}
+	interval := time.Duration(c.h.cfg.FullScanIntervalMin) * time.Minute
+	wait := interval
+	if sess.LastCompletedAtMs > 0 {
+		wait = interval - c.now().Sub(time.UnixMilli(sess.LastCompletedAtMs))
+	}
+	if wait <= 0 {
+		if allowImmediate {
+			c.sys.scanDue = true
+			c.dispatchSystem()
+			return
+		}
+		wait = interval
+	}
+	c.scanTimer = time.NewTimer(wait)
 }
 
 func (c *coState) stopScanTimer() {
@@ -639,7 +764,7 @@ func (c *coState) emitStatus() {
 	}
 	ev := c.statusFields()
 	ev.PendingWork = c.lastEmitted.PendingWork
-	if c.hasEmitted && ev == c.lastEmitted {
+	if c.hasEmitted && globalStatusEqual(ev, c.lastEmitted) {
 		if wait := statusMinSpacing - c.now().Sub(c.lastCountAt); wait > 0 {
 			if c.statusTimer == nil {
 				c.statusTimer = time.NewTimer(wait)
@@ -652,11 +777,29 @@ func (c *coState) emitStatus() {
 		c.statusTimer = nil
 	}
 	ev.PendingWork, c.lastCountAt = c.pendingWork(), c.now()
-	if c.hasEmitted && ev == c.lastEmitted {
+	if c.hasEmitted && globalStatusEqual(ev, c.lastEmitted) {
 		return
 	}
 	c.lastEmitted, c.hasEmitted = ev, true
 	c.sink.EmitGlobalStatus(ev)
+}
+
+func globalStatusEqual(a, b settings.GlobalStatusEvent) bool {
+	if a.Paused != b.Paused ||
+		a.NeedsLogin != b.NeedsLogin ||
+		a.AwaitingInitialSync != b.AwaitingInitialSync ||
+		a.ConflictsTotal != b.ConflictsTotal ||
+		a.PendingWork != b.PendingWork ||
+		a.CatchingUp != b.CatchingUp {
+		return false
+	}
+	if a.PendingInitialDeletes == nil && b.PendingInitialDeletes == nil {
+		return true
+	}
+	if a.PendingInitialDeletes == nil || b.PendingInitialDeletes == nil {
+		return false
+	}
+	return *a.PendingInitialDeletes == *b.PendingInitialDeletes
 }
 
 // globalStatus is the current GlobalStatusEvent: the one source for the push
@@ -670,11 +813,20 @@ func (c *coState) globalStatus() settings.GlobalStatusEvent {
 // statusFields is the GlobalStatusEvent without PendingWork, the one field
 // expensive to compute.
 func (c *coState) statusFields() settings.GlobalStatusEvent {
+	var pendingDel *settings.InitialDeleteGuard
+	if c.h.pendingInitDelCount > 0 {
+		pendingDel = &settings.InitialDeleteGuard{
+			Count: c.h.pendingInitDelCount,
+			Side:  c.h.pendingInitDelSide,
+		}
+	}
 	return settings.GlobalStatusEvent{
-		Paused:         c.h.paused,
-		NeedsLogin:     c.h.needsLogin,
-		ConflictsTotal: c.cache.ConflictCounts().Total,
-		CatchingUp:     c.h.loopsActive && c.gateClosed && !c.h.blocked() && !c.h.offline,
+		Paused:                c.h.paused,
+		NeedsLogin:            c.h.needsLogin,
+		AwaitingInitialSync:   c.h.awaitingInitialSync,
+		PendingInitialDeletes: pendingDel,
+		ConflictsTotal:        c.cache.ConflictCounts().Total,
+		CatchingUp:            c.h.loopsActive && c.gateClosed && !c.h.blocked() && !c.h.offline,
 	}
 }
 
@@ -684,6 +836,9 @@ func (c *coState) pendingWork() int {
 	c.countRuns.Add(1)
 	paths := make(map[string]struct{})
 	add := func(p string) { paths[p] = struct{}{} }
+	for p := range c.local.dirtyLocal {
+		add(p)
+	}
 	for p := range c.local.debounces {
 		add(p)
 	}
@@ -739,14 +894,11 @@ type (
 	msgWakePoll struct{}
 	// msgRequestPoll asks for a poll soon (a trigger: focus, visible, online).
 	// Bursts coalesce, and polls are at least minPollSpacing apart.
-	msgRequestPoll struct{}
-	msgSetVisible  struct {
+	msgRequestPoll     struct{}
+	msgSetVisible      struct {
 		visible bool
 		reply   chan ack
 	}
-	// msgActivity feeds the cadence: local editing, another client's write seen
-	// in the feed, or an upload about to start.
-	msgActivity        struct{ kind activityKind }
 	msgRequestFullScan struct{}
 	msgTakeSystemJob   struct{ reply chan systemJobKind }
 	msgSystemJobDone   struct {
@@ -795,77 +947,18 @@ func releaseWaiters(ws *[]chan string, outcome string) {
 	*ws = nil
 }
 
-// activityKind classifies msgActivity.
-type activityKind int
+// minPollSpacing is the shortest gap between two triggered polls, so a burst
+// of triggers costs one changes.list call.
+const minPollSpacing = 5 * time.Second
 
-const (
-	activityLocal activityKind = iota
-	// activityFeedWork: a changes.list page held work for this client (another
-	// client's write, or a change made outside the plugin).
-	activityFeedWork
-	activityUpload
-)
-
-const (
-	// activityWindow is how long local editing keeps the poll at the active
-	// cadence (or faster).
-	activityWindow = 5 * time.Minute
-	// fastPollInterval is the timer interval after a poll that found work;
-	// each poll that finds nothing doubles it, up to the cadence cap. It matches
-	// minPollSpacing.
-	fastPollInterval = 5 * time.Second
-	// minPollSpacing is the shortest gap between two triggered polls, so a burst
-	// of triggers costs one changes.list call.
-	minPollSpacing = 5 * time.Second
-)
-
-// cadenceActive reports whether the user edited within activityWindow.
-func (c *coState) cadenceActive() bool {
-	return c.now().Sub(c.lastLocalAt) < activityWindow
-}
-
-// pollCap is the longest timer interval: the active cadence while the user is
-// editing, the idle cadence otherwise and while offline or held.
-func (c *coState) pollCap() time.Duration {
-	if !c.h.offline && !c.h.blocked() && c.cadenceActive() {
-		return time.Duration(c.h.cfg.DrivePollActiveMs) * time.Millisecond
-	}
-	return time.Duration(c.h.cfg.DrivePollIdleMs) * time.Millisecond
-}
-
-// pollInterval is the timer interval: the adaptive step while another client
-// or an outside change keeps the feed busy, capped by pollCap; offline or held
-// always uses the cap.
-func (c *coState) pollInterval() time.Duration {
-	limit := c.pollCap()
-	if c.pollStep > 0 && c.pollStep < limit && !c.h.offline && !c.h.blocked() {
-		return c.pollStep
-	}
-	return limit
-}
-
-// adaptPollStep ends a poll cycle: back to fastPollInterval when it found work,
-// otherwise twice the last step (dropped once it reaches the idle cadence).
-func (c *coState) adaptPollStep() {
-	switch {
-	case c.pollFound:
-		c.pollStep = fastPollInterval
-	case c.pollStep > 0:
-		c.pollStep *= 2
-		if c.pollStep >= time.Duration(c.h.cfg.DrivePollIdleMs)*time.Millisecond {
-			c.pollStep = 0
-		}
-	}
-	c.pollFound = false
-}
-
-// armPollTimer schedules the next timer poll; none while the window is hidden.
+// armPollTimer schedules the fixed periodic poll timer in Multiple active clients
+// mode; in Single active client mode (and when hidden) the timer is disabled.
 func (c *coState) armPollTimer() {
 	c.sys.stopTimer()
-	if c.hidden {
+	if c.hidden || !c.h.loopsActive || c.h.cfg.ContinuousSyncMode != settings.ContinuousSyncMulti {
 		return
 	}
-	c.armPollTimerIn(c.pollInterval())
+	c.armPollTimerIn(time.Duration(c.h.cfg.DrivePollIntervalMs) * time.Millisecond)
 }
 
 // armPollTimerIn arms the poll timer to fire after d. Unlike the cadence, a
@@ -882,6 +975,11 @@ func (c *coState) armPollTimerIn(d time.Duration) {
 // requestPoll asks for a poll as soon as minPollSpacing allows. Requests while
 // sync is held are ignored: the hold's own release asks for one.
 func (c *coState) requestPoll() {
+	if c.h.initialSyncChecking && c.h.loopsActive && !c.h.needsLogin && !c.h.paused && c.sys.running != sysStartup {
+		c.sys.startupDue = true
+		c.dispatchSystem()
+		return
+	}
 	if c.h.blocked() {
 		return
 	}
@@ -910,7 +1008,7 @@ func (c *coState) dispatchSystem() {
 		kind, c.sys.startupDue = sysStartup, false
 	case c.sys.scanDue && !c.h.blocked() && !c.gateClosed && !flushWaits:
 		kind, c.sys.scanDue = sysFullScan, false
-	case c.sys.pollDue:
+	case c.sys.pollDue && !c.h.blocked():
 		kind, c.sys.pollDue = sysPollCycle, false
 		c.lastPollAt = c.now()
 		c.cycleWaiters = append(c.cycleWaiters, c.pollWaiters...)
@@ -938,17 +1036,13 @@ func (c *coState) systemJobDone(kind systemJobKind, ok bool) {
 			outcome = settings.DriveCheckFailed
 		}
 		releaseWaiters(&c.cycleWaiters, outcome)
-		c.adaptPollStep()
 		c.armPollTimer()
-		// The periodic scan: due when no cycle has completed yet, or the last one
-		// completed FullScanIntervalMin ago. Never before the session's first drain.
-		meta := c.cache.FullScan()
-		interval := time.Duration(c.h.cfg.FullScanIntervalMin) * time.Minute
-		if !c.gateClosed && (!meta.Initialized || c.now().Sub(time.UnixMilli(meta.LastCompletedAtMs)) >= interval) {
-			c.requestAutoScan()
-		}
+	case sysFullScan:
+		c.armScanTimer(false)
 	case sysStartup:
-		c.sys.pollDue = true // pull before push
+		if !c.h.blocked() && c.gateClosed {
+			c.sys.pollDue = true // pull before push
+		}
 	}
 	c.emitStatus()
 	c.dispatchSystem()

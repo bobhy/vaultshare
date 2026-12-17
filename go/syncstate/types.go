@@ -21,19 +21,33 @@ const (
 	MetaKeyChangeToken = "changeToken"
 	MetaKeyEngineState = "engineState"
 	MetaKeyClientID    = "clientId"
-	MetaKeyFullScan    = "fullScan"
+	MetaKeySession     = "session"
 	MetaKeyRetryPaths  = "retryPaths"
 	// MetaKeyDriveAccount holds DriveAccountMeta. ResetSyncScope and ClearAll keep
 	// it, because the OAuth token it describes outlives both.
 	MetaKeyDriveAccount = "driveAccount"
 )
 
+// Initial sync session lifecycle states persisted in SessionMeta.State.
+const (
+	SessionStatePending = "pending"
+	SessionStateRunning = "running"
+	SessionStateDone    = "done"
+)
+
+// Initial sync policy choices persisted in SessionMeta.Policy.
+const (
+	InitialPolicyMerge       = "merge"
+	InitialPolicyPreferDrive = "preferDrive"
+	InitialPolicyPreferLocal = "preferLocal"
+)
+
 // ResetSyncScopeMetaKeys are the meta rows Store.ResetSyncScope deletes.
-var ResetSyncScopeMetaKeys = []string{MetaKeySyncRoot, MetaKeyChangeToken, MetaKeyFullScan, MetaKeyRetryPaths}
+var ResetSyncScopeMetaKeys = []string{MetaKeySyncRoot, MetaKeyChangeToken, MetaKeySession, MetaKeyRetryPaths}
 
 // ClearAllMetaKeys are the meta rows Store.ClearAll deletes: every row except
 // MetaKeyDriveAccount.
-var ClearAllMetaKeys = []string{MetaKeySyncRoot, MetaKeyChangeToken, MetaKeyEngineState, MetaKeyClientID, MetaKeyFullScan, MetaKeyRetryPaths}
+var ClearAllMetaKeys = []string{MetaKeySyncRoot, MetaKeyChangeToken, MetaKeyEngineState, MetaKeyClientID, MetaKeySession, MetaKeyRetryPaths}
 
 // FileRecord represents one logical Obsidian file, its last-synced baseline,
 // observed local and Drive versions, and any active manual conflict flag.
@@ -174,14 +188,26 @@ type ClientIDMeta struct {
 	ID string `json:"id"`
 }
 
-// FullScanMeta tracks initialization and timestamps of the Full Scan walker.
-type FullScanMeta struct {
-	Initialized       bool  `json:"initialized"`
-	LastStartedAtMs   int64 `json:"lastStartedAtMs"`
-	LastCompletedAtMs int64 `json:"lastCompletedAtMs"`
+// SessionMeta tracks initial-sync session state, chosen policy, and Full Scan progress.
+type SessionMeta struct {
+	State                    string `json:"state"` // SessionStatePending | SessionStateRunning | SessionStateDone
+	Policy                   string `json:"policy,omitempty"`
+	DeleteUnmatched          bool   `json:"deleteUnmatched,omitempty"`
+	DeleteUnmatchedConfirmed bool   `json:"deleteUnmatchedConfirmed,omitempty"`
+	StartedAtMs              int64  `json:"startedAtMs,omitempty"`
+	ForcePrompt              bool   `json:"forcePrompt,omitempty"`
 	// NextFolderID is where the round-robin cycle over Drive folder IDs resumes:
 	// the folder after the last one scanned. Empty starts at the lowest ID.
-	NextFolderID string `json:"nextFolderId,omitempty"`
+	NextFolderID      string `json:"nextFolderId,omitempty"`
+	LastCompletedAtMs int64  `json:"lastCompletedAtMs,omitempty"`
+}
+
+// DefaultSessionMeta returns the initial SessionMeta for a fresh DB or reset scope.
+func DefaultSessionMeta(forcePrompt bool) SessionMeta {
+	return SessionMeta{
+		State:       SessionStatePending,
+		ForcePrompt: forcePrompt,
+	}
 }
 
 // RetryPathsMeta persists paths whose sync task failed in a prior session so

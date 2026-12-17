@@ -94,6 +94,14 @@ type Engine struct {
 	stopped    bool
 	loopCancel context.CancelFunc
 	loopWG     sync.WaitGroup
+
+	// Bounded progressive Drive probe state for Initial Sync UI.
+	probeMu       sync.Mutex
+	probeGen      uint64
+	probeStatus   string
+	probeRootName string
+	probeRunning  bool
+	probeCancel   context.CancelFunc
 }
 
 type vaultEventReq struct {
@@ -181,9 +189,20 @@ func (e *Engine) Start(ctx context.Context, cfg settings.PluginSettings, vaultNa
 		}
 	}
 
+	session := e.cache.Session()
 	persistedPaused := e.cache.EngineState().Paused
+	initChecking := session.State == syncstate.SessionStatePending && !session.ForcePrompt
+	initAwaiting := session.State == syncstate.SessionStatePending && session.ForcePrompt
 	call(e, func(r chan ack) any {
-		return msgSetStartState{cfg: cfg, vaultName: vaultName, paused: persistedPaused, needsLogin: !hasToken, reply: r}
+		return msgSetStartState{
+			cfg:        cfg,
+			vaultName:  vaultName,
+			paused:     persistedPaused,
+			needsLogin: !hasToken,
+			checking:   initChecking,
+			awaiting:   initAwaiting,
+			reply:      r,
+		}
 	})
 
 	if persistedPaused {
@@ -198,8 +217,10 @@ func (e *Engine) Start(ctx context.Context, cfg settings.PluginSettings, vaultNa
 		_ = e.setAccountCheckPending(ctx, false) // no token left to confirm
 	}
 
-	if err := e.StartupLocalDiff(ctx); err != nil {
-		return err
+	if session.State == syncstate.SessionStateDone {
+		if err := e.StartupLocalDiff(ctx); err != nil {
+			return err
+		}
 	}
 	if retries := e.cache.RetryPaths(); len(retries) > 0 {
 		call(e, func(r chan ack) any { return msgSeedRetries{paths: retries, reply: r} })
@@ -207,7 +228,10 @@ func (e *Engine) Start(ctx context.Context, cfg settings.PluginSettings, vaultNa
 	e.emitGlobalStatusIfChanged()
 
 	// Pull before push: nothing runs until the first drain has been applied.
-	if runLoops || e.drainGateInTests {
+	if (runLoops || e.drainGateInTests) && session.State != syncstate.SessionStatePending {
+		call(e, func(r chan ack) any { return msgCloseGate{enable: true, reply: r} })
+	} else if runLoops || e.drainGateInTests {
+		// Enable the gate without triggering a drain poll while initial sync is pending.
 		call(e, func(r chan ack) any { return msgCloseGate{enable: true, reply: r} })
 	}
 	if !runLoops {
@@ -232,24 +256,18 @@ func (e *Engine) Start(ctx context.Context, cfg settings.PluginSettings, vaultNa
 }
 
 // startupSync is Start's Drive work: it confirms the Google account (resetting
-// the sync scope if it changed), resolves the sync-root folder and captures a
-// first change token. It runs as the startup system job, after Start returned.
+// the sync scope if it changed), evaluates a pending initial sync session, or
+// ensures the sync-root folder and change token for running/done sessions.
 func (e *Engine) startupSync(ctx context.Context) {
 	if e.NeedsLogin() {
 		return
 	}
 	pending := e.holds().loginPending
-	// Check the Google account before anything syncs, so a switched account never
-	// acts on the previous account's baselines. Nothing runs meanwhile (the drain
-	// gate is closed), so a reset here clears the queue and transient state,
-	// resets the scope and diffs the vault again, without the epoch barrier.
 	e.setSyncRootVerified(false)
-	rediff := false
 	err := e.withAccountCheck(ctx, func() error {
 		return e.syncDriveAccount(ctx, func() error {
 			call(e, func(r chan ack) any { return msgClearQueue{reply: r} })
 			call(e, func(r chan ack) any { return msgResetLocal{reply: r} })
-			rediff = true
 			return e.cache.ResetSyncScope(ctx)
 		})
 	})
@@ -257,10 +275,6 @@ func (e *Engine) startupSync(ctx context.Context) {
 		return // loops stopping: the next session runs the startup job again
 	}
 	if err != nil {
-		// Otherwise a lookup failure (say, offline) is only logged: the stored token
-		// passed this check at login, so its account can't have changed since (a
-		// token saved before this check existed has no recorded account to differ).
-		// A detected mismatch whose reset failed must not sync, so it needs login.
 		e.handleIOError(err, "Drive account check")
 		switch {
 		case e.NeedsLogin():
@@ -272,17 +286,22 @@ func (e *Engine) startupSync(ctx context.Context) {
 		case pending:
 			e.log(settings.LogWarning, "Waiting to confirm which Google account signed in; sync stays on hold until then", err.Error())
 			e.notice(accountPendingNoticeMessage)
+			return
 		}
 	} else {
 		e.setLoginPending(false)
 	}
 
+	session := e.cache.Session()
+	if session.State == syncstate.SessionStatePending {
+		e.evaluatePendingInitialSync(ctx)
+		e.emitGlobalStatusIfChanged()
+		return
+	}
+
 	if _, err := e.ensureSyncRootID(ctx); err != nil {
 		e.handleIOError(err, "EnsureSyncRoot")
 		return
-	}
-	if rediff {
-		_ = e.StartupLocalDiff(ctx)
 	}
 	if e.cache.ChangeToken().StartPageToken == "" {
 		tok, err := e.drive.GetStartPageToken(ctx)
@@ -291,6 +310,9 @@ func (e *Engine) startupSync(ctx context.Context) {
 		} else if tok != "" {
 			_ = e.cache.PutChangeToken(ctx, syncstate.ChangeTokenMeta{StartPageToken: tok, UpdatedAtMs: e.now().UnixMilli()})
 		}
+	}
+	if session.State == syncstate.SessionStateRunning && e.loopsActive() {
+		e.RequestFullScan()
 	}
 	e.emitGlobalStatusIfChanged()
 }
@@ -342,6 +364,7 @@ func (e *Engine) startLoopsLocked() {
 // work, then the workers are cancelled and awaited. The caller holds the epoch
 // lease.
 func (e *Engine) stopLoopsLocked() {
+	e.cancelDriveProbe()
 	cancel := e.loopCancel
 	e.loopCancel = nil
 	if cancel == nil {
@@ -439,8 +462,8 @@ func (e *Engine) systemWorker(ctx context.Context) {
 		case sysPollCycle:
 			ok = e.runPollCycle(ctx)
 		case sysFullScan:
-			if !e.IsPaused() && !e.NeedsLogin() {
-				_ = e.runFullScan(ctx)
+			if e.IsPaused() || e.NeedsLogin() || e.runFullScan(ctx) != nil {
+				ok = false
 			}
 		case sysAccountCheck:
 			e.retryAccountCheck(ctx)
@@ -493,7 +516,8 @@ func (e *Engine) tryTakeJob() *SyncTask {
 }
 
 // finishJob reports a finished task to the coordinator, persists retry paths if
-// they changed (before advancing the change token), and commits any batch token.
+// they changed (before advancing the change token), commits any batch token, and
+// finalizes initial sync once all initial-scan tasks drain.
 func (e *Engine) finishJob(ctx context.Context, task *SyncTask, taskErr error) {
 	res := call(e, func(r chan jobDoneResult) any { return msgJobDone{task: task, err: taskErr, reply: r} })
 	if res.retryChanged {
@@ -504,6 +528,9 @@ func (e *Engine) finishJob(ctx context.Context, task *SyncTask, taskErr error) {
 			StartPageToken: res.commitToken,
 			UpdatedAtMs:    e.now().UnixMilli(),
 		})
+	}
+	if res.completeInitialSession {
+		_ = e.completeInitialSession(ctx)
 	}
 }
 

@@ -175,6 +175,19 @@ func (e *Engine) resolvePathLocked(ctx context.Context, relPath string) error {
 	// Case 2: Only local exists.
 	if localFound && len(driveFiles) == 0 {
 		if rec.LastSynced == nil {
+			policy, delUnmatched, delConfirmed := e.activeInitialPolicy(relPath, rec, true, localStat)
+			if policy == syncstate.InitialPolicyPreferDrive && delUnmatched {
+				if !delConfirmed {
+					return nil
+				}
+				if err := e.trashLocal(ctx, relPath); err != nil {
+					return err
+				}
+				_ = e.cache.DeleteFile(ctx, relPath)
+				e.metrics.IncResolution(func(c *settings.ResolutionCounters) { c.Trashed++ })
+				e.log(settings.LogInfo, "Moved local-only initial sync file to trash", relPath)
+				return nil
+			}
 			return e.pushNewLocalFile(ctx, rootID, relPath, localStat, localData, localSHA, localMD5)
 		}
 		// The previously synced Drive file is no longer at this path. A trash (the
@@ -226,6 +239,26 @@ func (e *Engine) resolvePathLocked(ctx context.Context, relPath string) error {
 	// Case 3: Only Drive exists (1 or N versions).
 	if !localFound && len(driveFiles) > 0 {
 		if rec.LastSynced == nil {
+			policy, delUnmatched, delConfirmed := e.activeInitialPolicy(relPath, rec, false, LocalStat{})
+			if policy == syncstate.InitialPolicyPreferLocal && delUnmatched {
+				if !delConfirmed {
+					return nil
+				}
+				ids := make([]string, len(driveFiles))
+				for i, df := range driveFiles {
+					ids[i] = df.ID
+				}
+				if err := e.trashDriveIDs(ctx, ids); err != nil {
+					e.handleIOError(err, "TrashFile initial unmatched "+relPath)
+					return err
+				}
+				_ = e.cache.DeleteFile(ctx, relPath)
+				e.metrics.IncResolution(func(c *settings.ResolutionCounters) { c.Trashed++ })
+				e.log(settings.LogInfo, "Moved Drive-only initial sync file to trash", relPath)
+				parentDir, _ := splitParentAndName(relPath)
+				e.enqueueFolderTrashCheck(parentDir, "trash-empty-parent")
+				return nil
+			}
 			if len(driveFiles) == 1 {
 				return e.pullNewDriveFile(ctx, relPath, driveFiles[0])
 			}
@@ -261,6 +294,23 @@ func (e *Engine) resolvePathLocked(ctx context.Context, relPath string) error {
 	// Case 4: Both sides exist. Check if all versions are identical.
 	if len(driveFiles) == 1 && versionsIdentical(localStat, localSHA, localMD5, driveFiles[0]) {
 		return e.saveSyncedRecord(ctx, relPath, localStat, localData, localSHA, localMD5, driveFiles[0])
+	}
+
+	// Active initial sync policy ("preferDrive" / "preferLocal") for untouched pre-start files.
+	if policy, _, _ := e.activeInitialPolicy(relPath, rec, true, localStat); policy != "" && policy != syncstate.InitialPolicyMerge {
+		switch policy {
+		case syncstate.InitialPolicyPreferDrive:
+			if len(driveFiles) == 1 {
+				local := localSnapshot{present: true, sha: localSHA, md5: localMD5}
+				if err := e.pullExistingDriveFile(ctx, relPath, driveFiles[0], local); err != nil {
+					return e.retryIfLocalChanged(relPath, "pull-retry", err)
+				}
+				e.metrics.IncResolution(func(c *settings.ResolutionCounters) { c.KeptDrive++ })
+				return nil
+			}
+		case syncstate.InitialPolicyPreferLocal:
+			return e.resolveKeepLocal(ctx, rootID, relPath, localStat, localData, localSHA, localMD5, driveFiles)
+		}
 	}
 
 	// Lost-write check (§7, C3): this client wrote the baseline, and the Drive
@@ -413,6 +463,17 @@ func (e *Engine) localDeleteConfirmed(ctx context.Context, relPath string, size 
 	return err == nil && inTrash
 }
 
+func (e *Engine) activeInitialPolicy(relPath string, rec syncstate.FileRecord, localFound bool, localStat LocalStat) (policy string, deleteUnmatched, deleteConfirmed bool) {
+	sess := e.cache.Session()
+	if sess.State != syncstate.SessionStateRunning || rec.LastSynced != nil || e.isPostStartLocal(relPath) {
+		return "", false, false
+	}
+	if localFound && sess.Policy == syncstate.InitialPolicyPreferDrive && sess.StartedAtMs > 0 && localStat.MTimeMs >= sess.StartedAtMs {
+		return "", false, false
+	}
+	return sess.Policy, sess.DeleteUnmatched, sess.DeleteUnmatchedConfirmed
+}
+
 func (e *Engine) pushNewLocalFile(
 	ctx context.Context,
 	rootID, relPath string,
@@ -420,7 +481,6 @@ func (e *Engine) pushNewLocalFile(
 	data []byte,
 	shaHex, md5Hex string,
 ) error {
-	e.noteActivity(activityUpload)
 	// Ask Drive each time rather than trust a cached flag: a file created inside a
 	// trashed sync folder is itself trashed, and the next resolve would then
 	// delete the local copy. A missing folder pauses sync instead.
@@ -474,7 +534,6 @@ func (e *Engine) pushExistingLocalFile(
 	data []byte,
 	shaHex, md5Hex string,
 ) (pushed bool, err error) {
-	e.noteActivity(activityUpload)
 	if expectedHeadRev != "" {
 		meta, found, metaErr := e.drive.GetFileMeta(ctx, driveFileID)
 		if metaErr != nil {
@@ -592,7 +651,7 @@ func (e *Engine) resolveConflictVersions(
 	for _, rule := range rules {
 		switch rule {
 		case settings.ResolutionMerge:
-			if cfg.DisableTextMerge || !merge.IsTextMergePath(relPath) {
+			if !merge.IsTextMergePath(relPath) {
 				continue
 			}
 			handled, err := e.tryMergeConflict(ctx, rootID, relPath, rec, hasLocal, driveFiles, base)

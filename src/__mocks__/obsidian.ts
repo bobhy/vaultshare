@@ -261,6 +261,54 @@ export class ItemView extends Component {
 	}
 }
 
+/** Minimal `Modal` stub with DOM-backed containers and `open()` / `close()` hooks. */
+export class Modal {
+	app: unknown;
+	containerEl: HTMLElement;
+	modalEl: HTMLElement;
+	contentEl: HTMLElement;
+	titleEl: HTMLElement;
+
+	/** Stores `app` and creates DOM elements when `document` is available. */
+	constructor(app: unknown) {
+		this.app = app;
+		if (typeof document !== 'undefined') {
+			this.containerEl = document.createElement('div');
+			this.modalEl = document.createElement('div');
+			this.titleEl = document.createElement('div');
+			this.contentEl = document.createElement('div');
+			this.modalEl.appendChild(this.titleEl);
+			this.modalEl.appendChild(this.contentEl);
+			this.containerEl.appendChild(this.modalEl);
+			document.body.appendChild(this.containerEl);
+		} else {
+			this.containerEl = {} as HTMLElement;
+			this.modalEl = {} as HTMLElement;
+			this.titleEl = {} as HTMLElement;
+			this.contentEl = {} as HTMLElement;
+		}
+	}
+
+	/** Opens the modal and triggers `onOpen()`. */
+	open(): void {
+		this.onOpen();
+	}
+
+	/** Closes the modal, triggers `onClose()`, and detaches its DOM container. */
+	close(): void {
+		this.onClose();
+		if (typeof document !== 'undefined' && this.containerEl.parentNode) {
+			this.containerEl.parentNode.removeChild(this.containerEl);
+		}
+	}
+
+	/** Lifecycle hook overridden by subclasses. */
+	onOpen(): void {}
+
+	/** Lifecycle hook overridden by subclasses. */
+	onClose(): void {}
+}
+
 /** Minimal `TextFileView` stub extending `ItemView`. */
 export class TextFileView extends ItemView {
 	file: TFile | null = null;

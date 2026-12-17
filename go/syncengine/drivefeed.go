@@ -67,12 +67,7 @@ func (e *Engine) pollDriveChangesOnce(ctx context.Context) error {
 			e.handleIOError(err, "ListChanges")
 			return err
 		}
-		affected, missing, external := e.applyChangePage(ctx, page, deferred)
-		if external || e.peerWroteIn(page) {
-			// Sent before the cycle ends, on the same channel: it counts for
-			// this cycle's next interval (adaptive polling).
-			e.noteActivity(activityFeedWork)
-		}
+		affected, missing, _ := e.applyChangePage(ctx, page, deferred)
 		var now []string
 		for p := range affected {
 			if missing[p] {
@@ -84,10 +79,7 @@ func (e *Engine) pollDriveChangesOnce(ctx context.Context) error {
 		e.addToBatch(now)
 		if page.NextPageToken == "" {
 			// Every folder change of the drain is applied now; judge the rest.
-			affected, missing, deferredExternal := e.applyDeferred(ctx, deferred)
-			if deferredExternal {
-				e.noteActivity(activityFeedWork)
-			}
+			affected, missing, _ := e.applyDeferred(ctx, deferred)
 			for p := range affected {
 				if missing[p] {
 					heldMissing[p] = true
@@ -99,26 +91,6 @@ func (e *Engine) pollDriveChangesOnce(ctx context.Context) error {
 		}
 		pageToken = page.NextPageToken
 	}
-}
-
-// peerWroteIn reports whether a feed page holds a file last written or trashed
-// by another client (a stamp naming someone else): a peer is active.
-//
-// Only entries whose content or trash state changed from what this client last
-// recorded count: a file's stamp names its last writer, which may be long ago.
-func (e *Engine) peerWroteIn(page gdrive.ChangePage) bool {
-	me := e.cache.ClientID().ID
-	for _, ch := range page.Changes {
-		if ch.File == nil || !e.changedSinceRecorded(*ch.File) {
-			continue
-		}
-		for _, s := range []*syncstate.Stamp{ch.File.Write, ch.File.Trash} {
-			if s != nil && s.Client != me {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // isRejectedToken reports whether changes.list refused the stored token itself

@@ -82,10 +82,10 @@ export function normalizeSyncResolutionRules(rules: readonly string[]): string[]
  * `fallback` dropdown) from persisted `PluginSettings`.
  */
 export function readConflictHandling(
-	cfg: Pick<PluginSettings, 'syncResolution' | 'disableTextMerge'>,
+	cfg: Pick<PluginSettings, 'syncResolution'>,
 ): { mergeText: boolean; fallback: FallbackResolutionOption } {
 	const rules = normalizeSyncResolutionRules(cfg.syncResolution);
-	const mergeText = !cfg.disableTextMerge && rules[0] === 'merge';
+	const mergeText = rules[0] === 'merge';
 	const firstMiddle = rules.find((r): r is (typeof MIDDLE_RESOLUTION_OPTIONS)[number] =>
 		(MIDDLE_RESOLUTION_OPTIONS as readonly string[]).includes(r),
 	);
@@ -258,8 +258,20 @@ export class VaultShareSettingTab extends PluginSettingTab {
 			},
 			{
 				type: 'group',
-				heading: 'Sync conflict handling',
+				heading: 'Continuous sync & conflict handling',
 				items: [
+					{
+						name: 'Continuous sync mode',
+						desc: 'Single active client syncs on focus, visibility, and local idle; multiple active clients adds periodic Drive polling.',
+						control: {
+							type: 'dropdown',
+							key: 'continuousSyncMode',
+							options: {
+								single: 'Single active client',
+								multi: 'Multiple active clients',
+							},
+						},
+					},
 					{
 						name: '',
 						desc: 'When both local and Drive file have changed since last sync.',
@@ -274,7 +286,6 @@ export class VaultShareSettingTab extends PluginSettingTab {
 							setting.addToggle((toggle) =>
 								toggle.setValue(current.mergeText).onChange(async (enabled) => {
 									const { fallback } = readConflictHandling(this.plugin.settings);
-									this.plugin.settings.disableTextMerge = !enabled;
 									this.plugin.settings.syncResolution = buildSyncResolution(
 										enabled,
 										fallback,
@@ -328,7 +339,7 @@ export class VaultShareSettingTab extends PluginSettingTab {
 				items: [
 					{
 						name: 'Local edit hold-down (ms)',
-						desc: 'Trailing debounce delay before queuing local file modifications.',
+						desc: 'Trailing debounce delay before queuing local file modifications (multiple active clients mode only).',
 						control: {
 							type: 'number',
 							key: 'localDebounceMs',
@@ -338,7 +349,7 @@ export class VaultShareSettingTab extends PluginSettingTab {
 					},
 					{
 						name: 'Local edit max wait (ms)',
-						desc: 'Maximum wait before syncing continuous typing.',
+						desc: 'Idle flush delay in single active client mode, or maximum wait before syncing continuous typing in multiple active clients mode.',
 						control: {
 							type: 'number',
 							key: 'localMaxWaitMs',
@@ -369,23 +380,13 @@ export class VaultShareSettingTab extends PluginSettingTab {
 						},
 					},
 					{
-						name: 'Drive active poll interval (ms)',
-						desc: 'Polling interval for Google Drive changes while Obsidian is active.',
+						name: 'Drive poll interval (ms)',
+						desc: 'Polling interval for Google Drive changes while Obsidian is visible (multiple active clients mode only).',
 						control: {
 							type: 'number',
-							key: 'drivePollActiveMs',
+							key: 'drivePollIntervalMs',
 							min: 5000,
 							step: 1000,
-						},
-					},
-					{
-						name: 'Drive idle poll interval (ms)',
-						desc: 'Polling interval for Google Drive changes when idle or recovering offline.',
-						control: {
-							type: 'number',
-							key: 'drivePollIdleMs',
-							min: 10000,
-							step: 5000,
 						},
 					},
 					{

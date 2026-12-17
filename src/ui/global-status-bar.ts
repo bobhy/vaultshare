@@ -17,9 +17,11 @@ export interface GlobalIndicatorCallbacks {
 	onOpenStatus: () => void;
 	/** Opens the plugin settings to sign in (engine icon while signed out). */
 	onOpenSettings: () => void;
+	/** Opens the Initial Sync setup modal when awaitingInitialSync is true. */
+	onOpenInitialSync: () => void;
 	/** Opens Reconcile conflicts (conflict badge). */
 	onOpenReconcile: () => void;
-	/** Runs "Flush pending sync" (the pending-work part). */
+	/** Runs "Flush pending sync" (the Sync button). */
 	onFlush: () => void;
 }
 
@@ -27,6 +29,7 @@ export interface GlobalIndicatorCallbacks {
 export const INITIAL_GLOBAL_STATUS: Readonly<GlobalStatusEvent> = {
 	paused: false,
 	needsLogin: true,
+	awaitingInitialSync: false,
 	conflictsTotal: 0,
 	pendingWork: 0,
 	catchingUp: false,
@@ -50,18 +53,24 @@ export class GlobalStatusIndicator {
 		this.callbacks = callbacks;
 
 		if (Platform.isMobile) {
-			this.mobilePendingRibbonEl = plugin.addRibbonIcon(PENDING_ICON, 'Pending Drive work', () => {
-				this.callbacks.onFlush();
+			this.mobilePendingRibbonEl = plugin.addRibbonIcon(PENDING_ICON, 'Sync', () => {
+				if (this.currentState.awaitingInitialSync) {
+					this.callbacks.onOpenInitialSync();
+				} else {
+					this.callbacks.onFlush();
+				}
 			});
 			this.mobilePendingRibbonEl.addClass('vaultshare-pending');
 			this.mobileRibbonEl = plugin.addRibbonIcon(
 				'cloud-off',
 				'VaultShare status',
 				() => {
-					if (this.currentState.conflictsTotal > 0) {
-						this.callbacks.onOpenReconcile();
-					} else if (this.currentState.needsLogin) {
+					if (this.currentState.needsLogin) {
 						this.callbacks.onOpenSettings();
+					} else if (this.currentState.awaitingInitialSync) {
+						this.callbacks.onOpenInitialSync();
+					} else if (this.currentState.conflictsTotal > 0) {
+						this.callbacks.onOpenReconcile();
 					} else {
 						this.callbacks.onOpenStatus();
 					}
@@ -94,6 +103,8 @@ export class GlobalStatusIndicator {
 		this.statusBtnEl.addEventListener('click', () => {
 			if (this.currentState.needsLogin) {
 				this.callbacks.onOpenSettings();
+			} else if (this.currentState.awaitingInitialSync) {
+				this.callbacks.onOpenInitialSync();
 			} else {
 				this.callbacks.onOpenStatus();
 			}
@@ -101,10 +112,14 @@ export class GlobalStatusIndicator {
 
 		this.pendingEl = root.createEl('button', {
 			cls: 'vaultshare-pending clickable-icon',
-			attr: { 'aria-label': 'Pending Drive work' },
+			attr: { 'aria-label': 'Sync' },
 		});
 		this.pendingEl.addEventListener('click', () => {
-			this.callbacks.onFlush();
+			if (this.currentState.awaitingInitialSync) {
+				this.callbacks.onOpenInitialSync();
+			} else {
+				this.callbacks.onFlush();
+			}
 		});
 
 		this.conflictBadgeEl = root.createEl('button', {
@@ -131,18 +146,23 @@ export class GlobalStatusIndicator {
 		}
 
 		const pending = describePendingWork(ev);
-		for (const el of [this.pendingEl, this.mobilePendingRibbonEl]) {
-			if (!el) {
-				continue;
-			}
-			el.empty();
-			setIcon(el, PENDING_ICON);
+		if (this.pendingEl) {
+			this.pendingEl.empty();
+			setIcon(this.pendingEl, PENDING_ICON);
+			this.pendingEl.createSpan({ cls: 'vaultshare-pending-label', text: 'Sync' });
 			if (pending.badge) {
-				el.createSpan({ cls: 'vaultshare-pending-count', text: pending.badge });
+				this.pendingEl.createSpan({ cls: 'vaultshare-pending-count', text: pending.badge });
 			}
-			el.toggleClass('is-idle', !pending.active);
-			el.setAttribute('aria-label', pending.label);
-			el.setAttribute('title', pending.label);
+			this.pendingEl.setAttribute('aria-label', pending.label);
+			this.pendingEl.setAttribute('title', pending.label);
+		}
+
+		if (this.mobilePendingRibbonEl) {
+			this.mobilePendingRibbonEl.empty();
+			setIcon(this.mobilePendingRibbonEl, PENDING_ICON);
+			const ribbonTooltip = ev.pendingWork > 0 ? `Sync (${ev.pendingWork} pending)` : 'Sync';
+			this.mobilePendingRibbonEl.setAttribute('aria-label', ribbonTooltip);
+			this.mobilePendingRibbonEl.setAttribute('title', ribbonTooltip);
 		}
 
 		if (this.conflictBadgeEl) {
@@ -183,6 +203,13 @@ export function describePendingWork(ev: GlobalStatusEvent): {
 	badge: string;
 	label: string;
 } {
+	if (ev.awaitingInitialSync) {
+		return {
+			active: true,
+			badge: '',
+			label: 'Initial sync setup required. Click to choose policy.',
+		};
+	}
 	if (ev.pendingWork > 0) {
 		const files = ev.pendingWork === 1 ? '1 file' : `${ev.pendingWork} files`;
 		return {
@@ -214,6 +241,13 @@ function describeEngineStatus(ev: GlobalStatusEvent): {
 		return {
 			iconName: 'log-in',
 			label: 'VaultShare: sign in required',
+			cls: 'is-needs-login',
+		};
+	}
+	if (ev.awaitingInitialSync) {
+		return {
+			iconName: 'help-circle',
+			label: 'VaultShare: initial sync setup required',
 			cls: 'is-needs-login',
 		};
 	}

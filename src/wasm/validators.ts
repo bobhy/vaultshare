@@ -6,6 +6,7 @@
  */
 
 import type {
+	CatchUpStatus,
 	ConflictCandidate,
 	ConflictCounts,
 	ConflictItem,
@@ -13,7 +14,8 @@ import type {
 	FullScanStatus,
 	GetConflictContentResult,
 	GlobalStatusEvent,
-	CatchUpStatus,
+	InitialDeleteGuard,
+	InitialSyncSummary,
 	LatencyStats,
 	LogEntry,
 	QueueCounts,
@@ -74,15 +76,37 @@ function optionalBool(rec: Record<string, unknown>, key: string, label: string):
 	return v;
 }
 
+function parseInitialDeleteGuard(value: unknown): InitialDeleteGuard | undefined {
+	if (value === undefined || value === null) {
+		return undefined;
+	}
+	const rec = asRecord(value, 'InitialDeleteGuard');
+	return {
+		count: expectNumber(rec, 'count', 'InitialDeleteGuard'),
+		side: expectString(rec, 'side', 'InitialDeleteGuard'),
+	};
+}
+
 /** Validates and returns a `GlobalStatusEvent`. */
 export function parseGlobalStatusEvent(value: unknown): GlobalStatusEvent {
 	const rec = asRecord(value, 'GlobalStatusEvent');
 	return {
 		paused: expectBool(rec, 'paused', 'GlobalStatusEvent'),
 		needsLogin: expectBool(rec, 'needsLogin', 'GlobalStatusEvent'),
+		awaitingInitialSync: expectBool(rec, 'awaitingInitialSync', 'GlobalStatusEvent'),
+		pendingInitialDeletes: parseInitialDeleteGuard(rec.pendingInitialDeletes),
 		conflictsTotal: expectNumber(rec, 'conflictsTotal', 'GlobalStatusEvent'),
 		pendingWork: expectNumber(rec, 'pendingWork', 'GlobalStatusEvent'),
 		catchingUp: expectBool(rec, 'catchingUp', 'GlobalStatusEvent'),
+	};
+}
+
+/** Validates and returns an `InitialSyncSummary`. */
+export function parseInitialSyncSummary(value: unknown): InitialSyncSummary {
+	const rec = asRecord(value, 'InitialSyncSummary');
+	return {
+		localStatus: expectString(rec, 'localStatus', 'InitialSyncSummary'),
+		driveStatus: expectString(rec, 'driveStatus', 'InitialSyncSummary'),
 	};
 }
 
@@ -163,10 +187,11 @@ export function parseSyncStatusSnapshot(value: unknown): SyncStatusSnapshot {
 	return {
 		paused: expectBool(rec, 'paused', 'SyncStatusSnapshot'),
 		needsLogin: expectBool(rec, 'needsLogin', 'SyncStatusSnapshot'),
+		awaitingInitialSync: expectBool(rec, 'awaitingInitialSync', 'SyncStatusSnapshot'),
+		pendingInitialDeletes: parseInitialDeleteGuard(rec.pendingInitialDeletes),
 		fullScan: parseFullScanStatus(rec.fullScan),
 		queued: parseQueueCounts(rec.queued),
 		inFlight: expectNumber(rec, 'inFlight', 'SyncStatusSnapshot'),
-		pollIntervalMs: expectNumber(rec, 'pollIntervalMs', 'SyncStatusSnapshot'),
 		highPriLatencyMs: parseLatencyStats(rec.highPriLatencyMs),
 		startupCatchUp: parseCatchUpStatus(rec.startupCatchUp),
 		sessionResolutions: parseResolutionCounters(rec.sessionResolutions),

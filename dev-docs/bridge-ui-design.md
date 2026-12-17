@@ -111,7 +111,9 @@ numeric bounds `NormalizeSettings` enforces, used as the settings controls' min/
   1-minute Go heartbeat. The pending-work count walks every queued path, so it is recomputed at most every 250 ms (and with any other
   status change); the other fields go out at once.
 
-## 5. Workspace Views (`ItemView` in `src/ui/`)
+## 5. Workspace Views (`ItemView` in `src/ui/`) & Initial Sync Modal
+
+All three workspace views (**Sync status**, **Sync log**, and **Reconcile conflicts**) register early in `onload()` (before `loadSettings()`) and use a single-instance serialized `activateView()` helper: it checks `getLeavesOfType()` and falls back to `iterateAllLeaves()` matching `getViewState().type` (reusing deferred/unloaded placeholder or popout leaves rather than opening duplicates), calls `revealLeaf()` + `setActiveLeaf(leaf, { focus: true })`, and coalesces concurrent open calls for the same view type.
 
 ### Initial Sync Modal (`src/ui/initial-sync-modal.ts`)
 - Opens automatically when `GlobalStatusEvent.awaitingInitialSync` transitions to `true` (and on demand via **Sync** / engine indicator click, `SyncStatusView`, or the **Reset sync history and run initial sync** command).

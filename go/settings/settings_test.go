@@ -41,22 +41,25 @@ func TestNormalizeSettings(t *testing.T) {
 			},
 		},
 		{
-			name: "clamps concurrency, log horizon, and maxWait >= debounce",
+			name: "clamps concurrency, log horizon, continuous mode, poll interval, and maxWait >= debounce",
 			in: PluginSettings{
-				LocalDebounceMs:    5000,
-				LocalMaxWaitMs:     1000,
-				DrivePollActiveMs:  60000,
-				DrivePollIdleMs:    10000,
-				MaxPendingRequests: 99,
-				LogMinSeverity:     "BOGUS",
-				LogHorizon:         5,
+				ContinuousSyncMode:  "bogus",
+				LocalDebounceMs:     5000,
+				LocalMaxWaitMs:      1000,
+				DrivePollIntervalMs: 0,
+				MaxPendingRequests:  99,
+				LogMinSeverity:      "BOGUS",
+				LogHorizon:          5,
 			},
 			check: func(t *testing.T, got PluginSettings) {
+				if got.ContinuousSyncMode != ContinuousSyncSingle {
+					t.Errorf("ContinuousSyncMode = %q, want %q", got.ContinuousSyncMode, ContinuousSyncSingle)
+				}
 				if got.LocalMaxWaitMs != 5000 {
 					t.Errorf("LocalMaxWaitMs = %d, want 5000", got.LocalMaxWaitMs)
 				}
-				if got.DrivePollIdleMs != 60000 {
-					t.Errorf("DrivePollIdleMs = %d, want 60000", got.DrivePollIdleMs)
+				if got.DrivePollIntervalMs != DefaultSettings().DrivePollIntervalMs {
+					t.Errorf("DrivePollIntervalMs = %d, want %d", got.DrivePollIntervalMs, DefaultSettings().DrivePollIntervalMs)
 				}
 				if got.MaxPendingRequests != MaxPendingRequestsLimit {
 					t.Errorf("MaxPendingRequests = %d, want %d", got.MaxPendingRequests, MaxPendingRequestsLimit)
@@ -66,6 +69,21 @@ func TestNormalizeSettings(t *testing.T) {
 				}
 				if got.LogHorizon != MinLogHorizon {
 					t.Errorf("LogHorizon = %d, want %d", got.LogHorizon, MinLogHorizon)
+				}
+			},
+		},
+		{
+			name: "preserves multi continuous mode and positive poll interval",
+			in: PluginSettings{
+				ContinuousSyncMode:  ContinuousSyncMulti,
+				DrivePollIntervalMs: 15000,
+			},
+			check: func(t *testing.T, got PluginSettings) {
+				if got.ContinuousSyncMode != ContinuousSyncMulti {
+					t.Errorf("ContinuousSyncMode = %q, want %q", got.ContinuousSyncMode, ContinuousSyncMulti)
+				}
+				if got.DrivePollIntervalMs != 15000 {
+					t.Errorf("DrivePollIntervalMs = %d, want 15000", got.DrivePollIntervalMs)
 				}
 			},
 		},

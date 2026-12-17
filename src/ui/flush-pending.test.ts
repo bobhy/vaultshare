@@ -44,7 +44,11 @@ describe('flushPendingSync', () => {
 	});
 
 	/** An app with one open text view and an engine answering `result` (or failing), recording the order of calls. */
-	function setup(result: FlushResult | Error): { app: App; calls: string[]; engine: { flushAndPoll: () => Promise<FlushResult> } } {
+	function setup(result: FlushResult | Error): {
+		app: App;
+		calls: string[];
+		engine: { flushPending: (req: { poll: boolean }) => Promise<FlushResult> };
+	} {
 		const calls: string[] = [];
 		const view = makeTextFileView({
 			save: () => {
@@ -54,8 +58,8 @@ describe('flushPendingSync', () => {
 		});
 		const app = makeWorkspaceApp({ getViews: () => [view] });
 		const engine = {
-			flushAndPoll: () => {
-				calls.push('flushAndPoll');
+			flushPending: (req: { poll: boolean }) => {
+				calls.push(`flushPending(poll=${String(req.poll)})`);
 				return result instanceof Error ? Promise.reject(result) : Promise.resolve(result);
 			},
 		};
@@ -63,13 +67,14 @@ describe('flushPendingSync', () => {
 	}
 
 	const done: FlushResult = { drained: true, driveCheck: DRIVE_CHECK.done };
-	const flushed = ['save', 'flushAndPoll'];
+	const flushed = ['save', 'flushPending(poll=true)'];
 	it.each([
 		{ name: 'all sent, Drive checked', status: running, result: done, ok: true, calls: flushed, notice: undefined },
 		{ name: 'not all sent', status: running, result: { ...done, drained: false }, ok: false, calls: flushed, notice: FLUSH_NOTICES.notDrained },
 		{ name: 'Drive unreachable', status: running, result: { drained: false, driveCheck: DRIVE_CHECK.failed }, ok: false, calls: flushed, notice: FLUSH_NOTICES.driveFailed },
 		{ name: 'Drive check behind a Full Scan', status: running, result: { ...done, driveCheck: DRIVE_CHECK.deferred }, ok: false, calls: flushed, notice: FLUSH_NOTICES.deferred },
 		{ name: 'engine call fails', status: running, result: new Error('gone'), ok: false, calls: flushed, notice: FLUSH_NOTICES.notDrained },
+		{ name: 'awaiting initial sync', status: { ...running, awaitingInitialSync: true }, result: done, ok: false, calls: [], notice: FLUSH_NOTICES.awaitingInitialSync },
 		{ name: 'paused', status: { ...running, paused: true }, result: done, ok: false, calls: [], notice: FLUSH_NOTICES.paused },
 		{ name: 'signed out', status: INITIAL_GLOBAL_STATUS, result: done, ok: false, calls: [], notice: FLUSH_NOTICES.signedOut },
 		{ name: 'engine not running', status: running, result: done, ok: false, calls: [], notice: FLUSH_NOTICES.notRunning, noEngine: true },

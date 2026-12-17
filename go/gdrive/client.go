@@ -251,6 +251,32 @@ type driveFileListResponse struct {
 	NextPageToken string      `json:"nextPageToken"`
 }
 
+// FindSyncRoot performs a read-only lookup of `My Drive / VaultShare / <syncRootFolder>`
+// without creating any folder. It returns (ids, false, nil) when either segment is absent.
+func (c *Client) FindSyncRoot(ctx context.Context, syncRootFolder string) (SyncRootIDs, bool, error) {
+	vsMatches, err := c.findChildren(ctx, "root", vaultShareRootName, true)
+	if err != nil {
+		return SyncRootIDs{}, false, fmt.Errorf("find VaultShare root: %w", err)
+	}
+	if len(vsMatches) == 0 {
+		return SyncRootIDs{}, false, nil
+	}
+	vsID := pickCanonicalFolder(vsMatches)
+
+	rootMatches, err := c.findChildren(ctx, vsID.ID, syncRootFolder, true)
+	if err != nil {
+		return SyncRootIDs{}, false, fmt.Errorf("find sync root %q: %w", syncRootFolder, err)
+	}
+	if len(rootMatches) == 0 {
+		return SyncRootIDs{}, false, nil
+	}
+	rootID := pickCanonicalFolder(rootMatches)
+	return SyncRootIDs{
+		VaultShareFolderID: vsID.ID,
+		RootFolderID:       rootID.ID,
+	}, true, nil
+}
+
 // EnsureSyncRoot resolves or creates `My Drive / VaultShare / <syncRootFolder>`.
 func (c *Client) EnsureSyncRoot(ctx context.Context, syncRootFolder string) (SyncRootIDs, error) {
 	vsID, err := c.ensureSingleFolder(ctx, "root", vaultShareRootName)

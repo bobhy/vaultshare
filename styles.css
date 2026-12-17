@@ -61,17 +61,18 @@
 	display: none;
 }
 
-/* Pending Drive work: active (accent, with a count) until everything is sent. */
+/* Sync status indicator button: always normal text color for discoverability. */
 .vaultshare-pending {
 	display: inline-flex;
 	align-items: center;
-	gap: 2px;
-	color: var(--text-accent);
+	gap: 3px;
+	color: var(--text-normal);
 	position: relative;
 }
 
-.vaultshare-pending.is-idle {
-	color: var(--text-faint);
+.vaultshare-pending-label {
+	font-size: var(--font-ui-smaller);
+	font-weight: 500;
 }
 
 .vaultshare-pending-count {
@@ -175,9 +176,46 @@
 }
 
 .vaultshare-status-body.is-hidden,
+.vaultshare-card.is-hidden,
 .vaultshare-error.is-hidden,
+.vaultshare-initial-suboptions.is-hidden,
 .vaultshare-status-view button.is-hidden {
 	display: none;
+}
+
+.vaultshare-initial-sync-modal {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}
+
+.vaultshare-initial-options {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+
+.vaultshare-initial-radio-label,
+.vaultshare-initial-sublabel {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	cursor: pointer;
+}
+
+.vaultshare-initial-suboptions {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	padding-left: 24px;
+	margin-top: 4px;
+}
+
+.vaultshare-initial-actions {
+	display: flex;
+	justify-content: flex-end;
+	gap: 8px;
+	margin-top: 6px;
 }
 
 .vaultshare-card-heading {

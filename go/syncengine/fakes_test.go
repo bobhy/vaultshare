@@ -293,8 +293,10 @@ type fakeDrive struct {
 	// beforeListChanges, when set, runs before each ListChanges call; a non-nil
 	// error fails that call.
 	beforeListChanges func(pageToken string) error
-	// ensureSyncRootErr, when set, makes EnsureSyncRoot fail.
+	// ensureSyncRootErr, when set, makes EnsureSyncRoot (and FindSyncRoot) fail.
 	ensureSyncRootErr error
+	// syncRootAbsent, when true, makes FindSyncRoot return (zero, false, nil) until EnsureSyncRoot creates it.
+	syncRootAbsent bool
 }
 
 func newFakeDrive() *fakeDrive {
@@ -439,12 +441,28 @@ func (d *fakeDrive) updateRemoteFileLocked(fileID, content string, mtimeMs int64
 	return cloneDriveFile(n.file)
 }
 
+func (d *fakeDrive) FindSyncRoot(_ context.Context, _ string) (gdrive.SyncRootIDs, bool, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ensureSyncRootErr != nil {
+		return gdrive.SyncRootIDs{}, false, d.ensureSyncRootErr
+	}
+	if d.syncRootAbsent {
+		return gdrive.SyncRootIDs{}, false, nil
+	}
+	return gdrive.SyncRootIDs{
+		VaultShareFolderID: d.vaultShareID,
+		RootFolderID:       d.rootID,
+	}, true, nil
+}
+
 func (d *fakeDrive) EnsureSyncRoot(_ context.Context, _ string) (gdrive.SyncRootIDs, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.ensureSyncRootErr != nil {
 		return gdrive.SyncRootIDs{}, d.ensureSyncRootErr
 	}
+	d.syncRootAbsent = false
 	return gdrive.SyncRootIDs{
 		VaultShareFolderID: d.vaultShareID,
 		RootFolderID:       d.rootID,

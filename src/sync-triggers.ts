@@ -1,38 +1,40 @@
 /**
- * Window and workspace events that drive the Go engine's Drive polling and
+ * Window and workspace events that drive the Go engine's event-driven sync and
  * best-effort flushing (`sync-engine-design.md` §2; `bridge-ui-design.md`):
  *
- * - `active-leaf-change` / `layout-change` (leaving a file): save any open view
- *   for the previous active file and flush its debounce (`flushPath`), then
- *   ask for a Drive poll (`'focus'`).
+ * - `file-open` / `active-leaf-change` / `layout-change` (tab close): save any
+ *   dirty open view for the previous active file and call `triggerEventSync`
+ *   (flushes dirty local edits and requests a coalesced Drive poll).
  * - `visibilitychange` to hidden: report the window hidden first (so no timer
  *   polls run meanwhile and a late "hidden" never overrides a newer "visible"),
- *   then save open editors and flush high-priority sync (`flushHighPriority`).
+ *   then save open editors and call `flushPending({ poll: false })`.
  * - `visibilitychange` to visible: report visible (with `longAbsence: true`
- *   when away >= {@link LONG_ABSENCE_MS}) to restart polling and, after a long
- *   absence, run a local stat diff + closed-gate drain.
+ *   when away >= {@link LONG_ABSENCE_MS}) to wake expired dirty edits/retries,
+ *   poll, and (after a long absence) run a local stat diff + closed-gate drain.
  * - Desktop (`!Platform.isMobile`) `window` `blur` / `focus`: `blur` schedules
- *   a {@link DESKTOP_BLUR_FLUSH_DELAY_MS} settle flush of open editors; `focus`
- *   cancels it and either triggers a long-absence foreground return or a
- *   `'focus'` poll.
+ *   a {@link DESKTOP_BLUR_FLUSH_DELAY_MS} settle flush (`flushPending({ poll: false })`);
+ *   `focus` cancels it and either triggers a long-absence foreground return or
+ *   `triggerEventSync({ reason: 'focus' })`.
  * - engine start: {@link reportVisibility}, since a change while the engine
  *   was starting reached no engine.
- * - `window` `online`: ask for a poll (`'online'`).
+ * - `window` `online`: call `triggerEventSync({ reason: 'online' })`.
  * - `workspace` `quit`: when `quitFlushTimeoutMs > 0` and the engine is running,
- *   save open editors and run a bounded `flushAndPoll(timeoutMs)` (Drive poll +
- *   high-priority flush) via Obsidian's `Tasks` queue, then capture the last 5 s
- *   of standard `LogEntry` records into vault `localStorage` (`finally`) so the
- *   next startup replays them at the top of **Sync log**.
- *
- * The engine coalesces poll bursts, so the handlers don't debounce polls.
+ *   save open editors and run a bounded `flushPending({ poll: true, timeoutMs })`
+ *   via Obsidian's `Tasks` queue, then capture the last 5 s of standard
+ *   `LogEntry` records into vault `localStorage` (`finally`) so the next
+ *   startup replays them at the top of **Sync log**.
  *
  * @packageDocumentation
  */
 
 import { type App, Platform, type Plugin, TextFileView } from 'obsidian';
-import type { LogEntry } from './settings.generated';
+import type {
+	FlushPendingRequest,
+	FlushResult,
+	LogEntry,
+	TriggerEventSyncRequest,
+} from './settings.generated';
 import { saveFileEditors, saveOpenEditors } from './ui/flush-pending';
-import type { PollReason } from './wasm/bridge';
 import { parseLogEntries } from './wasm/validators';
 
 /** Vault-scoped `localStorage` key storing the last 5 s of logs captured on quit. */
@@ -49,18 +51,14 @@ const QUIT_LOG_CAPTURE_TIMEOUT_MS = 500;
 
 /** The engine calls the triggers make. */
 export interface SyncTriggerTarget {
-	/** Sends pending local changes now (the window is being hidden). */
-	flushHighPriority(): Promise<unknown>;
-	/** Flushes any pending local debounce timer for `path` (when leaving a file). */
-	flushPath(path: string): Promise<unknown>;
-	/** Polls Drive and drains pending high-priority work within `timeoutMs`. */
-	flushAndPoll(timeoutMs?: number): Promise<unknown>;
+	/** Flushes dirty local edits and requests a coalesced Drive poll. */
+	triggerEventSync(req: TriggerEventSyncRequest): Promise<void>;
+	/** Drains pending local edits and High-priority tasks, optionally polling Drive. */
+	flushPending(req: FlushPendingRequest): Promise<FlushResult>;
 	/** Reads buffered log entries from Go (optional for older test doubles). */
 	getLogs?(minSeverity?: string): Promise<LogEntry[]>;
 	/** Tells the engine whether the Obsidian window is visible (optionally after a long absence). */
 	setVisible(visible: boolean, longAbsence?: boolean): Promise<void>;
-	/** Asks for a Drive poll soon (`visible` also restarts the poll timer). */
-	requestPoll(reason: PollReason): Promise<void>;
 }
 
 /**
@@ -76,8 +74,8 @@ export function registerSyncTriggers(
 	const report = (what: string) => (err: unknown) => {
 		console.error(`VaultShare: ${what} failed:`, err);
 	};
-	const poll = (reason: PollReason): void => {
-		void target()?.requestPoll(reason).catch(report(`poll request (${reason})`));
+	const triggerSync = (req: TriggerEventSyncRequest): void => {
+		void target()?.triggerEventSync(req).catch(report(`event sync (${req.reason})`));
 	};
 
 	let lastActivePath = plugin.app.workspace.getActiveFile?.()?.path ?? '';
@@ -92,19 +90,23 @@ export function registerSyncTriggers(
 	};
 	plugin.register?.(() => clearBlurTimer());
 
-	const flushAllOpen = async (engine: SyncTriggerTarget): Promise<void> => {
+	const flushAllLocal = async (engine: SyncTriggerTarget): Promise<void> => {
 		await saveOpenEditors(plugin.app);
-		await engine.flushHighPriority();
+		await engine.flushPending({ poll: false });
 	};
 
-	const flushLeftFile = (prevPath: string): void => {
+	const saveLeftFileAndSync = (prevPath: string, req: TriggerEventSyncRequest): void => {
 		const engine = target();
-		if (!engine || !prevPath) {
+		if (!engine) {
+			return;
+		}
+		if (!prevPath) {
+			void engine.triggerEventSync(req).catch(report(`event sync (${req.reason})`));
 			return;
 		}
 		void saveFileEditors(plugin.app, prevPath)
-			.then(() => engine.flushPath(prevPath))
-			.catch(report(`flush on leave (${prevPath})`));
+			.then(() => engine.triggerEventSync(req))
+			.catch(report(`event sync on leave (${prevPath})`));
 	};
 
 	const isPathShown = (path: string): boolean => {
@@ -128,7 +130,7 @@ export function registerSyncTriggers(
 				awaySinceMs = Date.now();
 			}
 			void engine.setVisible(false).catch(report('hidden report'));
-			void flushAllOpen(engine).catch(() => {
+			void flushAllLocal(engine).catch(() => {
 				// Best effort: the window may be backgrounded before the flush ends.
 			});
 			return;
@@ -157,7 +159,7 @@ export function registerSyncTriggers(
 				if (!current) {
 					return;
 				}
-				void flushAllOpen(current).catch(() => {
+				void flushAllLocal(current).catch(() => {
 					// Best effort on window blur.
 				});
 			}, DESKTOP_BLUR_FLUSH_DELAY_MS);
@@ -175,30 +177,37 @@ export function registerSyncTriggers(
 			if (longAbsence) {
 				void engine.setVisible(true, true).catch(report('foreground return'));
 			} else {
-				poll('focus');
+				triggerSync({ reason: 'focus' });
 			}
 		});
 	}
 
 	plugin.registerDomEvent(activeWindow, 'online', () => {
-		poll('online');
+		triggerSync({ reason: 'online' });
 	});
+	plugin.registerEvent(
+		plugin.app.workspace.on('file-open', (file) => {
+			const nextPath = file?.path ?? '';
+			const prevPath = lastActivePath && lastActivePath !== nextPath ? lastActivePath : '';
+			lastActivePath = nextPath;
+			saveLeftFileAndSync(prevPath, { reason: 'open', path: nextPath || undefined });
+		}),
+	);
 	plugin.registerEvent(
 		plugin.app.workspace.on('active-leaf-change', () => {
 			const nextPath = plugin.app.workspace.getActiveFile?.()?.path ?? '';
-			if (lastActivePath && lastActivePath !== nextPath) {
-				flushLeftFile(lastActivePath);
-			}
+			const prevPath = lastActivePath && lastActivePath !== nextPath ? lastActivePath : '';
 			lastActivePath = nextPath;
-			poll('focus');
+			saveLeftFileAndSync(prevPath, { reason: 'focus' });
 		}),
 	);
 	plugin.registerEvent(
 		plugin.app.workspace.on('layout-change', () => {
-			if (lastActivePath && !isPathShown(lastActivePath)) {
-				flushLeftFile(lastActivePath);
-			}
+			const closedPath = lastActivePath && !isPathShown(lastActivePath) ? lastActivePath : '';
 			lastActivePath = plugin.app.workspace.getActiveFile?.()?.path ?? '';
+			if (closedPath) {
+				saveLeftFileAndSync(closedPath, { reason: 'focus' });
+			}
 		}),
 	);
 	plugin.registerEvent(
@@ -220,7 +229,7 @@ export function registerSyncTriggers(
 					const outcome = await Promise.race([
 						(async () => {
 							await saveOpenEditors(plugin.app);
-							await engine.flushAndPoll(timeoutMs);
+							await engine.flushPending({ poll: true, timeoutMs });
 							return 'done' as const;
 						})(),
 						new Promise<'timeout'>((resolve) => {

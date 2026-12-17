@@ -25,7 +25,7 @@ type scanFolderItem struct {
 // refreshes FolderRecords and enqueues diverged or unknown paths at PriorityBulk.
 //
 // It is a round-robin cycle over every known Drive folder ID, sorted by ID: it
-// starts at the folder the last session stopped before (FullScanMeta.NextFolderID),
+// starts at the folder the last session stopped before (SessionMeta.NextFolderID),
 // records progress after each folder, wraps from the end of the list to the
 // start, and stops once it is back where this session started. A short session
 // therefore continues the cycle instead of starting over, and folders finished
@@ -59,9 +59,7 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 	}
 
 	e.metrics.StartFullScan(e.now())
-	meta := e.cache.FullScan()
-	meta.LastStartedAtMs = e.now().UnixMilli()
-	_ = e.cache.PutFullScan(ctx, meta)
+	meta := e.cache.Session()
 	e.log(settings.LogInfo, "Full Scan started", meta.NextFolderID)
 	e.emitGlobalStatusIfChanged()
 
@@ -100,6 +98,10 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 	inQueue := maps.Clone(inOrder)
 
 	seenDrivePaths := make(map[string]bool, len(localPaths))
+	var initialDriveOnly []string
+	collectDriveOnly := meta.State == syncstate.SessionStateRunning &&
+		meta.Policy == syncstate.InitialPolicyPreferLocal &&
+		meta.DeleteUnmatched && !meta.DeleteUnmatchedConfirmed
 	// complete stays true only if every folder of the cycle was listed; the
 	// local-only and orphan checks need that, since they compare against the
 	// whole Drive tree.
@@ -164,7 +166,9 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 					queue = append(queue, it)
 				}
 			}
-			e.processScanFiles(ctx, cur, childFiles, cfgDir, localPaths, seenDrivePaths, &goneLocally, &scanned, &totalEstimate)
+			var driveOnlyHere []string
+			e.processScanFiles(ctx, cur, childFiles, cfgDir, localPaths, seenDrivePaths, &goneLocally, collectDriveOnly, &driveOnlyHere, &scanned, &totalEstimate)
+			initialDriveOnly = append(initialDriveOnly, driveOnlyHere...)
 		}
 		e.advanceScanCursor(ctx, order, inOrder, cur.folderID)
 		e.metrics.UpdateFullScan(scanned, totalEstimate, e.now())
@@ -201,6 +205,12 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 	}
 	goneLocallyQueued = true
 
+	sessNow := e.cache.Session()
+	collectLocalOnly := complete && sessNow.State == syncstate.SessionStateRunning &&
+		sessNow.Policy == syncstate.InitialPolicyPreferDrive &&
+		sessNow.DeleteUnmatched && !sessNow.DeleteUnmatchedConfirmed
+
+	var initialLocalOnly []string
 	for _, relPath := range localOnly {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -213,8 +223,16 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 		if e.isPathBusy(relPath) {
 			continue
 		}
-		if _, liveFound, statErr := e.vault.Stat(ctx, relPath); statErr != nil || !liveFound {
+		st, liveFound, statErr := e.vault.Stat(ctx, relPath)
+		if statErr != nil || !liveFound {
 			continue
+		}
+		if collectLocalOnly {
+			rec, hasRec := e.cache.GetFile(relPath)
+			if (!hasRec || rec.LastSynced == nil) && !e.isPostStartLocal(relPath) && st.MTimeMs < sessNow.StartedAtMs {
+				initialLocalOnly = append(initialLocalOnly, relPath)
+				continue
+			}
 		}
 		e.enqueue(relPath, PriorityBulk, "fullscan", 0)
 		e.metrics.UpdateFullScan(scanned, max(totalEstimate, scanned), e.now())
@@ -232,11 +250,54 @@ func (e *Engine) runFullScan(ctx context.Context) error {
 		}
 	}
 
-	meta = e.cache.FullScan()
-	meta.Initialized = true
-	meta.LastCompletedAtMs = e.now().UnixMilli()
-	if err := e.cache.PutFullScan(ctx, meta); err != nil {
-		return err
+	meta = e.cache.Session()
+	if meta.State == syncstate.SessionStateRunning && meta.DeleteUnmatched && !meta.DeleteUnmatchedConfirmed {
+		var candidates []string
+		var side string
+		if meta.Policy == syncstate.InitialPolicyPreferDrive {
+			candidates = initialLocalOnly
+			side = "local"
+		} else if meta.Policy == syncstate.InitialPolicyPreferLocal {
+			candidates = initialDriveOnly
+			side = "drive"
+		}
+		slices.Sort(candidates)
+		candidates = slices.Compact(candidates)
+		if len(candidates) > massMissingThreshold {
+			call(e, func(r chan ack) any {
+				return msgSetPendingInitialDeletes{
+					count:      len(candidates),
+					side:       side,
+					candidates: candidates,
+					reply:      r,
+				}
+			})
+			e.notice(fmt.Sprintf("VaultShare paused initial sync: %d %s-only files would be moved to trash. Review and confirm in Sync status.", len(candidates), side))
+			e.log(settings.LogWarning, "Initial sync paused by mass-deletion guard", fmt.Sprintf("side=%s count=%d", side, len(candidates)))
+			return nil
+		}
+		if len(candidates) > 0 {
+			meta.DeleteUnmatchedConfirmed = true
+			if err := e.cache.PutSession(ctx, meta); err != nil {
+				return err
+			}
+			for _, relPath := range candidates {
+				e.enqueue(relPath, PriorityBulk, "initial-delete", 0)
+			}
+		}
+	}
+
+	if meta.State == syncstate.SessionStateRunning {
+		if call(e, func(r chan bool) any { return msgInitialScanCycleComplete{reply: r} }) {
+			if err := e.completeInitialSession(ctx); err != nil {
+				return err
+			}
+		}
+	} else {
+		meta.LastCompletedAtMs = e.now().UnixMilli()
+		if err := e.cache.PutSession(ctx, meta); err != nil {
+			return err
+		}
 	}
 	e.log(settings.LogInfo, "Full Scan completed", fmt.Sprintf("scanned=%d", scanned))
 	return nil
@@ -318,9 +379,9 @@ func (e *Engine) advanceScanCursor(ctx context.Context, order []string, inOrder 
 	if !inOrder[folderID] {
 		return
 	}
-	meta := e.cache.FullScan()
+	meta := e.cache.Session()
 	meta.NextFolderID = nextInCycle(order, folderID)
-	if err := e.cache.PutFullScan(ctx, meta); err != nil && ctx.Err() == nil {
+	if err := e.cache.PutSession(ctx, meta); err != nil && ctx.Err() == nil {
 		e.log(settings.LogWarning, "Full Scan couldn't save its progress", err.Error())
 	}
 }
@@ -444,6 +505,8 @@ func (e *Engine) processScanFiles(
 	localPaths map[string]bool,
 	seenDrivePaths map[string]bool,
 	goneLocally *[]string,
+	collectDriveOnly bool,
+	initialDriveOnly *[]string,
 	scanned *int,
 	totalEstimate *int,
 ) {
@@ -503,6 +566,11 @@ func (e *Engine) processScanFiles(
 				}
 				continue
 			}
+		}
+
+		if collectDriveOnly && !localFound && (!hasRec || rec.LastSynced == nil) && !e.isPostStartLocal(relPath) {
+			*initialDriveOnly = append(*initialDriveOnly, relPath)
+			continue
 		}
 
 		if driveDiffersFromBaseline(group, rec, hasRec) {

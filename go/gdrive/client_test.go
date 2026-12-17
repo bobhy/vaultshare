@@ -339,6 +339,57 @@ func TestEnsureSyncRootAndFolderPath(t *testing.T) {
 		}
 	})
 
+	t.Run("FindSyncRoot finds canonical IDs without creating missing folders", func(t *testing.T) {
+		var postCount int
+		hasVaultShare := true
+		hasSyncRoot := true
+		roClient, _, _ := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				postCount++
+				t.Errorf("FindSyncRoot must never issue POST requests")
+				http.Error(w, "unexpected POST", http.StatusMethodNotAllowed)
+				return
+			}
+			if r.Method != http.MethodGet || r.URL.Path != "/drive/v3/files" {
+				http.NotFound(w, r)
+				return
+			}
+			q := r.URL.Query().Get("q")
+			switch {
+			case strings.Contains(q, "name='VaultShare'") && hasVaultShare:
+				writeJSON(w, driveFileListResponse{Files: []DriveFile{
+					{ID: "vs-z", Name: "VaultShare", MimeType: FolderMimeType},
+					{ID: "vs-a", Name: "VaultShare", MimeType: FolderMimeType},
+				}})
+			case strings.Contains(q, "name='MyVault'") && hasSyncRoot:
+				writeJSON(w, driveFileListResponse{Files: []DriveFile{
+					{ID: "root-b", Name: "MyVault", MimeType: FolderMimeType},
+					{ID: "root-a", Name: "MyVault", MimeType: FolderMimeType},
+				}})
+			default:
+				writeJSON(w, driveFileListResponse{})
+			}
+		})
+
+		ids, found, err := roClient.FindSyncRoot(ctx, "MyVault")
+		if err != nil || !found || ids.VaultShareFolderID != "vs-a" || ids.RootFolderID != "root-a" {
+			t.Fatalf("FindSyncRoot present = (%+v, %v, %v), want vs-a/root-a, true, nil", ids, found, err)
+		}
+
+		hasSyncRoot = false
+		if ids, found, err = roClient.FindSyncRoot(ctx, "MyVault"); err != nil || found || ids != (SyncRootIDs{}) {
+			t.Fatalf("FindSyncRoot missing sync root = (%+v, %v, %v), want zero/false/nil", ids, found, err)
+		}
+
+		hasVaultShare = false
+		if ids, found, err = roClient.FindSyncRoot(ctx, "MyVault"); err != nil || found || ids != (SyncRootIDs{}) {
+			t.Fatalf("FindSyncRoot missing VaultShare = (%+v, %v, %v), want zero/false/nil", ids, found, err)
+		}
+		if postCount != 0 {
+			t.Fatalf("postCount = %d, want 0", postCount)
+		}
+	})
+
 	t.Run("EnsureFolderPath returns existing and newly created segments", func(t *testing.T) {
 		leafID, recs, err := client.EnsureFolderPath(ctx, "root-1", "Docs/Sub")
 		if err != nil {

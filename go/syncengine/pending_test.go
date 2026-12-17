@@ -13,7 +13,7 @@ import (
 	"vaultshare/go/syncstate"
 )
 
-// Pending-work indicator and FlushAndPoll (rewrite plan P8.4).
+// Pending-work indicator and FlushPending (rewrite plan P8.4).
 
 // TestPendingWorkCountsEventWork: every kind of event-driven work counts once
 // per file; Full Scan (bulk) work doesn't.
@@ -24,7 +24,8 @@ func TestPendingWorkCountsEventWork(t *testing.T) {
 		want int
 	}{
 		{"nothing", func(*coState, time.Time) {}, 0},
-		{"edit in the hold-down", func(c *coState, _ time.Time) { c.local.debounces["a.md"] = &debounceEntry{} }, 1},
+		{"edit in dirtyLocal (single mode)", func(c *coState, _ time.Time) { c.local.dirtyLocal["a.md"] = dirtyLocalEntry{} }, 1},
+		{"edit in the hold-down (multi mode)", func(c *coState, _ time.Time) { c.local.debounces["a.md"] = &debounceEntry{} }, 1},
 		{"delete awaiting rename matching", func(c *coState, _ time.Time) { c.local.pendingDeletes["a.md"] = &pendingDeleteEntry{} }, 1},
 		// Only a memory for rename matching; the upload is counted elsewhere.
 		{"recent create remembered for rename matching", func(c *coState, _ time.Time) { c.local.pendingCreates["a.md"] = &pendingCreateEntry{} }, 0},
@@ -67,7 +68,9 @@ func TestPendingWorkCountsEventWork(t *testing.T) {
 // catch-up is reported while it runs.
 func TestPendingWorkPushed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		eng, drive, vault, sink := virtualEngine(t, settings.DefaultSettings(), nil)
+		cfg := settings.DefaultSettings()
+		cfg.ContinuousSyncMode = settings.ContinuousSyncMulti
+		eng, drive, vault, sink := virtualEngine(t, cfg, nil)
 		sink.mu.Lock()
 		sawCatchUp := false
 		for _, ev := range sink.events {
@@ -125,10 +128,11 @@ func TestPendingWorkPushRateLimited(t *testing.T) {
 	})
 }
 
-// TestFlushAndPoll: the flush waits for a poll and for what it found, so
-// another client's new file is in the vault when it returns; it reports a
-// poll that failed, and does nothing when paused.
-func TestFlushAndPoll(t *testing.T) {
+// TestFlushPending: FlushPending(true) waits for a poll and for what it found,
+// so another client's new file is in the vault when it returns; it reports a
+// poll that failed, and does nothing when paused. FlushPending(false) drains
+// local work without calling changes.list.
+func TestFlushPending(t *testing.T) {
 	errOffline := fmt.Errorf("offline")
 	cases := []struct {
 		name      string
@@ -162,8 +166,8 @@ func TestFlushAndPoll(t *testing.T) {
 				}
 				flushCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 				defer cancel()
-				if got := eng.FlushAndPoll(flushCtx); got != tc.want {
-					t.Fatalf("FlushAndPoll = %+v, want %+v", got, tc.want)
+				if got := eng.FlushPending(flushCtx, true); got != tc.want {
+					t.Fatalf("FlushPending(true) = %+v, want %+v", got, tc.want)
 				}
 				_, pulled, _ := vault.Stat(ctx, "peer.md")
 				if pulled != tc.pulled {
@@ -172,15 +176,42 @@ func TestFlushAndPoll(t *testing.T) {
 			})
 		})
 	}
+
+	t.Run("poll=false drains local edit without calling changes.list", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := context.Background()
+			eng, drive, vault, _ := virtualEngine(t, settings.DefaultSettings(), nil)
+			listCalls := 0
+			drive.mu.Lock()
+			drive.beforeListChanges = func(string) error {
+				listCalls++
+				return nil
+			}
+			drive.mu.Unlock()
+			localEdit(t, eng, vault, "local.md", "hello", "create")
+			flushCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			got := eng.FlushPending(flushCtx, false)
+			if got != (settings.FlushResult{Drained: true}) {
+				t.Fatalf("FlushPending(false) = %+v, want {Drained:true}", got)
+			}
+			if listCalls != 0 {
+				t.Fatalf("FlushPending(false) called changes.list %d times, want 0", listCalls)
+			}
+			if !driveHasFile(drive, "local.md", "hello") {
+				t.Fatal("local.md not uploaded by FlushPending(false)")
+			}
+		})
+	})
 }
 
-// TestFlushAndPollDuringFullScan: a running Full Scan isn't waited for; the
+// TestFlushPendingDuringFullScan: a running Full Scan isn't waited for; the
 // flush still sends local work and reports its Drive check as deferred.
-func TestFlushAndPollDuringFullScan(t *testing.T) {
+func TestFlushPendingDuringFullScan(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := context.Background()
 		eng, drive, vault, _ := virtualEngine(t, settings.DefaultSettings(), nil)
-		time.Sleep(time.Minute) // past the session's own Full Scan
+		time.Sleep(time.Minute)
 		synctest.Wait()
 		started, release := make(chan struct{}), make(chan struct{})
 		var once sync.Once
@@ -197,11 +228,11 @@ func TestFlushAndPollDuringFullScan(t *testing.T) {
 		localEdit(t, eng, vault, "a.md", "hello", "create")
 		flushCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		got := eng.FlushAndPoll(flushCtx)
+		got := eng.FlushPending(flushCtx, true)
 		close(release)
 		want := settings.FlushResult{Drained: true, DriveCheck: settings.DriveCheckDeferred}
 		if got != want {
-			t.Fatalf("FlushAndPoll = %+v, want %+v", got, want)
+			t.Fatalf("FlushPending = %+v, want %+v", got, want)
 		}
 		if !driveHasFile(drive, "a.md", "hello") {
 			t.Fatal("a.md not on Drive after the flush")

@@ -204,12 +204,12 @@ func (s *syncService) invoke(method, payload string) (any, error) {
 		eng.SetOpenPaths(req.Paths, req.Active)
 		return struct{}{}, nil
 
-	case "requestPoll":
-		var req settings.RequestPollRequest
+	case "triggerEventSync":
+		var req settings.TriggerEventSyncRequest
 		if err := json.Unmarshal([]byte(payload), &req); err != nil {
 			return nil, err
 		}
-		eng.RequestPoll(req.Reason)
+		eng.TriggerEventSync(s.ctx, req.Reason, req.Path)
 		return struct{}{}, nil
 
 	case "setVisible":
@@ -224,39 +224,43 @@ func (s *syncService) invoke(method, payload string) (any, error) {
 		}
 		return struct{}{}, nil
 
-	case "flushPath":
-		var req settings.PathRequest
-		if err := json.Unmarshal([]byte(payload), &req); err != nil {
-			return nil, err
-		}
-		eng.FlushPath(s.ctx, req.Path)
-		return struct{}{}, nil
-
-	case "flushHighPriority":
-		flushCtx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
-		defer cancel()
-		drained, err := eng.FlushHighPriority(flushCtx)
-		if err != nil {
-			return nil, err
-		}
-		return settings.FlushResult{Drained: drained}, nil
-
-	case "flushAndPoll":
-		timeout := 15 * time.Second
+	case "flushPending":
+		var req settings.FlushPendingRequest
 		if payload != "" && payload != "{}" {
-			var req struct {
-				TimeoutMs int `json:"timeoutMs"`
-			}
 			if err := json.Unmarshal([]byte(payload), &req); err != nil {
 				return nil, err
 			}
-			if req.TimeoutMs > 0 {
-				timeout = time.Duration(req.TimeoutMs) * time.Millisecond
-			}
+		}
+		timeout := 15 * time.Second
+		if req.TimeoutMs > 0 {
+			timeout = time.Duration(req.TimeoutMs) * time.Millisecond
 		}
 		flushCtx, cancel := context.WithTimeout(s.ctx, timeout)
 		defer cancel()
-		return eng.FlushAndPoll(flushCtx), nil
+		return eng.FlushPending(flushCtx, req.Poll), nil
+
+	case "getInitialSyncSummary":
+		return eng.GetInitialSyncSummary(s.ctx)
+
+	case "confirmInitialSync":
+		var req settings.ConfirmInitialSyncRequest
+		if err := json.Unmarshal([]byte(payload), &req); err != nil {
+			return nil, err
+		}
+		if err := eng.ConfirmInitialSync(s.ctx, req); err != nil {
+			return nil, err
+		}
+		return globalStatusFromEngine(eng), nil
+
+	case "resolveInitialDeleteGuard":
+		var req settings.ResolveInitialDeleteGuardRequest
+		if err := json.Unmarshal([]byte(payload), &req); err != nil {
+			return nil, err
+		}
+		if err := eng.ResolveInitialDeleteGuard(s.ctx, req.ConfirmDelete); err != nil {
+			return nil, err
+		}
+		return globalStatusFromEngine(eng), nil
 
 	case "pause":
 		if err := eng.Pause(s.ctx); err != nil {

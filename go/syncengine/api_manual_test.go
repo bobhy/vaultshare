@@ -18,7 +18,7 @@ func TestUpdateSettings(t *testing.T) {
 		syncedNote(t, eng, v, d, d.rootID, "keep.md", "v1")
 
 		cfg := settings.DefaultSettings()
-		cfg.DrivePollActiveMs = 15_000
+		cfg.DrivePollIntervalMs = 15_000
 		if err := eng.UpdateSettings(ctx, cfg); err != nil {
 			t.Fatalf("UpdateSettings: %v", err)
 		}
@@ -219,7 +219,6 @@ func TestResolutionPoliciesAndPlainMarkers(t *testing.T) {
 	t.Run("ResolutionKeepOldest picks older mtime", func(t *testing.T) {
 		cfg := settings.DefaultSettings()
 		cfg.SyncResolution = []string{settings.ResolutionKeepOldest, settings.ResolutionManual}
-		cfg.DisableTextMerge = true
 		eng, v, d, _ := startedEngine(t, cfg)
 		df := syncedNote(t, eng, v, d, d.rootID, "old.md", "base")
 		v.SetFile("old.md", "older-local", 1_700_000_000_200)

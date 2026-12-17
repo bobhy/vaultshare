@@ -97,6 +97,9 @@ func TestFolderRenameAndDeleteCascades(t *testing.T) {
 	if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", false); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
+	if err := eng.ConfirmInitialSync(ctx, settings.ConfirmInitialSyncRequest{Policy: syncstate.InitialPolicyMerge}); err != nil {
+		t.Fatalf("ConfirmInitialSync: %v", err)
+	}
 	_ = eng.cache.PutFolders(ctx, []syncstate.FolderRecord{{
 		DriveFolderID: fld.ID,
 		ParentID:      d.rootID,
@@ -182,6 +185,9 @@ func TestRemoteDriveFolderTrashedOrRemoved(t *testing.T) {
 
 			if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", false); err != nil {
 				t.Fatalf("Start: %v", err)
+			}
+			if err := eng.ConfirmInitialSync(ctx, settings.ConfirmInitialSyncRequest{Policy: syncstate.InitialPolicyMerge}); err != nil {
+				t.Fatalf("ConfirmInitialSync: %v", err)
 			}
 			_ = eng.cache.PutFolders(ctx, []syncstate.FolderRecord{{
 				DriveFolderID: fld.ID,
@@ -299,6 +305,9 @@ func TestThreeWayCleanMergeAdvancesLastSyncedAndKeepsDriveClean(t *testing.T) {
 	if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", false); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
+	if err := eng.ConfirmInitialSync(ctx, settings.ConfirmInitialSyncRequest{Policy: syncstate.InitialPolicyMerge}); err != nil {
+		t.Fatalf("ConfirmInitialSync: %v", err)
+	}
 	if err := eng.resolvePath(ctx, "merge.md"); err != nil {
 		t.Fatalf("baseline sync: %v", err)
 	}
@@ -327,7 +336,6 @@ func TestKeepDriveDuplicateFallthroughAndModifyVsDeleteMissingConflict(t *testin
 	t.Run("duplicate Drive files with KeepDrive fall through to Manual", func(t *testing.T) {
 		cfg := settings.DefaultSettings()
 		cfg.SyncResolution = []string{settings.ResolutionKeepDrive, settings.ResolutionManual}
-		cfg.DisableTextMerge = true
 		eng, v, d, _ := startedEngine(t, cfg)
 		v.SetFile("dup.md", "local", 1_700_000_000_100)
 		d.SeedFile(d.rootID, "dup.md", "drive-1", 1_700_000_000_200, "rev-a")
@@ -368,6 +376,9 @@ func TestFullScanPausesCleanlyAndNeedsLoginPreservesPausedState(t *testing.T) {
 	if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", false); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
+	if err := eng.ConfirmInitialSync(ctx, settings.ConfirmInitialSyncRequest{Policy: syncstate.InitialPolicyMerge}); err != nil {
+		t.Fatalf("ConfirmInitialSync: %v", err)
+	}
 	if err := eng.Pause(ctx); err != nil {
 		t.Fatalf("Pause: %v", err)
 	}
@@ -388,12 +399,12 @@ func TestFullScanPausesCleanlyAndNeedsLoginPreservesPausedState(t *testing.T) {
 		t.Fatalf("expected token cleared and paused intact after Logout")
 	}
 
-	// While paused, Full Scan aborts before completion and does not mark Initialized.
+	// While paused, Full Scan aborts before completion and does not mark session done.
 	if err := eng.runFullScan(ctx); err != nil {
 		t.Fatalf("runFullScan while paused: %v", err)
 	}
-	if eng.cache.FullScan().Initialized {
-		t.Fatalf("expected FullScan not marked Initialized when paused")
+	if eng.cache.Session().State == syncstate.SessionStateDone {
+		t.Fatalf("expected session not marked done when paused")
 	}
 
 	// Unpause + re-auth -> Full Scan completes and discovers both local & Drive paths.
@@ -402,8 +413,9 @@ func TestFullScanPausesCleanlyAndNeedsLoginPreservesPausedState(t *testing.T) {
 	if err := eng.runFullScan(ctx); err != nil {
 		t.Fatalf("runFullScan active: %v", err)
 	}
-	if !eng.cache.FullScan().Initialized {
-		t.Fatalf("expected FullScan marked Initialized after completion")
+	drainQueueForTest(t, ctx, eng)
+	if eng.cache.Session().State != syncstate.SessionStateDone {
+		t.Fatalf("expected session marked done after completion")
 	}
 	if _, ok := eng.cache.GetFolder(fld.ID); !ok {
 		t.Fatalf("expected FullScan to populate FolderRecord cache for %s", fld.ID)
@@ -420,6 +432,9 @@ func TestFullScanConcurrentPullDoesNotWarnOlder(t *testing.T) {
 
 	if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", false); err != nil {
 		t.Fatalf("Start: %v", err)
+	}
+	if err := eng.ConfirmInitialSync(ctx, settings.ConfirmInitialSyncRequest{Policy: syncstate.InitialPolicyMerge}); err != nil {
+		t.Fatalf("ConfirmInitialSync: %v", err)
 	}
 	if err := eng.resolvePath(ctx, "Second note.md"); err != nil {
 		t.Fatalf("initial sync: %v", err)
@@ -465,6 +480,9 @@ func TestPullDriveFileAbortsOverwriteWhenLocalEditedDuringDownload(t *testing.T)
 	if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", false); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
+	if err := eng.ConfirmInitialSync(ctx, settings.ConfirmInitialSyncRequest{Policy: syncstate.InitialPolicyMerge}); err != nil {
+		t.Fatalf("ConfirmInitialSync: %v", err)
+	}
 	if err := eng.resolvePath(ctx, "live.md"); err != nil {
 		t.Fatalf("baseline sync: %v", err)
 	}
@@ -507,6 +525,9 @@ func TestPushExistingFileAbortsOverwriteWhenDriveChangesPreUpload(t *testing.T) 
 
 	if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", false); err != nil {
 		t.Fatalf("Start: %v", err)
+	}
+	if err := eng.ConfirmInitialSync(ctx, settings.ConfirmInitialSyncRequest{Policy: syncstate.InitialPolicyMerge}); err != nil {
+		t.Fatalf("ConfirmInitialSync: %v", err)
 	}
 	if err := eng.resolvePath(ctx, "push.md"); err != nil {
 		t.Fatalf("baseline sync: %v", err)
@@ -556,8 +577,8 @@ func TestPreWriteEchoSuppressionDuringVaultWrite(t *testing.T) {
 	if err := eng.resolvePath(ctx, "echo.md"); err != nil {
 		t.Fatalf("resolvePath(echo.md): %v", err)
 	}
-	if flushed := eng.FlushDebounces(); flushed != 0 {
-		t.Fatalf("expected synchronous echo inside WriteText suppressed, got %d debounced edits", flushed)
+	if flushed := eng.FlushLocalChanges(); flushed != 0 {
+		t.Fatalf("expected synchronous echo inside WriteText suppressed, got %d dirty edits", flushed)
 	}
 	eng.Stop()
 }
@@ -571,6 +592,9 @@ func TestFIFORenameOrderingAndPauseGating(t *testing.T) {
 
 	if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", false); err != nil {
 		t.Fatalf("Start: %v", err)
+	}
+	if err := eng.ConfirmInitialSync(ctx, settings.ConfirmInitialSyncRequest{Policy: syncstate.InitialPolicyMerge}); err != nil {
+		t.Fatalf("ConfirmInitialSync: %v", err)
 	}
 	_ = eng.cache.PutFolders(ctx, []syncstate.FolderRecord{{
 		DriveFolderID: emptyFld.ID,
@@ -644,6 +668,9 @@ func TestConflictMarkersSurviveSubsequentResolvePathAndClearWhenResolved(t *test
 
 	if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", false); err != nil {
 		t.Fatalf("Start: %v", err)
+	}
+	if err := eng.ConfirmInitialSync(ctx, settings.ConfirmInitialSyncRequest{Policy: syncstate.InitialPolicyMerge}); err != nil {
+		t.Fatalf("ConfirmInitialSync: %v", err)
 	}
 	if err := eng.resolvePath(ctx, "Welcome.md"); err != nil {
 		t.Fatalf("baseline sync: %v", err)

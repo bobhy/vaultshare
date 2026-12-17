@@ -5,7 +5,15 @@
  * @packageDocumentation
  */
 
-import { MarkdownView, Notice, Plugin, TAbstractFile, TFile, TFolder } from 'obsidian';
+import {
+	MarkdownView,
+	Notice,
+	Plugin,
+	type TAbstractFile,
+	TFile,
+	TFolder,
+	type WorkspaceLeaf,
+} from 'obsidian';
 import { OAUTH_PROTOCOL_ACTION, OAuthFlow, isLegacyVaultShareEnabled } from './auth/oauth';
 import {
 	DEFAULT_SETTINGS,
@@ -19,6 +27,7 @@ import {
 } from './ui/conflict-marker-navigator';
 import { registerSyncTriggers, reportVisibility, takePreviousQuitLogs } from './sync-triggers';
 import { GlobalStatusIndicator, INITIAL_GLOBAL_STATUS } from './ui/global-status-bar';
+import { InitialSyncModal } from './ui/initial-sync-modal';
 import { LogView, VIEW_TYPE_LOG_VIEW } from './ui/log-view';
 import { OpenFileLocker, openFileLockExtension } from './ui/open-file-lock';
 import { OpenPathsTracker } from './ui/open-paths';
@@ -41,6 +50,8 @@ export default class VaultSharePlugin extends Plugin {
 	private dormant = false;
 	private engineStarted = false;
 	private openPaths: OpenPathsTracker | null = null;
+	private initialSyncModal: InitialSyncModal | null = null;
+	private readonly activatingViews = new Map<string, Promise<void>>();
 
 	/** Checks V1 mutual exclusion, loads settings, and defers Wasm init until layout ready. */
 	async onload(): Promise<void> {
@@ -52,6 +63,10 @@ export default class VaultSharePlugin extends Plugin {
 			);
 			return;
 		}
+
+		this.registerView(VIEW_TYPE_SYNC_STATUS, (leaf) => new SyncStatusView(leaf, this));
+		this.registerView(VIEW_TYPE_LOG_VIEW, (leaf) => new LogView(leaf, this));
+		this.registerView(VIEW_TYPE_RECONCILE, (leaf) => new ReconcileView(leaf, this));
 
 		await this.loadSettings();
 		const locker = new OpenFileLocker(this.app);
@@ -71,16 +86,15 @@ export default class VaultSharePlugin extends Plugin {
 			conflictHighlightExtension,
 		]);
 
-		this.registerView(VIEW_TYPE_SYNC_STATUS, (leaf) => new SyncStatusView(leaf, this));
-		this.registerView(VIEW_TYPE_LOG_VIEW, (leaf) => new LogView(leaf, this));
-		this.registerView(VIEW_TYPE_RECONCILE, (leaf) => new ReconcileView(leaf, this));
-
 		this.statusIndicator = new GlobalStatusIndicator(this, {
 			onOpenStatus: () => {
 				void this.openSyncStatusView();
 			},
 			onOpenSettings: () => {
 				this.openPluginSettings();
+			},
+			onOpenInitialSync: () => {
+				this.openInitialSyncModal();
 			},
 			onOpenReconcile: () => {
 				void this.openReconcileView();
@@ -118,6 +132,9 @@ export default class VaultSharePlugin extends Plugin {
 	onunload(): void {
 		this.engineStarted = false;
 		this.openPaths = null;
+		this.initialSyncModal?.close();
+		this.initialSyncModal = null;
+		this.activatingViews.clear();
 		this.wasmBridge?.unload();
 		this.wasmBridge = null;
 	}
@@ -184,6 +201,25 @@ export default class VaultSharePlugin extends Plugin {
 	/** Exposes the conflict marker navigator for editor and reconcile views. */
 	getMarkerNavigator(): ConflictMarkerNavigator {
 		return this.markerNavigator;
+	}
+
+	/** Opens the Initial Sync policy modal if active and not already open. */
+	openInitialSyncModal(): void {
+		if (!this.wasmBridge || this.dormant || this.initialSyncModal) {
+			return;
+		}
+		const modal = new InitialSyncModal(this.app, this.wasmBridge, {
+			onConfirmed: (status) => {
+				this.applyGlobalStatus(status);
+			},
+			onClosed: () => {
+				if (this.initialSyncModal === modal) {
+					this.initialSyncModal = null;
+				}
+			},
+		});
+		this.initialSyncModal = modal;
+		modal.open();
 	}
 
 	/** Opens or focuses the VaultShare sync status view. */
@@ -259,15 +295,53 @@ export default class VaultSharePlugin extends Plugin {
 		new Notice('VaultShare local sync state cleared.', 0);
 	}
 
-	private async activateView(viewType: string): Promise<void> {
-		const existing = this.app.workspace.getLeavesOfType(viewType);
-		if (existing.length > 0 && existing[0]) {
-			await this.app.workspace.revealLeaf(existing[0]);
-			return;
+	private findExistingLeaf(viewType: string): WorkspaceLeaf | null {
+		const loaded = this.app.workspace.getLeavesOfType(viewType);
+		if (loaded.length > 0 && loaded[0]) {
+			return loaded[0];
 		}
-		const leaf = this.app.workspace.getLeaf('tab');
-		await leaf.setViewState({ type: viewType, active: true });
-		await this.app.workspace.revealLeaf(leaf);
+		let found: WorkspaceLeaf | null = null;
+		this.app.workspace.iterateAllLeaves((leaf) => {
+			if (found) {
+				return;
+			}
+			const state = leaf.getViewState?.();
+			if (state?.type === viewType) {
+				found = leaf;
+			}
+		});
+		return found;
+	}
+
+	private async activateView(viewType: string): Promise<void> {
+		const inFlight = this.activatingViews.get(viewType);
+		if (inFlight) {
+			return inFlight;
+		}
+		const run = (async () => {
+			let target = this.findExistingLeaf(viewType);
+			if (target) {
+				const loadedType = target.view ? target.view.getViewType() : '';
+				if (loadedType !== viewType) {
+					if (target.isDeferred) {
+						await target.loadIfDeferred();
+					} else {
+						await target.setViewState({ type: viewType, active: true });
+					}
+				}
+			} else {
+				target = this.app.workspace.getLeaf('tab');
+				await target.setViewState({ type: viewType, active: true });
+			}
+			await this.app.workspace.revealLeaf(target);
+			this.app.workspace.setActiveLeaf(target, { focus: true });
+		})();
+		this.activatingViews.set(viewType, run);
+		try {
+			await run;
+		} finally {
+			this.activatingViews.delete(viewType);
+		}
 	}
 
 	private registerCommands(): void {
@@ -334,6 +408,13 @@ export default class VaultSharePlugin extends Plugin {
 			name: 'Flush pending sync',
 			callback: () => {
 				void this.flushPendingSync();
+			},
+		});
+		this.addCommand({
+			id: 'reset-sync-history',
+			name: 'Reset sync history and run initial sync',
+			callback: () => {
+				void this.clearAllState();
 			},
 		});
 	}
@@ -426,8 +507,15 @@ export default class VaultSharePlugin extends Plugin {
 	}
 
 	private applyGlobalStatus(ev: GlobalStatusEvent): void {
+		const prev = this.currentStatus;
 		this.currentStatus = ev;
 		this.statusIndicator?.update(ev);
+		if (!prev.awaitingInitialSync && ev.awaitingInitialSync) {
+			this.openInitialSyncModal();
+		} else if (!ev.awaitingInitialSync && this.initialSyncModal) {
+			this.initialSyncModal.close();
+			this.initialSyncModal = null;
+		}
 	}
 
 	private async handleOAuthCallback(params: Record<string, string | undefined>): Promise<void> {

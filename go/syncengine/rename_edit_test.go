@@ -28,7 +28,7 @@ func TestEditThenRenameUploadsTheEdit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx := context.Background()
-				cfg := settings.DefaultSettings()
+				cfg := multiModeSettings(30_000)
 				cfg.FullScanIntervalMin = 24 * 60 // no periodic Full Scan to find the edit instead
 				eng, drive, vault, _ := virtualEngine(t, cfg, nil)
 				localEdit(t, eng, vault, "n.md", "v1", "create")
@@ -85,7 +85,7 @@ func TestRenameWithoutEditCostsNoLookups(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx := context.Background()
-				cfg := settings.DefaultSettings()
+				cfg := multiModeSettings(30_000)
 				cfg.FullScanIntervalMin = 24 * 60
 				eng, drive, vault, _ := virtualEngine(t, cfg, nil)
 				for _, p := range tc.files {
