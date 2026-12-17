@@ -105,8 +105,8 @@ export default class VaultSharePlugin extends Plugin {
 		});
 
 		this.registerEvent(
-			this.wasmBridge.on('globalStatus', (payload: unknown) => {
-				this.applyGlobalStatus(payload as GlobalStatusEvent);
+			this.wasmBridge.on('globalStatus', (payload) => {
+				this.applyGlobalStatus(payload);
 			}),
 		);
 

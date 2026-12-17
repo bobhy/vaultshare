@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path"
 	"strings"
 	"sync"
@@ -88,7 +89,7 @@ func (jsVaultPort) ReadBytes(ctx context.Context, relPath string) ([]byte, synce
 	}
 	tf := h.vault.Call("getFileByPath", relPath)
 	if tf.IsNull() || tf.IsUndefined() {
-		return nil, syncengine.LocalStat{}, fmt.Errorf("vault file not found: %s", relPath)
+		return nil, syncengine.LocalStat{}, fmt.Errorf("vault file not found: %s: %w", relPath, os.ErrNotExist)
 	}
 
 	abVal, err := awaitPromise(ctx, h.vault.Call("readBinary", tf))
@@ -132,7 +133,7 @@ func (jsVaultPort) WriteText(ctx context.Context, relPath string, text string) (
 			return syncengine.LocalStat{}, err
 		}
 	}
-	return statFromTFile(tf, relPath, int64(len(text))), nil
+	return refreshLocalStat(ctx, h, tf, relPath, int64(len(text))), nil
 }
 
 func (jsVaultPort) WriteBytes(ctx context.Context, relPath string, data []byte) (syncengine.LocalStat, error) {
@@ -160,7 +161,7 @@ func (jsVaultPort) WriteBytes(ctx context.Context, relPath string, data []byte) 
 			return syncengine.LocalStat{}, err
 		}
 	}
-	return statFromTFile(tf, relPath, int64(len(data))), nil
+	return refreshLocalStat(ctx, h, tf, relPath, int64(len(data))), nil
 }
 
 func (jsVaultPort) Rename(ctx context.Context, oldPath, newPath string) error {
@@ -170,7 +171,7 @@ func (jsVaultPort) Rename(ctx context.Context, oldPath, newPath string) error {
 	}
 	af := h.vault.Call("getAbstractFileByPath", oldPath)
 	if af.IsNull() || af.IsUndefined() {
-		return fmt.Errorf("vault file not found for rename: %s", oldPath)
+		return fmt.Errorf("vault file not found for rename: %s: %w", oldPath, os.ErrNotExist)
 	}
 	if err := ensureLocalParentDirs(ctx, h, newPath); err != nil {
 		return err
@@ -184,11 +185,14 @@ func (jsVaultPort) Trash(ctx context.Context, relPath string) error {
 	if err != nil {
 		return err
 	}
+	if h.fileManager.IsNull() || h.fileManager.IsUndefined() {
+		return errors.New("obsidian fileManager is unavailable")
+	}
 	af := h.vault.Call("getAbstractFileByPath", relPath)
 	if af.IsNull() || af.IsUndefined() {
 		return nil
 	}
-	_, err = awaitPromise(ctx, h.vault.Call("trash", af, false))
+	_, err = awaitPromise(ctx, h.fileManager.Call("trashFile", af))
 	return err
 }
 
@@ -246,16 +250,28 @@ func (jsVaultPort) WithOpenFileLock(ctx context.Context, relPath string, fn func
 	}
 	var cb js.Func
 	var releaseOnce sync.Once
-	cb = js.FuncOf(func(_ js.Value, _ []js.Value) any {
+	release := func() {
 		releaseOnce.Do(func() { cb.Release() })
+	}
+	defer release()
+
+	cb = js.FuncOf(func(_ js.Value, _ []js.Value) any {
 		return newJSPromise(func() (any, error) {
 			return nil, fn(ctx)
 		})
 	})
-	promise := h.host.Call("withOpenFileLock", relPath, cb)
-	_, awaitErr := awaitPromise(ctx, promise)
-	releaseOnce.Do(func() { cb.Release() })
-	return awaitErr
+	promise, callErr := callJSSafe(func() js.Value {
+		return h.host.Call("withOpenFileLock", relPath, cb)
+	})
+	if callErr != nil {
+		return callErr
+	}
+	// Wait until the host lock promise settles so cb stays live through invocation
+	// and fn always finishes before WithOpenFileLock returns or unlocks.
+	if _, awaitErr := awaitPromise(context.Background(), promise); awaitErr != nil {
+		return awaitErr
+	}
+	return ctx.Err()
 }
 
 func ensureLocalParentDirs(ctx context.Context, h *hostHandles, relPath string) error {
@@ -285,6 +301,23 @@ func ensureLocalParentDirs(ctx context.Context, h *hostHandles, relPath string) 
 		}
 	}
 	return nil
+}
+
+func refreshLocalStat(ctx context.Context, h *hostHandles, tf js.Value, relPath string, fallbackSize int64) syncengine.LocalStat {
+	st := statFromTFile(tf, relPath, fallbackSize)
+	adapter := h.vault.Get("adapter")
+	if adapter.IsNull() || adapter.IsUndefined() {
+		return st
+	}
+	stVal, err := awaitPromise(ctx, adapter.Call("stat", relPath))
+	if err != nil || stVal.IsNull() || stVal.IsUndefined() {
+		return st
+	}
+	return syncengine.LocalStat{
+		Path:    relPath,
+		Size:    int64(stVal.Get("size").Float()),
+		MTimeMs: int64(stVal.Get("mtime").Float()),
+	}
 }
 
 func statFromTFile(tf js.Value, relPath string, fallbackSize int64) syncengine.LocalStat {

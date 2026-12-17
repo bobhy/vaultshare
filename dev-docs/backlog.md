@@ -2,44 +2,15 @@
 
 Single living list of open bugs, deferred improvements, and documentation tasks. Completed items are removed as they ship; historical context for closed work lives in `archived/review-remediation-plan.md`, `archived/multi-client-rewrite-plan.md`, and `archived/independent-review.md`.
 
-> **Dependencies & ordering notes:**
-> - **B3.2** (per-vault ID) must land before **B4.6** removes `refreshTokenSecretKey` in TypeScript.
-> - **B3.4** (`fileManager.trashFile`) must land to make `README.md`'s deletion behavior accurate.
-
 ---
 
-## 1. Wasm Bridge, IndexedDB & Vault Port
+## 1. Wasm Bridge & IndexedDB
 
-- [ ] **B3.1 (`C8`) Fix `awaitPromise` primitive rejection panic (`go/cmd/plugin/jsutil.go`):**
-  - Check `args[0].Type() == js.TypeObject || args[0].Type() == js.TypeFunction` before calling `.Get("message")`, stringify primitive/object fallbacks via `js.Global().Get("String").Invoke(args[0])`, and guard `promise` thenability.
-
-- [ ] **B3.2 (`C9`, `H14`, `M8`, `IR-H6`) Fix IndexedDB cancellation, `tx.Await`, `onclose` recovery, `tx.Abort`, and per-vault storage identity (`go/cmd/plugin/idb_store.go`, `jsutil.go`, `secret_store.go`):**
-  - Check `ctx.Err()` after `req.Await(ctx)` in `openDBOnce`; in `LoadAll`, await `tx.Await(ctx)` after queuing the three `GetAll()` calls and read `.Result()`.
-  - Add `tx.Abort()` on mid-transaction errors in `MigrateFilePath`, `PutFolders`, `ResetSyncScope`, and `ClearAll`.
-  - Handle unexpected IDB connection closure (`onclose` / `InvalidStateError`) by clearing `s.db` so `openDB` reconnects (critical on iOS mobile backgrounding); guard `window.indexedDB` before `idb.Global()`.
-  - Replace `slugifyVaultName` (`jsutil.go`, `idb_store.go`, `secret_store.go`): generate a random per-vault ID once and persist it with `app.saveLocalStorage` (vault-scoped, since Obsidian 1.8.7), using it for `vaultshare-<id>` and the refresh-token secret key. Migrate once: if a slug-named DB exists and its `syncRoot.RootFolderName` matches this vault, copy its rows into the new DB, delete the old DB, and move the secret to the new key. Remove `SetVaultName` re-keying and update `dev-docs/db-design.md`.
-  - Return an error in `jsSecretPort.SaveRefreshToken` if `secretStorage` is unavailable, and guard `setSecret` calls against JS throws.
-
-- [ ] **B3.3 (`C10`) Fix `syncService.handleStart` premature publication, error rollback, and `shutdown()` race (`go/cmd/plugin/service.go`, `go/syncengine/engine.go`):**
-  - Single-flight `handleStart` and keep `s.engine` unpublished until `eng.Start(...)` succeeds; close `store` and clear state if `Start` fails or `shutdown` occurred during startup; check `ctx.Err()` in `Engine.Start` before launching epoch loops.
-
-- [ ] **B3.4 (`H10`, `H11`, `H12`, `H15`, `M1`) Fix `jsVaultPort` trash API, `WithOpenFileLock` callback lifetime, post-write stat, and HTTP transport (`go/cmd/plugin/vault_port.go`, `roundtripper.go`, `service.go`):** *(Note: flat `.trash` lookup with collision suffixes and size match in `ExistsInTrash` shipped in `2.0.1`.)*
-  - Use `h.fileManager.Call("trashFile", af)` in `jsVaultPort.Trash` so engine-made deletes follow the user's **Deleted files** preference (makes `README.md`'s deletion section true; update `dev-docs/sync-engine-design.md` and `dev-docs/functional spec.md` where they assume `.trash`).
-  - In `WithOpenFileLock`, do not release `cb` on `ctx.Done()` before JS invokes/settles it, and wait for `fn` if already running.
-  - Refresh file stat after `vault.modify` / `modifyBinary` via `adapter.stat(relPath)` if needed, exclude hidden dotfiles not indexed by Obsidian's `Vault` API, and wrap missing-file errors with `os.ErrNotExist`.
-  - Configure a request timeout and `CheckRedirect: http.ErrUseLastResponse` on Drive `http.Client`, set `contentType` and empty-PUT `Content-Length: 0` in `roundtripper.go`, and check `ctx.Err()` before firing `requestUrl`.
-
-- [ ] **B3.5 (`H13`, `M15`, `IR-L5`) Harden `GoWasmBridge` lifecycle and expand `src/wasm/bridge.test.ts` (`src/wasm/bridge.ts`, `validators.ts`, `bridge.test.ts`):**
-  - Wrap `emitEvent` in `try/catch` so JS listener errors never panic Go Wasm.
-  - Handle `unload()` during in-flight `init()`, reset `readyPromise` and notify on unexpected `go.run()` exit, normalize `candidates: null` in `validators.ts`, use generated request types in `bridge.ts`, and add unit tests for `GoWasmBridge` lifecycle and RPC methods.
-  - Give `GoWasmBridge.on()` typed overloads per event kind so callers drop unvalidated casts (`src/main.ts`, `src/ui/log-view.ts`, `src/settings.ts`).
-
-- [ ] **B3.6 (`IR-M6`) Shrink `main.js` (`esbuild.config.mjs`, `src/wasm/bridge.ts`, `package.json`):**
-  - Embed `build/plugin.wasm` gzipped and inflate at load with `DecompressionStream('gzip')`, failing with a clear message if the API is missing. Record `main.js` size and cold-start time before and after.
+- [ ] **B3.6 (`IR-M6`) Further shrink `main.js` (optional `net/http` removal spike):** *(Note: gzipped Wasm bundling via `plugin.wasm.gz` + `DecompressionStream('gzip')` shipped, cutting `main.js` from 19,311,034 bytes to 5,008,788 bytes / 4.8 MiB, a 74% reduction.)*
   - Separate spike: measure how much dropping `net/http` (`crypto/tls`, `crypto/x509`, HTTP/2) saves if `gdrive` speaks `HTTPRequest` / `DoFunc` directly, then decide whether to do it.
 
 - [ ] **B3.7 (`IR-L4`) Real IndexedDB schema migrations (`go/cmd/plugin/idb_store.go`):**
-  - Replace the destructive `openDBOnce` upgrade callback (which drops every store on a schema bump) with lossless per-version upgrade steps before 1.0, sharing row-copy code with the B3.2 migration. Update `dev-docs/db-design.md`.
+  - Replace the destructive `openDBOnce` upgrade callback (which drops every store on a schema bump) with lossless per-version upgrade steps before 1.0, sharing row-copy code for versioned migrations. Update `dev-docs/db-design.md`.
 
 ---
 
@@ -65,9 +36,6 @@ Single living list of open bugs, deferred improvements, and documentation tasks.
 - [ ] **B4.5 (`H16`, `M9`, `IR-M5`) Upgrade OAuth flow and Cloudflare Worker relay (`src/auth/oauth.ts`, `~/src/obsidian/vault-share`):**
   - Update the Cloudflare Worker in `~/src/obsidian/vault-share` to support V2 ephemeral ECDH P-256 + AES-GCM encrypted refresh-token handoff when `state` includes `pub`, preserving plaintext redirect for V1 clients (needs explicit go-ahead before deploying).
   - Persist pending OAuth state/private key in `sessionStorage` / `localStorage` with a TTL so mobile WebView eviction during browser consent does not break login, and surface `params.error` / `error_description` clearly.
-
-- [ ] **B4.6 (`IR-L8`) Remove the dead TS secret-key helper (`src/auth/oauth.ts`):** *(Depends on B3.2; routine Notice auto-dismissal shipped in `2.1.0`.)*
-  - Delete `refreshTokenSecretKey` (`src/auth/oauth.ts`, used only by tests) and its tests once Go owns the per-vault storage key via B3.2.
 
 - [ ] **Toolbar Full Scan in-progress indicator (rewrite backlog, 2026-12-02):**
   - Show in the status indicator when a Full Scan cycle is in progress (has not returned to where this session started); report it from Go (e.g., as a field of `GlobalStatusEvent`).

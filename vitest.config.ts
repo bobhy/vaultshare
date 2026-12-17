@@ -1,5 +1,6 @@
 import { defineConfig } from 'vitest/config';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 
 export default defineConfig({
 	plugins: [
@@ -7,12 +8,19 @@ export default defineConfig({
 			name: 'mock-wasm-binary',
 			enforce: 'pre',
 			resolveId(id) {
+				if (id.endsWith('.wasm.gz')) {
+					return '\0virtual:mock-plugin-wasm-gz';
+				}
 				if (id.endsWith('.wasm')) {
 					return '\0virtual:mock-plugin-wasm';
 				}
 				return null;
 			},
 			load(id) {
+				if (id === '\0virtual:mock-plugin-wasm-gz') {
+					const gz = gzipSync(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+					return `export default new Uint8Array([${Array.from(gz).join(',')}]);`;
+				}
 				if (id === '\0virtual:mock-plugin-wasm') {
 					return 'export default new Uint8Array([0, 97, 115, 109]);';
 				}

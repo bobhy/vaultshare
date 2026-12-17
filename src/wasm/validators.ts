@@ -245,7 +245,8 @@ export function parseConflictItems(value: unknown): ConflictItem[] {
 	}
 	return value.map((item) => {
 		const rec = asRecord(item, 'ConflictItem');
-		if (!Array.isArray(rec.candidates)) {
+		const rawCandidates = rec.candidates === null || rec.candidates === undefined ? [] : rec.candidates;
+		if (!Array.isArray(rawCandidates)) {
 			throw new Error('Expected array ConflictItem.candidates');
 		}
 		return {
@@ -253,7 +254,7 @@ export function parseConflictItems(value: unknown): ConflictItem[] {
 			kind: expectString(rec, 'kind', 'ConflictItem'),
 			summary: expectString(rec, 'summary', 'ConflictItem'),
 			detectedAtMs: expectNumber(rec, 'detectedAtMs', 'ConflictItem'),
-			candidates: rec.candidates.map((c) => parseConflictCandidate(c)),
+			candidates: rawCandidates.map((c) => parseConflictCandidate(c)),
 			mergeable: expectBool(rec, 'mergeable', 'ConflictItem'),
 		};
 	});

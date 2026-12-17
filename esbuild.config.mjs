@@ -36,6 +36,7 @@ const context = await esbuild.context({
 	target: 'es2021',
 	loader: {
 		'.wasm': 'binary',
+		'.gz': 'binary',
 	},
 	logLevel: 'info',
 	sourcemap: prod ? false : 'inline',

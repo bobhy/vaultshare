@@ -233,6 +233,7 @@ func (e *Engine) evaluatePendingInitialSync(ctx context.Context) {
 
 	if session.ForcePrompt {
 		e.setInitialHolds(false, true)
+		e.metrics.CancelCatchUp()
 		if e.loopsActive() {
 			e.startDriveProbe(desiredRoot)
 		} else if st, err := e.probeDriveStatus(ctx, desiredRoot); err == nil {
@@ -257,6 +258,7 @@ func (e *Engine) evaluatePendingInitialSync(ctx context.Context) {
 	if localPop && !driveEmpty {
 		e.log(settings.LogInfo, "New sync session detected with both local and Drive files; awaiting user choice", desiredRoot)
 		e.setInitialHolds(false, true)
+		e.metrics.CancelCatchUp()
 		return
 	}
 
@@ -277,6 +279,9 @@ func (e *Engine) evaluatePendingInitialSync(ctx context.Context) {
 		}
 		e.setInitialHolds(false, false)
 		call(e, func(r chan ack) any { return msgInitialSessionDone{reply: r} })
+		if e.metrics.CatchUp().Running {
+			e.metrics.FinishCatchUp(e.now())
+		}
 		e.log(settings.LogInfo, "New sync session initialized (both local and Drive empty)", desiredRoot)
 		return
 	}
@@ -291,6 +296,9 @@ func (e *Engine) evaluatePendingInitialSync(ctx context.Context) {
 	}
 	e.setInitialHolds(false, false)
 	if e.loopsActive() {
+		if !e.metrics.CatchUp().Running {
+			e.metrics.StartCatchUp(e.now())
+		}
 		call(e, func(r chan ack) any { return msgCloseGate{reply: r} })
 		e.RequestFullScan()
 	}
@@ -347,6 +355,7 @@ func (e *Engine) ConfirmInitialSync(ctx context.Context, req settings.ConfirmIni
 			e.setInitialHolds(false, false)
 			call(e, func(r chan ack) any { return msgInitialSessionDone{reply: r} })
 			if e.loopsActive() {
+				e.metrics.StartCatchUp(e.now())
 				call(e, func(r chan ack) any { return msgCloseGate{reply: r} })
 			}
 			e.emitGlobalStatusIfChanged()
@@ -372,6 +381,7 @@ func (e *Engine) ConfirmInitialSync(ctx context.Context, req settings.ConfirmIni
 	call(e, func(r chan ack) any { return msgClearPostStartLocal{reply: r} })
 	e.setInitialHolds(false, false)
 	if e.loopsActive() {
+		e.metrics.StartCatchUp(e.now())
 		call(e, func(r chan ack) any { return msgCloseGate{reply: r} })
 		e.RequestFullScan()
 	}

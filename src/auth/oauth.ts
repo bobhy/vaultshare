@@ -56,15 +56,6 @@ export async function isLegacyVaultShareEnabled(app: App): Promise<boolean> {
 }
 
 /**
- * Computes the vault-scoped `SecretStorage` key used by VaultShare V2 so its
- * refresh token stays isolated from legacy `vault-share` and other vaults.
- */
-export function refreshTokenSecretKey(vaultName: string): string {
-	const safe = vaultName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'default';
-	return `vaultshare-${safe}-refresh-token`;
-}
-
-/**
  * Coordinates the interactive OAuth 2.0 browser login flow and CSRF `state`
  * validation for `obsidian://vault-share-auth` callbacks.
  */

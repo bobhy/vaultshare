@@ -388,8 +388,8 @@ export class VaultShareSettingTab extends PluginSettingTab {
 							if (this.statusRef) {
 								bridge.offref(this.statusRef);
 							}
-							const ref = bridge.on('globalStatus', (payload: unknown) => {
-								syncAuthUI(payload as GlobalStatusEvent);
+							const ref = bridge.on('globalStatus', (payload) => {
+								syncAuthUI(payload);
 							});
 							this.statusRef = ref;
 							return () => {

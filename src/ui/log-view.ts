@@ -7,7 +7,7 @@
 
 import { ButtonComponent, DropdownComponent, ItemView, Notice, type WorkspaceLeaf } from 'obsidian';
 import type VaultSharePlugin from '../main';
-import type { GlobalStatusEvent, LogEntry } from '../settings.generated';
+import type { LogEntry } from '../settings.generated';
 
 /** Unique Obsidian view type identifier for the VaultShare sync log panel. */
 export const VIEW_TYPE_LOG_VIEW = 'vaultshare-log-view';
@@ -148,8 +148,7 @@ export class LogView extends ItemView {
 		}
 
 		this.registerEvent(
-			bridge.on('logEntry', (payload: unknown) => {
-				const entry = payload as LogEntry;
+			bridge.on('logEntry', (entry) => {
 				this.entries.push(entry);
 				if (this.entries.length > 500) {
 					this.entries = this.entries.slice(this.entries.length - 500);
@@ -158,8 +157,7 @@ export class LogView extends ItemView {
 			}),
 		);
 		this.registerEvent(
-			bridge.on('globalStatus', (payload: unknown) => {
-				const ev = payload as GlobalStatusEvent;
+			bridge.on('globalStatus', (ev) => {
 				this.paused = ev.paused;
 				this.pauseBtn?.setButtonText(this.paused ? 'Resume' : 'Pause');
 				if (!this.streamConnected) {

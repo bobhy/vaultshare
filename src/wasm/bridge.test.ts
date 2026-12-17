@@ -6,12 +6,11 @@
  */
 
 import type { App } from 'obsidian';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { getRecordedNotices, resetRecordedNotices } from '../test-helpers';
 import type { WasmBridgeApi, WasmWindowGlobals } from './types';
 
 vi.mock('../../build/wasm_exec.js', () => ({}));
-vi.mock('../../build/plugin.wasm', () => ({ default: new Uint8Array([0, 97, 115, 109]) }));
 
 import { GoWasmBridge } from './bridge';
 
@@ -19,7 +18,29 @@ describe('GoWasmBridge', () => {
 	let fakeWindow: Partial<WasmWindowGlobals> & { setTimeout: typeof setTimeout };
 	let invokeMock: ReturnType<typeof vi.fn<(method: string, payloadJson: string) => Promise<string>>>;
 	let shutdownMock: ReturnType<typeof vi.fn<() => void>>;
-	let instantiateSpy: ReturnType<typeof vi.spyOn>;
+	let resolveRun!: () => void;
+	let rejectRun!: (err: unknown) => void;
+	let instantiateSpy: MockInstance<typeof WebAssembly.instantiate>;
+
+	function makeGoClass(): WasmWindowGlobals['Go'] {
+		return class {
+			importObject: WebAssembly.Imports = {};
+			run(): Promise<void> {
+				const exitPromise = new Promise<void>((resolve, reject) => {
+					resolveRun = resolve;
+					rejectRun = reject;
+				});
+				fakeWindow.__vaultshare = {
+					invoke: invokeMock,
+					shutdown: () => {
+						shutdownMock();
+						resolveRun();
+					},
+				} satisfies WasmBridgeApi;
+				return exitPromise;
+			}
+		};
+	}
 
 	beforeEach(() => {
 		resetRecordedNotices();
@@ -28,16 +49,7 @@ describe('GoWasmBridge', () => {
 
 		fakeWindow = {
 			setTimeout,
-			Go: class {
-				importObject: WebAssembly.Imports = {};
-				run(): Promise<void> {
-					fakeWindow.__vaultshare = {
-						invoke: invokeMock,
-						shutdown: shutdownMock,
-					} satisfies WasmBridgeApi;
-					return Promise.resolve();
-				}
-			},
+			Go: makeGoClass(),
 		};
 		vi.stubGlobal('window', fakeWindow);
 		instantiateSpy = vi.spyOn(WebAssembly, 'instantiate').mockImplementation(
@@ -82,13 +94,7 @@ describe('GoWasmBridge', () => {
 		await expect(bridge.pause()).rejects.toThrow(/Go wasm_exec\.js runtime is not loaded/);
 
 		// Restore Go runtime and verify retry succeeds.
-		fakeWindow.Go = class {
-			importObject: WebAssembly.Imports = {};
-			run(): Promise<void> {
-				fakeWindow.__vaultshare = { invoke: invokeMock, shutdown: shutdownMock };
-				return Promise.resolve();
-			}
-		};
+		fakeWindow.Go = makeGoClass();
 		const statusPayload = {
 			paused: true,
 			needsLogin: false,
@@ -201,5 +207,94 @@ describe('GoWasmBridge', () => {
 			'resolveInitialDeleteGuard',
 			JSON.stringify({ confirmDelete: true }),
 		);
+	});
+
+	it('catches listener, parser, and Notice throws in emitEvent without escaping to Go', async () => {
+		invokeMock.mockResolvedValue(JSON.stringify({}));
+		const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const bridge = new GoWasmBridge({} as App);
+		bridge.on('globalStatus', () => {
+			throw new Error('listener boom');
+		});
+
+		await bridge.setVisible(true);
+		const ev = {
+			paused: false,
+			needsLogin: false,
+			awaitingInitialSync: false,
+			conflictsTotal: 0,
+			pendingWork: 0,
+			catchingUp: false,
+		};
+		expect(() => fakeWindow.__vaultshareHost?.emitEvent('globalStatus', JSON.stringify(ev))).not.toThrow();
+		expect(() => fakeWindow.__vaultshareHost?.emitEvent('globalStatus', '{bad json')).not.toThrow();
+		expect(() => fakeWindow.__vaultshareHost?.emitEvent('globalStatus', JSON.stringify({}))).not.toThrow();
+		expect(errSpy).toHaveBeenCalledTimes(2);
+	});
+
+	it('aborts in-flight init when unload() is called during instantiate', async () => {
+		let releaseInstantiate!: (val: WebAssembly.Instance) => void;
+		let markEntered!: () => void;
+		const instantiateEntered = new Promise<void>((resolve) => {
+			markEntered = resolve;
+		});
+		instantiateSpy.mockImplementation(
+			() =>
+				new Promise<WebAssembly.Instance>((resolve) => {
+					releaseInstantiate = resolve;
+					markEntered();
+				}),
+		);
+
+		const bridge = new GoWasmBridge({} as App);
+		const startPromise = bridge.pause();
+		await instantiateEntered;
+		bridge.unload();
+		expect(fakeWindow.__vaultshareHost).toBeUndefined();
+
+		releaseInstantiate({ module: {}, instance: {} } as unknown as WebAssembly.Instance);
+		await expect(startPromise).rejects.toThrow(/unloaded during initialization/);
+		expect(fakeWindow.__vaultshareHost).toBeUndefined();
+	});
+
+	it('resets readyPromise and notifies when go.run() exits unexpectedly, allowing re-init', async () => {
+		const statusPayload = {
+			paused: false,
+			needsLogin: false,
+			awaitingInitialSync: false,
+			conflictsTotal: 0,
+			pendingWork: 0,
+			catchingUp: false,
+		};
+		invokeMock.mockResolvedValue(JSON.stringify(statusPayload));
+		const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+		const bridge = new GoWasmBridge({} as App);
+		await bridge.pause();
+		expect(instantiateSpy).toHaveBeenCalledTimes(1);
+
+		rejectRun(new Error('wasm crashed'));
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(errSpy).toHaveBeenCalled();
+		expect(getRecordedNotices()).toEqual([
+			{
+				message: 'VaultShare sync engine stopped unexpectedly. Reload the plugin to restart.',
+				duration: 0,
+			},
+		]);
+		expect(fakeWindow.__vaultshareHost).toBeUndefined();
+
+		// Calling an RPC again re-initializes cleanly.
+		await bridge.pause();
+		expect(instantiateSpy).toHaveBeenCalledTimes(2);
+	});
+
+	it('fails with a clear error when DecompressionStream is unavailable', async () => {
+		vi.stubGlobal('DecompressionStream', undefined);
+		const bridge = new GoWasmBridge({} as App);
+		await expect(bridge.pause()).rejects.toThrow(/DecompressionStream API is unavailable/);
+		expect(instantiateSpy).not.toHaveBeenCalled();
 	});
 });

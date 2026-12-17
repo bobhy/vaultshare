@@ -5,7 +5,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"syscall/js"
 
@@ -34,30 +36,57 @@ type idbStore struct {
 	objCtor js.Value
 }
 
-func newIDBStore(vaultName string) *idbStore {
+func newIDBStore(vaultID string) *idbStore {
 	return &idbStore{
-		dbName:  dbNameForVault(vaultName),
+		dbName:  dbNameForVaultID(vaultID),
 		jsonVal: js.Global().Get("JSON"),
 		objCtor: js.Global().Get("Object"),
 	}
 }
 
-func dbNameForVault(vaultName string) string {
-	return "vaultshare-" + slugifyVaultName(vaultName)
+func dbNameForVaultID(vaultID string) string {
+	return "vaultshare-" + vaultID
 }
 
-func (s *idbStore) SetVaultName(vaultName string) {
-	next := dbNameForVault(vaultName)
+func (s *idbStore) invalidateDB(bad *idb.Database) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.dbName == next {
-		return
-	}
-	if s.db != nil {
-		_ = s.db.Close()
+	if s.db == bad {
 		s.db = nil
 	}
-	s.dbName = next
+	s.mu.Unlock()
+	if bad != nil {
+		_ = bad.Close()
+	}
+}
+
+func isClosedDBError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, idb.NewDOMException("InvalidStateError")) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "invalidstateerror") || strings.Contains(msg, "connection is closing")
+}
+
+// withDB runs fn against the cached IDB connection and reconnects once if the
+// browser evicted or closed the underlying IndexedDB handle (e.g. iOS WebView).
+func (s *idbStore) withDB(ctx context.Context, fn func(*idb.Database) error) error {
+	db, err := s.openDB(ctx)
+	if err != nil {
+		return err
+	}
+	err = fn(db)
+	if err == nil || ctx.Err() != nil || !isClosedDBError(err) {
+		return err
+	}
+	s.invalidateDB(db)
+	db, err = s.openDB(ctx)
+	if err != nil {
+		return err
+	}
+	return fn(db)
 }
 
 func (s *idbStore) Close() error {
@@ -118,9 +147,13 @@ func (s *idbStore) openDB(ctx context.Context) (*idb.Database, error) {
 }
 
 func (s *idbStore) openDBOnce(ctx context.Context, dbName string) (*idb.Database, error) {
-	factory := idb.Global()
-	if factory == nil {
-		return nil, fmt.Errorf("window.indexedDB is unavailable")
+	rawIDB := js.Global().Get("indexedDB")
+	if rawIDB.IsUndefined() || rawIDB.IsNull() {
+		return nil, errors.New("window.indexedDB is unavailable")
+	}
+	factory, err := idb.WrapFactory(rawIDB)
+	if err != nil || factory == nil {
+		return nil, fmt.Errorf("window.indexedDB is unavailable: %w", err)
 	}
 
 	req, err := factory.Open(ctx, dbName, idbSchemaVersion, func(db *idb.Database, _ uint, _ uint) error {
@@ -172,7 +205,14 @@ func (s *idbStore) openDBOnce(ctx context.Context, dbName string) (*idb.Database
 	}
 	db, err := req.Await(ctx)
 	if err != nil {
+		if db != nil {
+			_ = db.Close()
+		}
 		return nil, fmt.Errorf("await IndexedDB %q open: %w", dbName, err)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		_ = db.Close()
+		return nil, ctxErr
 	}
 	return db, nil
 }
@@ -191,161 +231,172 @@ type metaRow struct {
 }
 
 func (s *idbStore) LoadAll(ctx context.Context) (*syncstate.Snapshot, error) {
-	db, err := s.openDB(ctx)
-	if err != nil {
-		return nil, err
-	}
-	tx, err := db.Transaction(idb.TransactionReadOnly, storeFiles, storeFolders, storeMeta)
-	if err != nil {
-		return nil, err
-	}
-
-	filesOS, err := tx.ObjectStore(storeFiles)
-	if err != nil {
-		return nil, err
-	}
-	foldersOS, err := tx.ObjectStore(storeFolders)
-	if err != nil {
-		return nil, err
-	}
-	metaOS, err := tx.ObjectStore(storeMeta)
-	if err != nil {
-		return nil, err
-	}
-
-	// Queue all three GetAll requests synchronously in the same IDB transaction.
-	filesReq, err := filesOS.GetAll()
-	if err != nil {
-		return nil, err
-	}
-	foldersReq, err := foldersOS.GetAll()
-	if err != nil {
-		return nil, err
-	}
-	metaReq, err := metaOS.GetAll()
-	if err != nil {
-		return nil, err
-	}
-
-	filesVal, err := filesReq.Request.Await(ctx)
-	if err != nil {
-		return nil, err
-	}
-	foldersVal, err := foldersReq.Request.Await(ctx)
-	if err != nil {
-		return nil, err
-	}
-	metaVal, err := metaReq.Request.Await(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	snap := &syncstate.Snapshot{
-		Meta: make(map[string]json.RawMessage),
-	}
-	if !filesVal.IsUndefined() && !filesVal.IsNull() && filesVal.Length() > 0 {
-		raw := s.jsonVal.Call("stringify", filesVal).String()
-		if err := json.Unmarshal([]byte(raw), &snap.Files); err != nil {
-			return nil, fmt.Errorf("decode files from IndexedDB: %w", err)
+	var snap *syncstate.Snapshot
+	err := s.withDB(ctx, func(db *idb.Database) error {
+		tx, err := db.Transaction(idb.TransactionReadOnly, storeFiles, storeFolders, storeMeta)
+		if err != nil {
+			return err
 		}
-	}
-	if !foldersVal.IsUndefined() && !foldersVal.IsNull() && foldersVal.Length() > 0 {
-		raw := s.jsonVal.Call("stringify", foldersVal).String()
-		if err := json.Unmarshal([]byte(raw), &snap.Folders); err != nil {
-			return nil, fmt.Errorf("decode folders from IndexedDB: %w", err)
+
+		filesOS, err := tx.ObjectStore(storeFiles)
+		if err != nil {
+			_ = tx.Abort()
+			return err
 		}
-	}
-	if !metaVal.IsUndefined() && !metaVal.IsNull() && metaVal.Length() > 0 {
-		raw := s.jsonVal.Call("stringify", metaVal).String()
-		var rows []metaRow
-		if err := json.Unmarshal([]byte(raw), &rows); err != nil {
-			return nil, fmt.Errorf("decode meta from IndexedDB: %w", err)
+		foldersOS, err := tx.ObjectStore(storeFolders)
+		if err != nil {
+			_ = tx.Abort()
+			return err
 		}
-		for _, r := range rows {
-			snap.Meta[r.Key] = r.Value
+		metaOS, err := tx.ObjectStore(storeMeta)
+		if err != nil {
+			_ = tx.Abort()
+			return err
 		}
+
+		// Queue all three GetAll requests synchronously, then await transaction completion.
+		filesReq, err := filesOS.GetAll()
+		if err != nil {
+			_ = tx.Abort()
+			return err
+		}
+		foldersReq, err := foldersOS.GetAll()
+		if err != nil {
+			_ = tx.Abort()
+			return err
+		}
+		metaReq, err := metaOS.GetAll()
+		if err != nil {
+			_ = tx.Abort()
+			return err
+		}
+
+		if err := tx.Await(ctx); err != nil {
+			return err
+		}
+
+		filesVal, err := filesReq.Request.Result()
+		if err != nil {
+			return err
+		}
+		foldersVal, err := foldersReq.Request.Result()
+		if err != nil {
+			return err
+		}
+		metaVal, err := metaReq.Request.Result()
+		if err != nil {
+			return err
+		}
+
+		loaded := &syncstate.Snapshot{
+			Meta: make(map[string]json.RawMessage),
+		}
+		if !filesVal.IsUndefined() && !filesVal.IsNull() && filesVal.Length() > 0 {
+			raw := s.jsonVal.Call("stringify", filesVal).String()
+			if err := json.Unmarshal([]byte(raw), &loaded.Files); err != nil {
+				return fmt.Errorf("decode files from IndexedDB: %w", err)
+			}
+		}
+		if !foldersVal.IsUndefined() && !foldersVal.IsNull() && foldersVal.Length() > 0 {
+			raw := s.jsonVal.Call("stringify", foldersVal).String()
+			if err := json.Unmarshal([]byte(raw), &loaded.Folders); err != nil {
+				return fmt.Errorf("decode folders from IndexedDB: %w", err)
+			}
+		}
+		if !metaVal.IsUndefined() && !metaVal.IsNull() && metaVal.Length() > 0 {
+			raw := s.jsonVal.Call("stringify", metaVal).String()
+			var rows []metaRow
+			if err := json.Unmarshal([]byte(raw), &rows); err != nil {
+				return fmt.Errorf("decode meta from IndexedDB: %w", err)
+			}
+			for _, r := range rows {
+				loaded.Meta[r.Key] = r.Value
+			}
+		}
+		snap = loaded
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return snap, nil
 }
 
 func (s *idbStore) PutFile(ctx context.Context, rec syncstate.FileRecord) error {
 	syncstate.NormalizeFileRecord(&rec)
-	db, err := s.openDB(ctx)
-	if err != nil {
-		return err
-	}
 	recJS, err := s.marshalJS(rec)
 	if err != nil {
 		return err
 	}
-	tx, err := db.Transaction(idb.TransactionReadWrite, storeFiles)
-	if err != nil {
-		return err
-	}
-	os, err := tx.ObjectStore(storeFiles)
-	if err != nil {
-		return err
-	}
-	if _, err := os.Put(recJS); err != nil {
-		return err
-	}
-	return tx.Await(ctx)
+	return s.withDB(ctx, func(db *idb.Database) error {
+		tx, err := db.Transaction(idb.TransactionReadWrite, storeFiles)
+		if err != nil {
+			return err
+		}
+		os, err := tx.ObjectStore(storeFiles)
+		if err != nil {
+			_ = tx.Abort()
+			return err
+		}
+		if _, err := os.Put(recJS); err != nil {
+			_ = tx.Abort()
+			return err
+		}
+		return tx.Await(ctx)
+	})
 }
 
 func (s *idbStore) DeleteFile(ctx context.Context, path string) error {
-	db, err := s.openDB(ctx)
-	if err != nil {
-		return err
-	}
-	tx, err := db.Transaction(idb.TransactionReadWrite, storeFiles)
-	if err != nil {
-		return err
-	}
-	os, err := tx.ObjectStore(storeFiles)
-	if err != nil {
-		return err
-	}
-	if _, err := os.Delete(js.ValueOf(path)); err != nil {
-		return err
-	}
-	return tx.Await(ctx)
+	return s.withDB(ctx, func(db *idb.Database) error {
+		tx, err := db.Transaction(idb.TransactionReadWrite, storeFiles)
+		if err != nil {
+			return err
+		}
+		os, err := tx.ObjectStore(storeFiles)
+		if err != nil {
+			_ = tx.Abort()
+			return err
+		}
+		if _, err := os.Delete(js.ValueOf(path)); err != nil {
+			_ = tx.Abort()
+			return err
+		}
+		return tx.Await(ctx)
+	})
 }
 
 func (s *idbStore) MigrateFilePath(ctx context.Context, oldPath, newPath string, updated syncstate.FileRecord) error {
 	updated.Path = newPath
 	syncstate.NormalizeFileRecord(&updated)
-	db, err := s.openDB(ctx)
-	if err != nil {
-		return err
-	}
 	recJS, err := s.marshalJS(updated)
 	if err != nil {
 		return err
 	}
-	tx, err := db.Transaction(idb.TransactionReadWrite, storeFiles)
-	if err != nil {
-		return err
-	}
-	os, err := tx.ObjectStore(storeFiles)
-	if err != nil {
-		return err
-	}
-	if _, err := os.Delete(js.ValueOf(oldPath)); err != nil {
-		return err
-	}
-	if _, err := os.Put(recJS); err != nil {
-		return err
-	}
-	return tx.Await(ctx)
+	return s.withDB(ctx, func(db *idb.Database) error {
+		tx, err := db.Transaction(idb.TransactionReadWrite, storeFiles)
+		if err != nil {
+			return err
+		}
+		os, err := tx.ObjectStore(storeFiles)
+		if err != nil {
+			_ = tx.Abort()
+			return err
+		}
+		if _, err := os.Delete(js.ValueOf(oldPath)); err != nil {
+			_ = tx.Abort()
+			return err
+		}
+		if _, err := os.Put(recJS); err != nil {
+			_ = tx.Abort()
+			return err
+		}
+		return tx.Await(ctx)
+	})
 }
 
 func (s *idbStore) PutFolders(ctx context.Context, folders []syncstate.FolderRecord) error {
 	if len(folders) == 0 {
 		return nil
-	}
-	db, err := s.openDB(ctx)
-	if err != nil {
-		return err
 	}
 	jsVals := make([]js.Value, len(folders))
 	for i, f := range folders {
@@ -355,39 +406,43 @@ func (s *idbStore) PutFolders(ctx context.Context, folders []syncstate.FolderRec
 		}
 		jsVals[i] = v
 	}
-	tx, err := db.Transaction(idb.TransactionReadWrite, storeFolders)
-	if err != nil {
-		return err
-	}
-	os, err := tx.ObjectStore(storeFolders)
-	if err != nil {
-		return err
-	}
-	for _, v := range jsVals {
-		if _, err := os.Put(v); err != nil {
+	return s.withDB(ctx, func(db *idb.Database) error {
+		tx, err := db.Transaction(idb.TransactionReadWrite, storeFolders)
+		if err != nil {
 			return err
 		}
-	}
-	return tx.Await(ctx)
+		os, err := tx.ObjectStore(storeFolders)
+		if err != nil {
+			_ = tx.Abort()
+			return err
+		}
+		for _, v := range jsVals {
+			if _, err := os.Put(v); err != nil {
+				_ = tx.Abort()
+				return err
+			}
+		}
+		return tx.Await(ctx)
+	})
 }
 
 func (s *idbStore) DeleteFolder(ctx context.Context, driveFolderID string) error {
-	db, err := s.openDB(ctx)
-	if err != nil {
-		return err
-	}
-	tx, err := db.Transaction(idb.TransactionReadWrite, storeFolders)
-	if err != nil {
-		return err
-	}
-	os, err := tx.ObjectStore(storeFolders)
-	if err != nil {
-		return err
-	}
-	if _, err := os.Delete(js.ValueOf(driveFolderID)); err != nil {
-		return err
-	}
-	return tx.Await(ctx)
+	return s.withDB(ctx, func(db *idb.Database) error {
+		tx, err := db.Transaction(idb.TransactionReadWrite, storeFolders)
+		if err != nil {
+			return err
+		}
+		os, err := tx.ObjectStore(storeFolders)
+		if err != nil {
+			_ = tx.Abort()
+			return err
+		}
+		if _, err := os.Delete(js.ValueOf(driveFolderID)); err != nil {
+			_ = tx.Abort()
+			return err
+		}
+		return tx.Await(ctx)
+	})
 }
 
 func (s *idbStore) PutMeta(ctx context.Context, key string, value any) error {
@@ -399,22 +454,22 @@ func (s *idbStore) PutMeta(ctx context.Context, key string, value any) error {
 	if err != nil {
 		return err
 	}
-	db, err := s.openDB(ctx)
-	if err != nil {
-		return err
-	}
-	tx, err := db.Transaction(idb.TransactionReadWrite, storeMeta)
-	if err != nil {
-		return err
-	}
-	os, err := tx.ObjectStore(storeMeta)
-	if err != nil {
-		return err
-	}
-	if _, err := os.Put(rowJS); err != nil {
-		return err
-	}
-	return tx.Await(ctx)
+	return s.withDB(ctx, func(db *idb.Database) error {
+		tx, err := db.Transaction(idb.TransactionReadWrite, storeMeta)
+		if err != nil {
+			return err
+		}
+		os, err := tx.ObjectStore(storeMeta)
+		if err != nil {
+			_ = tx.Abort()
+			return err
+		}
+		if _, err := os.Put(rowJS); err != nil {
+			_ = tx.Abort()
+			return err
+		}
+		return tx.Await(ctx)
+	})
 }
 
 func (s *idbStore) ResetSyncScope(ctx context.Context) error {
@@ -426,44 +481,49 @@ func (s *idbStore) ResetSyncScope(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	db, err := s.openDB(ctx)
-	if err != nil {
-		return err
-	}
-	tx, err := db.Transaction(idb.TransactionReadWrite, storeFiles, storeFolders, storeMeta)
-	if err != nil {
-		return err
-	}
-	filesOS, err := tx.ObjectStore(storeFiles)
-	if err != nil {
-		return err
-	}
-	foldersOS, err := tx.ObjectStore(storeFolders)
-	if err != nil {
-		return err
-	}
-	metaOS, err := tx.ObjectStore(storeMeta)
-	if err != nil {
-		return err
-	}
-	if _, err := filesOS.Clear(); err != nil {
-		return err
-	}
-	if _, err := foldersOS.Clear(); err != nil {
-		return err
-	}
-	for _, k := range syncstate.ResetSyncScopeMetaKeys {
-		if k == syncstate.MetaKeySession {
-			continue
-		}
-		if _, err := metaOS.Delete(js.ValueOf(k)); err != nil {
+	return s.withDB(ctx, func(db *idb.Database) error {
+		tx, err := db.Transaction(idb.TransactionReadWrite, storeFiles, storeFolders, storeMeta)
+		if err != nil {
 			return err
 		}
-	}
-	if _, err := metaOS.Put(sessJS); err != nil {
-		return err
-	}
-	return tx.Await(ctx)
+		filesOS, err := tx.ObjectStore(storeFiles)
+		if err != nil {
+			_ = tx.Abort()
+			return err
+		}
+		foldersOS, err := tx.ObjectStore(storeFolders)
+		if err != nil {
+			_ = tx.Abort()
+			return err
+		}
+		metaOS, err := tx.ObjectStore(storeMeta)
+		if err != nil {
+			_ = tx.Abort()
+			return err
+		}
+		if _, err := filesOS.Clear(); err != nil {
+			_ = tx.Abort()
+			return err
+		}
+		if _, err := foldersOS.Clear(); err != nil {
+			_ = tx.Abort()
+			return err
+		}
+		for _, k := range syncstate.ResetSyncScopeMetaKeys {
+			if k == syncstate.MetaKeySession {
+				continue
+			}
+			if _, err := metaOS.Delete(js.ValueOf(k)); err != nil {
+				_ = tx.Abort()
+				return err
+			}
+		}
+		if _, err := metaOS.Put(sessJS); err != nil {
+			_ = tx.Abort()
+			return err
+		}
+		return tx.Await(ctx)
+	})
 }
 
 // ClearAll clears files and folders, deletes the meta rows in
@@ -478,37 +538,40 @@ func (s *idbStore) ClearAll(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	db, err := s.openDB(ctx)
-	if err != nil {
-		return err
-	}
-	tx, err := db.Transaction(idb.TransactionReadWrite, storeFiles, storeFolders, storeMeta)
-	if err != nil {
-		return err
-	}
-	for _, name := range []string{storeFiles, storeFolders} {
-		os, err := tx.ObjectStore(name)
+	return s.withDB(ctx, func(db *idb.Database) error {
+		tx, err := db.Transaction(idb.TransactionReadWrite, storeFiles, storeFolders, storeMeta)
 		if err != nil {
 			return err
 		}
-		if _, err := os.Clear(); err != nil {
+		for _, name := range []string{storeFiles, storeFolders} {
+			os, err := tx.ObjectStore(name)
+			if err != nil {
+				_ = tx.Abort()
+				return err
+			}
+			if _, err := os.Clear(); err != nil {
+				_ = tx.Abort()
+				return err
+			}
+		}
+		metaOS, err := tx.ObjectStore(storeMeta)
+		if err != nil {
+			_ = tx.Abort()
 			return err
 		}
-	}
-	metaOS, err := tx.ObjectStore(storeMeta)
-	if err != nil {
-		return err
-	}
-	for _, k := range syncstate.ClearAllMetaKeys {
-		if k == syncstate.MetaKeySession {
-			continue
+		for _, k := range syncstate.ClearAllMetaKeys {
+			if k == syncstate.MetaKeySession {
+				continue
+			}
+			if _, err := metaOS.Delete(js.ValueOf(k)); err != nil {
+				_ = tx.Abort()
+				return err
+			}
 		}
-		if _, err := metaOS.Delete(js.ValueOf(k)); err != nil {
+		if _, err := metaOS.Put(sessJS); err != nil {
+			_ = tx.Abort()
 			return err
 		}
-	}
-	if _, err := metaOS.Put(sessJS); err != nil {
-		return err
-	}
-	return tx.Await(ctx)
+		return tx.Await(ctx)
+	})
 }

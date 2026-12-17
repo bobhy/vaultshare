@@ -7,7 +7,7 @@
 import * as obsidian from 'obsidian';
 import type { App } from 'obsidian';
 import '../../build/wasm_exec.js';
-import wasmBytes from '../../build/plugin.wasm';
+import wasmGzipBytes from '../../build/plugin.wasm.gz';
 import type {
 	ConfirmInitialSyncRequest,
 	ConflictItem,
@@ -15,13 +15,17 @@ import type {
 	FlushResult,
 	GetConflictContentRequest,
 	GetConflictContentResult,
+	GetLogsRequest,
 	GlobalStatusEvent,
 	InitialSyncSummary,
 	LogEntry,
+	PathRequest,
 	PluginSettings,
 	ResolveInitialDeleteGuardRequest,
 	ResolveVersionConflictRequest,
+	SetLogStreamRequest,
 	SetOpenPathsRequest,
+	SetRefreshTokenRequest,
 	SetVisibleRequest,
 	SyncStatusSnapshot,
 	TriggerEventSyncRequest,
@@ -49,12 +53,23 @@ function wasmGlobals(): WasmWindowGlobals {
 	return window as unknown as WasmWindowGlobals;
 }
 
+async function inflateWasm(compressed: Uint8Array): Promise<ArrayBuffer> {
+	if (typeof DecompressionStream === 'undefined') {
+		throw new Error('DecompressionStream API is unavailable in this runtime');
+	}
+	const stream = new Blob([new Uint8Array(compressed)])
+		.stream()
+		.pipeThrough(new DecompressionStream('gzip'));
+	return await new Response(stream).arrayBuffer();
+}
+
 /**
  * Manages the lifecycle of the Go WebAssembly runtime and marshals Promise-based
  * RPC calls between Obsidian TypeScript code and Go.
  */
 export class GoWasmBridge {
 	private readyPromise: Promise<WasmBridgeApi> | null = null;
+	private initGen = 0;
 	private readonly app: App;
 	private readonly events = new obsidian.Events();
 	private lockHandler: OpenFileLockHandler;
@@ -72,9 +87,14 @@ export class GoWasmBridge {
 		this.lockHandler = handler;
 	}
 
-	/** Subscribes to Go-emitted UI events (`globalStatus`, `logEntry`). */
-	on(name: string, callback: (...data: unknown[]) => unknown): obsidian.EventRef {
-		return this.events.on(name, callback);
+	/** Subscribes to Go `globalStatus` updates. */
+	on(name: 'globalStatus', callback: (ev: GlobalStatusEvent) => unknown): obsidian.EventRef;
+	/** Subscribes to live Go `logEntry` events. */
+	on(name: 'logEntry', callback: (entry: LogEntry) => unknown): obsidian.EventRef;
+	/** Subscribes to custom Go-emitted UI events. */
+	on(name: string, callback: (...data: unknown[]) => unknown): obsidian.EventRef;
+	on(name: string, callback: (...data: never[]) => unknown): obsidian.EventRef {
+		return this.events.on(name, callback as (...data: unknown[]) => unknown);
 	}
 
 	/** Unsubscribes a previously registered event listener. */
@@ -98,7 +118,8 @@ export class GoWasmBridge {
 
 	/** Forwards a newly acquired OAuth refresh token to Go for persistence and sync resume. */
 	async setRefreshToken(token: string): Promise<GlobalStatusEvent> {
-		return parseGlobalStatusEvent(await this.invoke('setRefreshToken', { token }));
+		const req: SetRefreshTokenRequest = { token };
+		return parseGlobalStatusEvent(await this.invoke('setRefreshToken', req));
 	}
 
 	/** Clears local OAuth credentials in Go and enters `NeedsLogin`. */
@@ -159,7 +180,8 @@ export class GoWasmBridge {
 
 	/** Hydrates buffered logs from Go filtered by optional minimum severity. */
 	async getLogs(minSeverity?: string): Promise<LogEntry[]> {
-		return parseLogEntries(await this.invoke('getLogs', { minSeverity }));
+		const req: GetLogsRequest = minSeverity === undefined ? {} : { minSeverity };
+		return parseLogEntries(await this.invoke('getLogs', req));
 	}
 
 	/**
@@ -182,7 +204,8 @@ export class GoWasmBridge {
 
 	/** Toggles live `logEntry` pushes while `LogView` is open or closed. */
 	async setLogStream(enabled: boolean): Promise<void> {
-		await this.invoke('setLogStream', { enabled });
+		const req: SetLogStreamRequest = { enabled };
+		await this.invoke('setLogStream', req);
 	}
 
 	/** Lists all pending manual conflicts for `ReconcileView`. */
@@ -202,7 +225,8 @@ export class GoWasmBridge {
 
 	/** Verifies conflict markers were removed and clears a `markers` conflict flag. */
 	async clearMarkerConflict(path: string): Promise<void> {
-		await this.invoke('clearMarkerConflict', { path });
+		const req: PathRequest = { path };
+		await this.invoke('clearMarkerConflict', req);
 	}
 
 	/** Clears all local Sync State DB records while retaining OAuth credentials. */
@@ -212,6 +236,7 @@ export class GoWasmBridge {
 
 	/** Shuts down the Go Wasm runtime and releases registered JS callbacks. */
 	unload(): void {
+		this.initGen++;
 		const globals = wasmGlobals();
 		globals.__vaultshare?.shutdown();
 		delete globals.__vaultshareHost;
@@ -235,6 +260,7 @@ export class GoWasmBridge {
 	}
 
 	private async init(): Promise<WasmBridgeApi> {
+		const gen = ++this.initGen;
 		const globals = wasmGlobals();
 		const GoCtor = globals.Go;
 		if (!GoCtor) {
@@ -248,37 +274,74 @@ export class GoWasmBridge {
 				await this.lockHandler(path, fn);
 			},
 			emitEvent: (kind: string, jsonPayload: string): void => {
-				const parsed: unknown = JSON.parse(jsonPayload);
-				if (kind === 'notice' && typeof parsed === 'object' && parsed !== null) {
-					const msg = (parsed as { message?: unknown }).message;
-					if (typeof msg === 'string') {
-						new obsidian.Notice(msg, 0);
+				try {
+					const parsed: unknown = JSON.parse(jsonPayload);
+					if (kind === 'notice' && typeof parsed === 'object' && parsed !== null) {
+						const msg = (parsed as { message?: unknown }).message;
+						if (typeof msg === 'string') {
+							new obsidian.Notice(msg, 0);
+						}
+						return;
 					}
-					return;
+					if (kind === 'globalStatus') {
+						this.events.trigger(kind, parseGlobalStatusEvent(parsed));
+						return;
+					}
+					if (kind === 'logEntry') {
+						this.events.trigger(kind, parseLogEntry(parsed));
+						return;
+					}
+					this.events.trigger(kind, parsed);
+				} catch (err: unknown) {
+					console.error('VaultShare host emitEvent error:', err);
 				}
-				if (kind === 'globalStatus') {
-					this.events.trigger(kind, parseGlobalStatusEvent(parsed));
-					return;
-				}
-				if (kind === 'logEntry') {
-					this.events.trigger(kind, parseLogEntry(parsed));
-					return;
-				}
-				this.events.trigger(kind, parsed);
 			},
 		};
 
 		const go = new GoCtor();
+		const wasmBinary = await inflateWasm(wasmGzipBytes);
+		if (gen !== this.initGen) {
+			delete globals.__vaultshareHost;
+			throw new Error('GoWasmBridge unloaded during initialization');
+		}
 		const result = await WebAssembly.instantiate(
-			wasmBytes as BufferSource,
+			wasmBinary,
 			go.importObject,
 		);
+		if (gen !== this.initGen) {
+			delete globals.__vaultshareHost;
+			throw new Error('GoWasmBridge unloaded during initialization');
+		}
 
-		void go.run(result.instance).catch((err: unknown) => {
-			console.error('Go Wasm runtime exited with error:', err);
-		});
+		const onUnexpectedExit = (err?: unknown): void => {
+			if (gen !== this.initGen) {
+				return;
+			}
+			this.readyPromise = null;
+			delete globals.__vaultshareHost;
+			if (err !== undefined) {
+				console.error('Go Wasm runtime exited with error:', err);
+			} else {
+				console.error('Go Wasm runtime exited unexpectedly.');
+			}
+			new obsidian.Notice(
+				'VaultShare sync engine stopped unexpectedly. Reload the plugin to restart.',
+				0,
+			);
+		};
 
-		return await waitForBridge(INIT_TIMEOUT_MS);
+		void go.run(result.instance).then(
+			() => onUnexpectedExit(),
+			(err: unknown) => onUnexpectedExit(err),
+		);
+
+		const api = await waitForBridge(INIT_TIMEOUT_MS);
+		if (gen !== this.initGen) {
+			api.shutdown();
+			delete globals.__vaultshareHost;
+			throw new Error('GoWasmBridge unloaded during initialization');
+		}
+		return api;
 	}
 }
 

@@ -50,12 +50,14 @@ func emitHostJSON(kind string, payload any) {
 // syncService owns the initialized Store, SecretPort, Google Drive client, and
 // syncengine.Engine exposed across the window.__vaultshare RPC boundary.
 type syncService struct {
-	mu     sync.Mutex
-	store  *idbStore
-	secret *jsSecretPort
-	engine *syncengine.Engine
-	ctx    context.Context
-	cancel context.CancelFunc
+	mu       sync.Mutex
+	store    *idbStore
+	secret   *jsSecretPort
+	engine   *syncengine.Engine
+	starting chan struct{}
+	closed   bool
+	ctx      context.Context
+	cancel   context.CancelFunc
 }
 
 func newSyncService() *syncService {
@@ -69,12 +71,17 @@ func newSyncService() *syncService {
 func (s *syncService) shutdown() {
 	s.cancel()
 	s.mu.Lock()
+	s.closed = true
 	eng := s.engine
 	st := s.store
+	startCh := s.starting
 	s.engine = nil
 	s.store = nil
 	s.mu.Unlock()
 
+	if startCh != nil {
+		<-startCh
+	}
 	if eng != nil {
 		eng.Close()
 	}
@@ -110,43 +117,102 @@ func (s *syncService) handleStart(payload string) (settings.GlobalStatusEvent, e
 	}
 	vaultName := h.vault.Call("getName").String()
 
-	s.mu.Lock()
-	if s.engine != nil {
-		eng := s.engine
+	for {
+		s.mu.Lock()
+		if s.closed || s.ctx.Err() != nil {
+			s.mu.Unlock()
+			return settings.GlobalStatusEvent{}, errors.New("sync service is shut down")
+		}
+		if s.engine != nil {
+			eng := s.engine
+			s.mu.Unlock()
+			if err := eng.UpdateSettings(s.ctx, cfg); err != nil {
+				return settings.GlobalStatusEvent{}, err
+			}
+			return globalStatusFromEngine(eng), nil
+		}
+		if s.starting != nil {
+			ch := s.starting
+			s.mu.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-s.ctx.Done():
+				return settings.GlobalStatusEvent{}, s.ctx.Err()
+			}
+		}
+		startCh := make(chan struct{})
+		s.starting = startCh
 		s.mu.Unlock()
-		if err := eng.UpdateSettings(s.ctx, cfg); err != nil {
+
+		finishFailedStart := func(err error) (settings.GlobalStatusEvent, error) {
+			s.mu.Lock()
+			s.starting = nil
+			close(startCh)
+			s.mu.Unlock()
 			return settings.GlobalStatusEvent{}, err
 		}
+
+		vaultID, idErr := getOrCreateVaultID(h)
+		if idErr != nil {
+			return finishFailedStart(idErr)
+		}
+
+		store := newIDBStore(vaultID)
+		secret := newJSSecretPort(vaultID)
+		authTransport := gdrive.NewTransport(jsRequestUrlDo, 0)
+		driveTransport := gdrive.NewTransport(jsRequestUrlDo, cfg.MaxPendingRequests)
+		noRedirects := func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		authClient := &http.Client{
+			Transport:     authTransport,
+			Timeout:       30 * time.Second,
+			CheckRedirect: noRedirects,
+		}
+		driveClient := &http.Client{
+			Transport:     driveTransport,
+			Timeout:       60 * time.Second,
+			CheckRedirect: noRedirects,
+		}
+		tokenMgr := gdrive.NewTokenManager(authClient, secret, gdrive.DefaultRelayBaseURL)
+		driveClientSvc := gdrive.NewClient(driveClient, tokenMgr, gdrive.DefaultRetryOptions())
+
+		eng := syncengine.NewEngine(syncengine.EngineDeps{
+			Vault:     jsVaultPort{},
+			Drive:     driveClientSvc,
+			Auth:      tokenMgr,
+			Store:     store,
+			Transport: driveTransport,
+			Sink:      jsEventSink{},
+		})
+
+		eng.ReplayLogs(startMeta.PrevQuitLogs)
+		eng.LogWelcome(startMeta.PluginVersion)
+
+		startErr := eng.Start(s.ctx, cfg, vaultName, true)
+
+		s.mu.Lock()
+		shuttingDown := s.closed || s.ctx.Err() != nil
+		if startErr != nil || shuttingDown {
+			s.starting = nil
+			close(startCh)
+			s.mu.Unlock()
+			eng.Close()
+			_ = store.Close()
+			if startErr != nil {
+				return settings.GlobalStatusEvent{}, startErr
+			}
+			return settings.GlobalStatusEvent{}, errors.New("sync service stopped during startup")
+		}
+		s.store = store
+		s.secret = secret
+		s.engine = eng
+		s.starting = nil
+		close(startCh)
+		s.mu.Unlock()
 		return globalStatusFromEngine(eng), nil
 	}
-
-	store := newIDBStore(vaultName)
-	secret := newJSSecretPort(vaultName)
-	authTransport := gdrive.NewTransport(jsRequestUrlDo, 0)
-	driveTransport := gdrive.NewTransport(jsRequestUrlDo, cfg.MaxPendingRequests)
-	tokenMgr := gdrive.NewTokenManager(&http.Client{Transport: authTransport}, secret, gdrive.DefaultRelayBaseURL)
-	driveClient := gdrive.NewClient(&http.Client{Transport: driveTransport}, tokenMgr, gdrive.DefaultRetryOptions())
-
-	eng := syncengine.NewEngine(syncengine.EngineDeps{
-		Vault:     jsVaultPort{},
-		Drive:     driveClient,
-		Auth:      tokenMgr,
-		Store:     store,
-		Transport: driveTransport,
-		Sink:      jsEventSink{},
-	})
-	s.store = store
-	s.secret = secret
-	s.engine = eng
-	s.mu.Unlock()
-
-	eng.ReplayLogs(startMeta.PrevQuitLogs)
-	eng.LogWelcome(startMeta.PluginVersion)
-
-	if err := eng.Start(s.ctx, cfg, vaultName, true); err != nil {
-		return settings.GlobalStatusEvent{}, err
-	}
-	return globalStatusFromEngine(eng), nil
 }
 
 func (s *syncService) invoke(method, payload string) (any, error) {

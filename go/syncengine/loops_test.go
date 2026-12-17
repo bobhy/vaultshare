@@ -162,3 +162,27 @@ func TestLoopsStopAndCloseShutDown(t *testing.T) {
 		}
 	})
 }
+
+func TestStartCanceledContextDoesNotLaunchLoops(t *testing.T) {
+	v := newFakeVault()
+	d := newFakeDrive()
+	eng := NewEngine(EngineDeps{
+		Vault:       v,
+		Drive:       d,
+		Auth:        &fakeAuth{token: "refresh-tok"},
+		Store:       syncstate.NewMemoryStore(),
+		Sink:        &fakeSink{},
+		WorkerCount: 1,
+	})
+	t.Cleanup(eng.Close)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", true)
+	if err == nil {
+		t.Fatal("expected canceled Start error, got nil")
+	}
+	if eng.loopsActive() {
+		t.Fatal("loops became active after canceled Start")
+	}
+}

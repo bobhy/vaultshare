@@ -4,31 +4,22 @@ package main
 
 import (
 	"context"
-	"sync"
+	"errors"
+	"syscall/js"
 )
 
 // jsSecretPort reads and writes the vault-scoped OAuth refresh token directly
 // in Obsidian's app.secretStorage using the injected app handle.
 type jsSecretPort struct {
-	mu        sync.Mutex
-	vaultName string
+	vaultID string
 }
 
-func newJSSecretPort(vaultName string) *jsSecretPort {
-	return &jsSecretPort{vaultName: vaultName}
-}
-
-func (s *jsSecretPort) SetVaultName(name string) {
-	s.mu.Lock()
-	s.vaultName = name
-	s.mu.Unlock()
+func newJSSecretPort(vaultID string) *jsSecretPort {
+	return &jsSecretPort{vaultID: vaultID}
 }
 
 func (s *jsSecretPort) secretKey() string {
-	s.mu.Lock()
-	name := s.vaultName
-	s.mu.Unlock()
-	return "vaultshare-" + slugifyVaultName(name) + "-refresh-token"
+	return "vaultshare-" + s.vaultID + "-refresh-token"
 }
 
 func (s *jsSecretPort) LoadRefreshToken(_ context.Context) (string, error) {
@@ -39,7 +30,12 @@ func (s *jsSecretPort) LoadRefreshToken(_ context.Context) (string, error) {
 	if h.secretStorage.IsUndefined() || h.secretStorage.IsNull() {
 		return "", nil
 	}
-	val := h.secretStorage.Call("getSecret", s.secretKey())
+	val, err := callJSSafe(func() js.Value {
+		return h.secretStorage.Call("getSecret", s.secretKey())
+	})
+	if err != nil {
+		return "", err
+	}
 	if val.IsUndefined() || val.IsNull() {
 		return "", nil
 	}
@@ -52,8 +48,10 @@ func (s *jsSecretPort) SaveRefreshToken(_ context.Context, token string) error {
 		return err
 	}
 	if h.secretStorage.IsUndefined() || h.secretStorage.IsNull() {
-		return nil
+		return errors.New("Obsidian SecretStorage is unavailable")
 	}
-	h.secretStorage.Call("setSecret", s.secretKey(), token)
-	return nil
+	_, err = callJSSafe(func() js.Value {
+		return h.secretStorage.Call("setSecret", s.secretKey(), token)
+	})
+	return err
 }

@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"strings"
 	"syscall/js"
 
 	"vaultshare/go/gdrive"
@@ -12,6 +13,9 @@ import (
 // jsRequestUrlDo executes HTTP requests directly through obsidian.requestUrl via
 // cached host handles and awaitPromise.
 func jsRequestUrlDo(ctx context.Context, req *gdrive.HTTPRequest) (*gdrive.HTTPResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	h, err := getHostHandles()
 	if err != nil {
 		return nil, err
@@ -23,8 +27,19 @@ func jsRequestUrlDo(ctx context.Context, req *gdrive.HTTPRequest) (*gdrive.HTTPR
 	payload.Set("throw", false)
 
 	hdrObj := h.objectCtor.New()
+	hasContentLength := false
 	for k, v := range req.Headers {
+		if strings.EqualFold(k, "Content-Type") {
+			payload.Set("contentType", v)
+			continue
+		}
+		if strings.EqualFold(k, "Content-Length") {
+			hasContentLength = true
+		}
 		hdrObj.Set(k, v)
+	}
+	if strings.EqualFold(req.Method, "PUT") && len(req.Body) == 0 && !hasContentLength {
+		hdrObj.Set("Content-Length", "0")
 	}
 	payload.Set("headers", hdrObj)
 

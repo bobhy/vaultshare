@@ -629,6 +629,59 @@ func TestInitialSyncCleanCompletionInvariantAndRestart(t *testing.T) {
 	})
 }
 
+func TestInitialSyncCatchUpExcludesDialogWaitTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		v := newFakeVault()
+		d := newFakeDrive()
+		v.SetFile("local.md", "local", 1_700_000_000_100)
+		d.SeedFile(d.rootID, "remote.md", "remote", 1_700_000_000_100, "")
+
+		eng := NewEngine(EngineDeps{
+			Vault:       v,
+			Drive:       d,
+			Auth:        &fakeAuth{token: "refresh-tok"},
+			Store:       syncstate.NewMemoryStore(),
+			Sink:        &fakeSink{},
+			Now:         time.Now,
+			WorkerCount: 1,
+		})
+		t.Cleanup(eng.Close)
+
+		if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", true); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+
+		if !eng.GlobalStatus().AwaitingInitialSync {
+			t.Fatal("expected awaitingInitialSync=true")
+		}
+		if cu := eng.metrics.CatchUp(); cu.Running {
+			t.Fatalf("expected CatchUp().Running=false while awaiting Initial Sync dialog, got %+v", cu)
+		}
+
+		// User leaves the dialog open for 2 minutes before deciding.
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+
+		if err := eng.ConfirmInitialSync(ctx, settings.ConfirmInitialSyncRequest{
+			Policy:          syncstate.InitialPolicyPreferDrive,
+			DeleteUnmatched: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+
+		cu := eng.metrics.CatchUp()
+		if cu.Running {
+			t.Fatalf("expected CatchUp to finish after drain, got %+v", cu)
+		}
+		if cu.LastMs >= 10_000 {
+			t.Fatalf("CatchUp.LastMs = %d ms, dialog wait time leaked into catch-up metric", cu.LastMs)
+		}
+	})
+}
+
 func newTestEngineWithDeps(t *testing.T, v VaultPort, d DrivePort) (*Engine, VaultPort, DrivePort, *fakeAuth, *fakeSink) {
 	t.Helper()
 	a := &fakeAuth{token: "refresh-tok"}

@@ -205,6 +205,10 @@ func (e *Engine) Start(ctx context.Context, cfg settings.PluginSettings, vaultNa
 		}
 	})
 
+	if !hasToken || persistedPaused || initAwaiting {
+		e.metrics.CancelCatchUp()
+	}
+
 	if persistedPaused {
 		e.notice(pauseNoticeMessage)
 	}
@@ -244,6 +248,9 @@ func (e *Engine) Start(ctx context.Context, cfg settings.PluginSettings, vaultNa
 		return err
 	}
 	defer release()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	e.runLoops = runLoops
 	e.stopped = false
 	if runLoops {
@@ -388,11 +395,13 @@ func (e *Engine) resetEpoch(fn func() error) error {
 	e.stopLoopsLocked()
 	call(e, func(r chan ack) any { return msgClearQueue{reply: r} })
 	call(e, func(r chan ack) any { return msgResetLocal{reply: r} })
-	if e.runLoops && !e.stopped {
-		e.metrics.StartCatchUp(e.now()) // the restart is a session start
-	}
 
 	err = fn()
+	if err == nil && e.runLoops && !e.stopped && !e.holds().blocked() {
+		e.metrics.StartCatchUp(e.now()) // the restart is a session start
+	} else {
+		e.metrics.CancelCatchUp()
+	}
 	if e.runLoops && !e.stopped {
 		e.startLoopsLocked()
 	}

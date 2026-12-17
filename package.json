@@ -5,7 +5,7 @@
 	"main": "main.js",
 	"type": "module",
 	"scripts": {
-		"build:wasm": "mkdir -p build && go run ./go/cmd/gents && GOOS=js GOARCH=wasm go build -ldflags=\"-s -w\" -o build/plugin.wasm ./go/cmd/plugin && cp \"$(go env GOROOT)/lib/wasm/wasm_exec.js\" build/wasm_exec.js",
+		"build:wasm": "mkdir -p build && go run ./go/cmd/gents && GOOS=js GOARCH=wasm go build -ldflags=\"-s -w\" -o build/plugin.wasm ./go/cmd/plugin && gzip -9 -n -c build/plugin.wasm > build/plugin.wasm.gz && cp \"$(go env GOROOT)/lib/wasm/wasm_exec.js\" build/wasm_exec.js",
 		"dev": "npm run build:wasm && node esbuild.config.mjs",
 		"build": "npm run build:wasm && tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
 		"preversion": "node version-bump.mjs --check",

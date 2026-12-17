@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -11,7 +13,10 @@ import (
 	"syscall/js"
 )
 
-const hostNamespace = "__vaultshareHost"
+const (
+	hostNamespace     = "__vaultshareHost"
+	vaultIDStorageKey = "vaultshare:vaultId"
+)
 
 type hostHandles struct {
 	host           js.Value
@@ -81,11 +86,29 @@ func getHostHandles() (*hostHandles, error) {
 	return cachedHost, nil
 }
 
+func callJSSafe(fn func() js.Value) (val js.Value, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if recErr, ok := r.(error); ok {
+				err = recErr
+			} else {
+				err = fmt.Errorf("JavaScript panic: %v", r)
+			}
+			val = js.Undefined()
+		}
+	}()
+	return fn(), nil
+}
+
 // awaitPromise parks the calling goroutine until the JS Promise settles or ctx is canceled.
 // Releases both js.Func callbacks once via sync.Once to prevent _values table leaks.
 func awaitPromise(ctx context.Context, promise js.Value) (js.Value, error) {
-	if promise.IsUndefined() || promise.IsNull() {
-		return js.Undefined(), errors.New("awaitPromise: expected Promise, got null/undefined")
+	if promise.Type() != js.TypeObject && promise.Type() != js.TypeFunction {
+		return js.Undefined(), errors.New("awaitPromise: expected thenable object/function")
+	}
+	thenFn := promise.Get("then")
+	if thenFn.Type() != js.TypeFunction {
+		return js.Undefined(), errors.New("awaitPromise: value does not have a callable then method")
 	}
 
 	resCh := make(chan js.Value, 1)
@@ -116,17 +139,27 @@ func awaitPromise(ctx context.Context, promise js.Value) (js.Value, error) {
 		defer release()
 		msg := "JavaScript promise rejected"
 		if len(args) > 0 && !args[0].IsUndefined() && !args[0].IsNull() {
-			if m := args[0].Get("message"); !m.IsUndefined() && !m.IsNull() {
-				msg = m.String()
+			reason := args[0]
+			if reason.Type() == js.TypeObject || reason.Type() == js.TypeFunction {
+				if m := reason.Get("message"); m.Type() == js.TypeString && m.String() != "" {
+					msg = m.String()
+				} else {
+					msg = js.Global().Get("String").Invoke(reason).String()
+				}
 			} else {
-				msg = fmt.Sprint(args[0])
+				msg = js.Global().Get("String").Invoke(reason).String()
 			}
 		}
 		errCh <- errors.New(msg)
 		return nil
 	})
 
-	promise.Call("then", resolveFn, rejectFn)
+	if _, callErr := callJSSafe(func() js.Value {
+		return promise.Call("then", resolveFn, rejectFn)
+	}); callErr != nil {
+		release()
+		return js.Undefined(), callErr
+	}
 
 	select {
 	case <-ctx.Done():
@@ -138,22 +171,29 @@ func awaitPromise(ctx context.Context, promise js.Value) (js.Value, error) {
 	}
 }
 
-func slugifyVaultName(vaultName string) string {
-	trimmed := strings.ToLower(strings.TrimSpace(vaultName))
-	var b strings.Builder
-	lastDash := false
-	for _, r := range trimmed {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
-			b.WriteRune(r)
-			lastDash = false
-		} else if !lastDash && b.Len() > 0 {
-			b.WriteByte('-')
-			lastDash = true
+// getOrCreateVaultID returns the stable per-vault random identifier stored in
+// Obsidian's vault-scoped localStorage, generating and saving one if absent.
+func getOrCreateVaultID(h *hostHandles) (string, error) {
+	if h == nil || h.app.IsUndefined() || h.app.IsNull() {
+		return "", errors.New("vaultshare host app is unavailable")
+	}
+	if loaded, err := callJSSafe(func() js.Value {
+		return h.app.Call("loadLocalStorage", vaultIDStorageKey)
+	}); err == nil && loaded.Type() == js.TypeString {
+		if existing := strings.TrimSpace(loaded.String()); existing != "" {
+			return existing, nil
 		}
 	}
-	slug := strings.Trim(b.String(), "-")
-	if slug == "" {
-		return "default"
+
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", fmt.Errorf("generate vault id: %w", err)
 	}
-	return slug
+	id := hex.EncodeToString(buf[:])
+	if _, err := callJSSafe(func() js.Value {
+		return h.app.Call("saveLocalStorage", vaultIDStorageKey, id)
+	}); err != nil {
+		return "", fmt.Errorf("persist vault id: %w", err)
+	}
+	return id, nil
 }

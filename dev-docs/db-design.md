@@ -10,13 +10,12 @@ Human-readable design docs live in Go `doc.go`/package godoc under `go/syncstate
 - **IndexedDB adapter (`go/cmd/plugin/idb_store.go`, `//go:build js && wasm`)**: Implements `syncstate.Store` over `window.indexedDB` via
   `github.com/bobhy/go-indexeddb` (`replace github.com/hack-pad/go-indexeddb => github.com/bobhy/go-indexeddb` in `go.mod`).
 - **Boundary serialization**: Marshal/unmarshal one JSON blob per record (`JSON.parse` / `JSON.stringify`), never unpack fields via `syscall/js`.
-- **DB naming & isolation**: `vaultshare-<sanitizedVaultName>` (lowercase alphanumeric + `-` slug, `"default"` fallback; distinct from v1
-  `vault-share-<name>`).
+- **DB naming & isolation**: `vaultshare-<vaultId>` where `vaultId` is a random 128-bit hex ID generated once per vault and stored in Obsidian's vault-scoped `app.saveLocalStorage('vaultshare:vaultId')` (distinct from v1 `vault-share-<name>`, immune to vault renames and slug collisions; refresh token uses `vaultshare-<vaultId>-refresh-token`).
 - **Schema versioning**: `DB_VERSION = 2`. Pre-1.0 upgrades cold-start (drop all object stores and recreate). On upgrade from v1 to v2, all stores recreate cleanly, sending upgrading users through the initial sync session check (auto-merging silently when local or Drive is empty, or prompting when both are populated). This is lossless because no base content blobs are stored locally; Full Scan rebuilds state.
 
 ## 2. Write-Through Cache & Secondary Indexes
 
-`Cache` (`go/syncstate/`) loads all 3 stores once at startup via `Store.LoadAll(ctx)` (`getAll()` per store).
+`Cache` (`go/syncstate/`) loads all 3 stores once at startup via `Store.LoadAll(ctx)` (queues all 3 `getAll()` requests in one `readonly` transaction, awaits `tx.Await(ctx)`, and reads `.Result()`).
 
 - **Write-through invariant**: All Store+Cache writes serialize through a context-aware channel `writeGate` (never holding `sync.Mutex` across
   IDB `Await`), persisting to `Store` (IDB) **first** and mutating in-memory maps **only after** IDB succeeds so Store and Cache never invert.
@@ -198,9 +197,9 @@ type Store interface {
 - `PutFolders` writes all supplied `FolderRecord`s in **one `readwrite` transaction** on `folders` (used for folder discovery and subtree path
   rewrites after folder renames/moves).
 - **IDB safety invariants**:
-  - `openDB` must single-flight `factory.Open` under a mutex/promise so concurrent startup callers never open duplicate connections (`onblocked`).
-  - Inside any open IDB transaction, queue all `Put`/`Delete` requests synchronously before calling `tx.Await(ctx)`—never call `awaitPromise` or
-    yield on Go channels mid-transaction (which causes IDB auto-commit and `TransactionInactiveError`).
+  - `openDB` must single-flight `factory.Open` under a mutex/channel so concurrent startup callers never open duplicate connections (`onblocked`), checking `window.indexedDB` availability and closing `db` if `openDBOnce` rejects or `ctx` cancels during open.
+  - Inside any open IDB transaction, queue all `GetAll`/`Put`/`Delete` requests synchronously and await `tx.Await(ctx)` (calling `tx.Abort()` on mid-transaction errors in multi-step transactions such as `MigrateFilePath`, `PutFolders`, `ResetSyncScope`, and `ClearAll`)—never yield on Go channels mid-transaction (which causes IDB auto-commit and `TransactionInactiveError`).
+  - `withDB` catches `InvalidStateError` / closing-connection errors (e.g. mobile/iOS background IDB eviction), invalidates the closed handle, reconnects, and retries the operation once.
 
 ## 6. Testing Contract (`go test ./go/syncstate/...`)
 

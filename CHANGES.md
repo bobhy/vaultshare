@@ -1,5 +1,19 @@
 # Changelog
 
+## [unreleased]
+
+**Re-login and fresh sync history on upgrade** VaultShare now identifies each vault with a random per-vault ID instead of its vault name, so upgrading requires signing in to Google Drive again and running initial sync (no local or Drive files are affected).
+
+### Changed
+- **Reorganized Settings page**: regrouped settings by function, switched millisecond timers to seconds, and show mode-specific timers only for the active **Collaboration mode**.
+- **Smaller plugin bundle**: gzip-compressed the embedded WebAssembly binary (`DecompressionStream`), reducing `main.js` from ~19.3 MB to ~5.0 MB (~74% smaller).
+- **Respect Obsidian trash preference**: engine-initiated local deletions now use Obsidian's **Deleted files** setting (`fileManager.trashFile`) instead of hardcoding `.trash`.
+
+### Fixed
+- **Live Settings updates & bounds**: declarative Settings controls now validate against shared Go bounds and propagate live to the running sync engine without reload.
+- **Wasm bridge & IndexedDB reliability**: hardened JS promise/event boundaries, startup/unload races, open-file lock callback lifetime, HTTP request timeouts/redirects/headers, and IndexedDB transaction aborting and reconnect recovery (including mobile background eviction).
+- **Startup catch-up timing**: excludes time spent waiting on login, pause, or the Initial Sync dialog.
+
 ## [2.3.0] - 2026-12-16
 
 **DB reset on upgrade** This release of VaultShare does not preserve sync history on upgrade, so you will have to do a full scan of local vault and Google Drive folder when you install the plugin.

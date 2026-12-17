@@ -116,6 +116,9 @@ func (e *Engine) setRefreshTokenLocked(ctx context.Context, token string) error 
 			}
 		}
 		// Pull before push: drain the feed before anything else syncs.
+		if !e.IsPaused() && (e.loopsActive() || e.drainGateInTests) {
+			e.metrics.StartCatchUp(e.now())
+		}
 		call(e, func(r chan ack) any { return msgCloseGate{reply: r} })
 		if e.cache.Session().State == syncstate.SessionStateRunning && e.loopsActive() {
 			e.RequestFullScan()

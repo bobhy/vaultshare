@@ -64,12 +64,13 @@ Runtime validators in `src/wasm/validators.ts` narrow parsed JSON without `any`.
 
 ### Go → TS Single-Root Host (`window.__vaultshareHost`)
 Injected once before `bridge.start(...)` (zero per-API JSON fat thunks):
-- `app`: `this.app` (Go accesses `app.secretStorage`, `app.vault`, `.trash` listing via opaque `js.Value` + `awaitPromise`; `WriteText` uses
-  `vault.modify`/`create` for text notes, `WriteBytes` uses `vault.modifyBinary`/`createBinary` with freshly allocated `ArrayBuffer`
+- `app`: `this.app` (Go accesses `app.secretStorage`, `app.vault`, `app.fileManager.trashFile`, `.trash` listing, and `loadLocalStorage`/`saveLocalStorage` via opaque `js.Value` + `awaitPromise`; `WriteText` uses
+  `vault.modify`/`create` + `adapter.stat` refresh for text notes, `WriteBytes` uses `vault.modifyBinary`/`createBinary` + `adapter.stat` with freshly allocated `ArrayBuffer`
   `byteOffset === 0` via `js.CopyBytesToJS`/`Go`, and `Rename` uses `vault.rename` to avoid cross-note wikilink rewrites).
-- `obsidian`: `{ Notice, requestUrl }` (used by `roundtripper.go` and persistent Notices `new Notice(msg, 0)`).
-- `withOpenFileLock(path: string, fn: () => Promise<void>): Promise<void>`: acquires open-file UI lock only if `path` is open in a view.
-- `emitEvent(kind: string, jsonPayload: string): void`: routes `globalStatus`, `logEntry`, and `notice` to Obsidian `Events` / `Notice`.
+- `obsidian`: `{ Notice, requestUrl }` (used by `roundtripper.go` — sets top-level `contentType` and `Content-Length: 0` on empty `PUT` — and persistent Notices `new Notice(msg, 0)`).
+- `withOpenFileLock(path: string, fn: () => Promise<void>): Promise<void>`: acquires open-file UI lock only if `path` is open in a view (Go awaits lock promise settlement before releasing callbacks).
+- `emitEvent(kind: string, jsonPayload: string): void`: wrapped in `try/catch` so TS errors never panic Go Wasm; routes `globalStatus`, `logEntry`, and `notice` to typed `GoWasmBridge.on(...)` listeners / `Notice`.
+- Wasm packaging & lifecycle (`src/wasm/bridge.ts`): `build/plugin.wasm.gz` is bundled and inflated lazily via `DecompressionStream('gzip')`; `unload()` aborts in-flight `init()` cleanly and unexpected `go.run()` exits reset `readyPromise` and show a persistent Notice.
 
 ### Codegen (`go/cmd/gents/main.go` → `src/settings.generated.ts`)
 Extend `gents` (currently primitive-only) in Milestone 1 to emit recursive structs, slices, pointers (`omitempty` → `?:`), and maps for

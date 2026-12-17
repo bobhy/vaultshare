@@ -65,7 +65,7 @@ type VaultPort interface {
 	WriteText(ctx context.Context, path string, text string) (LocalStat, error)   // vault.modify/create for text views
 	WriteBytes(ctx context.Context, path string, data []byte) (LocalStat, error)  // vault.modifyBinary/createBinary
 	Rename(ctx context.Context, oldPath, newPath string) error                    // vault.rename (no cross-note link rewrites)
-	Trash(ctx context.Context, path string) error
+	Trash(ctx context.Context, path string) error                                   // app.fileManager.trashFile (respects Obsidian Deleted files setting)
 	ExistsInTrash(ctx context.Context, path string, size int64) (bool, error)     // scans .trash (handles flat + " N" suffixes)
 	// Shows "Synchronizing..." overlay + read-only editor guard only if path is open in a view.
 	WithOpenFileLock(ctx context.Context, path string, fn func(context.Context) error) error
@@ -334,7 +334,7 @@ and which wait for the user is decided per entry in §8; the rules below are the
    - Local modified/created, Drive unchanged/absent → upload (`UpdateFile` / `CreateFile` with local `mtimeMs`).
    - Drive modified/created, local unchanged/absent → `DownloadFile` **before** `WithOpenFileLock` → write local inside lock.
    - One side deleted, other unchanged → **trust a deletion that is visible in a trash; an item that is simply missing is flagged**. If
-     confirmed, mirror trash (`TrashFile` / `VaultPort.Trash`) and clear `FileRecord`, otherwise flag `Conflict{Kind: "missing"}`.
+     confirmed, mirror trash (`TrashFile` / `VaultPort.Trash` via `app.fileManager.trashFile`) and clear `FileRecord`, otherwise flag `Conflict{Kind: "missing"}`.
      - Drive side (`driveFileFate`): only the file's own `trashed` flag confirms; Drive sets it for trash inherited from any parent folder,
        so a cached ancestor marked trashed while the file isn't is stale and never trusted. A Drive `404` (purged, access lost, a different
        account) is never a confirmation; it flags `missing`. A trashed Drive version is listed as a `Trashed` candidate so the user can

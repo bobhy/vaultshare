@@ -108,6 +108,27 @@ describe('Wasm JSON validators', () => {
 	it('normalizes null slices to empty arrays and rejects non-arrays for logs and conflicts', () => {
 		expect(parseLogEntries(null)).toEqual([]);
 		expect(parseConflictItems(null)).toEqual([]);
+		expect(
+			parseConflictItems([
+				{
+					path: 'n.md',
+					kind: 'missing',
+					summary: 'Gone',
+					detectedAtMs: 100,
+					candidates: null,
+					mergeable: false,
+				},
+			]),
+		).toEqual([
+			{
+				path: 'n.md',
+				kind: 'missing',
+				summary: 'Gone',
+				detectedAtMs: 100,
+				candidates: [],
+				mergeable: false,
+			},
+		]);
 		expect(() => parseLogEntries({})).toThrow(/Expected array for LogEntry/);
 		expect(() => parseConflictItems({})).toThrow(/Expected array for ConflictItem/);
 	});

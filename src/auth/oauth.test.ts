@@ -1,6 +1,5 @@
 /**
- * Unit tests for legacy V1 coexistence detection, refresh-token secret keys,
- * and OAuth CSRF state handling.
+ * Unit tests for legacy V1 coexistence detection and OAuth CSRF state handling.
  *
  * @packageDocumentation
  */
@@ -11,7 +10,6 @@ import {
 	LEGACY_VAULT_SHARE_PLUGIN_ID,
 	OAuthFlow,
 	isLegacyVaultShareEnabled,
-	refreshTokenSecretKey,
 } from './oauth';
 
 describe('isLegacyVaultShareEnabled', () => {
@@ -22,15 +20,6 @@ describe('isLegacyVaultShareEnabled', () => {
 		{ name: 'fallback json with vault-share', opts: { omitRegistry: true, communityPluginsJson: '["vault-share"]' }, want: true },
 	])('$name', async ({ opts, want }) => {
 		expect(await isLegacyVaultShareEnabled(makeVaultApp(opts))).toBe(want);
-	});
-});
-
-describe('refreshTokenSecretKey', () => {
-	it.each([
-		{ name: 'sanitizes punctuation and casing', vaultName: 'Test Vault 1!', want: 'vaultshare-test-vault-1-refresh-token' },
-		{ name: 'falls back to default on whitespace', vaultName: '   ', want: 'vaultshare-default-refresh-token' },
-	])('$name', ({ vaultName, want }) => {
-		expect(refreshTokenSecretKey(vaultName)).toBe(want);
 	});
 });
 

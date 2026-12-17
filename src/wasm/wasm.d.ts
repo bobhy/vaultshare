@@ -7,4 +7,9 @@ declare module '*.wasm' {
 	export default wasmBytes;
 }
 
+declare module '*.wasm.gz' {
+	const wasmGzipBytes: Uint8Array;
+	export default wasmGzipBytes;
+}
+
 declare module '../../build/wasm_exec.js' {}
