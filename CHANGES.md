@@ -1,5 +1,25 @@
 # Changelog
 
+## [unreleased]
+
+**DB reset on upgrade** This release of VaultShare does not preserve sync history on upgrade, so you will have to do a full scan of local vault and Google Drive folder when you install the plugin.
+None of your (local or remote) files is affected, but the the first run of the plugin takes a minute or two longer to start up.  Since we have few if any other users, the inconvenience was judged
+worth the code simplification.
+
+### Added
+- **initial synchronization options dialog**: Dialog appears at plugin startup if no vault doesn't have prior sync history and vault and Drive folder have user data.
+Reinitializes sync history and rebuilds it from file scans in local vault and Drive folder.  Allows user to bypass usual reconciliation rules and force one source to prevail over the other
+- **command VaultShare: Reset sync history and run initial sync**: invokes the initial synchronization dialog unconditionally, at user command.
+- **setting Collaboration Mode**: with options single active client / multiple active clients. Allows much less synchronization overhead for the usual case of a single user active on only one device at a time.  Single Active Client becomes the default, and this implies longer latency before local changes are reflected in the Drive vault.
+
+### Changed
+- **settings drivePollActiveMs and drivePollIdleMs replaced by single drivePollIntervalMs**: a single interval controls checking for Drive changes when the plugin is otherwise idle.
+
+### Removed
+
+### Fixed
+- Only a single copy of the sync log and sync status page can be open at a time.  The existing page gets focus if you try to open a second copy.
+
 ## [2.2.0] - 2026-12-10
 
 Still in beta!
