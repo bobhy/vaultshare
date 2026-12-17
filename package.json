@@ -1,6 +1,6 @@
 {
 	"name": "vaultshare",
-	"version": "2.3.0",
+	"version": "2.3.1",
 	"description": "Sync vaults by sharing through Google Drive.",
 	"main": "main.js",
 	"type": "module",
