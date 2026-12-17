@@ -13,41 +13,31 @@ Later in the same Obsidian session, user *disables* or uninstalls vault-share, t
 
 ### Initial sync
 
-As soon as user enables the plugin and completes Google Drive login, plugin starts monitoring for local and remote changes.  
-It also starts a (long running) Full Scan to initialize or update the Sync Status DB.
+When the plugin first starts up, it determines whether it is resuming an existing sync session (consistent local Sync State DB), resuming an interrupted initial sync, or starting a new sync session.
 
-### Initial sync: new Drive root folder
+- **Existing consistent sync session**: resumes normally without opening an initial-sync dialog and without running a Full Scan on startup (unless the periodic Full Scan timer is overdue).
+- **New sync session** (fresh install, schema upgrade, changed sync root or Google account, or missing sync root):
+  - If the local vault has no files, the configured Google Drive root folder does not exist, or the Drive root folder is empty, initialization proceeds silently assuming **merge local and Drive** without opening a dialog (and skips Full Scan entirely if both sides are empty).
+  - If **both** the local vault and the Drive root folder are populated—or whenever the user manually invokes **Reset sync history** (in Settings or via the **Reset sync history and run initial sync** command)—VaultShare holds sync and opens the Initial Sync dialog immediately.
+- **Initial Sync dialog**:
+  - Shows qualitative status (`Empty` or `Populated`) for the local vault immediately and for Google Drive progressively (`Scanning...` live-updating up to a cap to `Not created yet`, `Empty`, or `Populated`).
+  - Offers three policies, and lets the user click **Start sync** immediately without waiting for Drive scanning to finish (or **Cancel** to keep sync on hold):
+    1. **Merge local and Drive** — conflicting files present in both stores are resolved per configured [](#sync-resolution-operations).
+    2. **Prefer Drive** — Drive files overwrite any local file at the same path regardless of normal sync resolution (Drive duplicates at one path fall back to normal sync resolution/manual). For local-only files, the user chooses whether to **keep** them (sync up to Drive) or **move them to trash** (mirroring Drive).
+    3. **Prefer local** — local files overwrite any Drive file at the same path. For Drive-only files, the user chooses whether to **keep** them (sync down to local) or **move them to trash** (mirroring local).
+  - If the user chose to move unmatched files to trash and more than 20 unmatched files are found, the 20-file mass-deletion guard pauses sync and asks the user to confirm trashing the exact count `N` (or switch to keeping them).
+  - Files the user creates or edits locally after confirming a policy are protected from **Prefer Drive** overwrite/deletion.
 
-User has a fairly mature local vault established: lots of files and structure.
-User now installs VaultShare and accepts all default settings, then logs the plugin into Google Drive for the first time.
-We're lucky.  This user did not have a pre-existing vault folder with same name as default sync root setting.
+After selecting an option, the initial Full Scan proceeds in the background and the user can keep using Obsidian. If Obsidian closes before the initial scan finishes, the next startup resumes the chosen policy automatically without re-prompting.
 
-As soon as user clicks log in, VaultShare starts listening for file changes.
-It also initiates a Full Scan to eventually initialize the Sync State DB.
-
-In the meantime, if user opens any local file, the open event will drive synchronization with a corresopnding Drive file even if Full Scan hasn't yet discovered it..
-
-User sees some flickering of the global sync indicator icon, but does not experience any additional latency attributable to sync.
-
-### Initial sync: existing Drive root folder, but empty local vault
-
-Here, user had a mature vault in Drive sync root folder.
-User installs Obsidian and VaultShare on a new device.  Local vault is empty on the device.
-VaultShare initiates a Full Scan (as soon as user logs into Google Drive) and user sees files starting to appear in the local vault folder tree.
-User knows it may take many minutes or longer to complete populating the local drive.
-
-In the meantime, if user opens a "new" *note* file (meaning a *text* type file but one that wasn't in the local vault at the time) 
-and the open event sync check discovers a preexisting Drive file, 
-sync will merge the Drive contents into the mostly empty local file in the edit view.  
-For non-text files, sync skips text merge and follows the Sync Resolution pipeline
-(see [Open questions](#open-questions) regarding slow creation of non-text files).
+When the user opens an untouched file during initial sync, the plugin prioritizes synchronizing that file with Drive immediately so the user does not work on stale data.
  
 ### Continuous sync
-From the user's perspective, synchronization is just always happening while the plugin is active.  
-S/He knows that local changes will be replicated to the Drive folder "quickly" (seconds) after they're made locally.  
-S/He knows that changes in the Drive folder will be replicated to the local vault "not quite so quickly" (10s of sec, a few minutes)
-And s/he knows there's a special case for the files s/he opens for viewing or editing: the act of opening the file will 
-merge with the Drive folder "quickly" (seconds), as will subsequent edits made in bursts to the open file.
+From the user's perspective, synchronization is always active while the plugin is enabled, operating in one of two configurable modes:
+- **Single active client** (default) — minimizes background network and battery overhead assuming files are edited on one client at a time. Periodic Drive polling is disabled; Drive is checked on event-driven triggers and periodic Full Scans, while local edits wait in memory for an event-driven flush or trailing idle timer (`localMaxWaitMs`).
+- **Multiple active clients** — debounces local edits briefly (`localDebounceMs`) and polls Google Drive on a fixed interval (`drivePollIntervalMs`, default 30 s) assuming another client may edit files concurrently.
+
+Regardless of continuous sync mode, the user can count on seeing the most current version of a file when first opening it, and receiving all changed files from Drive whenever Drive is checked.  
 
 Most of the sync operations don't affect files the user is looking at and get done invisibly 
 in background (though perhaps updating the folder tree or status indicators).
@@ -60,7 +50,7 @@ Any edits already typed before the interruption are preserved, while keystrokes 
 Key concepts in the user's mental model and perhaps also in the implementation of the plugin.
 
 ### "files" vs "versions (of a file)"
-A terminology thing: the term "file" in this spec generally means an entry in the vault index or in the Sync Status DB. 
+A terminology thing: the term "file" in this spec generally means an entry in the vault index or in the Sync State DB. 
 The term "version" (short for "versions of a file") means an instance of the "file" in the file system or Drive folder 
 (despite the API docs for the file system also calling its entities `files`.)
 Usually, we're talking about *conflicting* versions of the Obsidian file in different filesystems or Drive folders, and how to reconcile them to a single result.
@@ -80,7 +70,7 @@ There may be more than 2 distinct versions of a file, not just one in Drive and 
 For example, a version might be modified in different ways on 3 clients sharing the same Drive root, or there might be multiple duplicate-named versions in
 Google Drive.  So the resolution options are all defined to handle N (`>2`) distinct versions.
 
-User can specify the order in which options are tried to resolve a conflict.  
+Users configure resolution using the **Merge text files** toggle (tried first for text files when enabled) and a **Non-text conflict handling** fallback option (`None (manual only)`, `Keep newest`, `Keep oldest`, `Keep local`, or `Keep Drive`), followed by **Manual resolution** last.
 
 The options are:
 - (for text files only) Merge - Combine all versions into a single, minimal N-way diff with conflict markers
@@ -157,17 +147,24 @@ User then has an opportunity to restore a "missing" version or to actually delet
 
 ### event-driven sync
 
-Both Obsidian and Google Drive will notify the plugin when a file has changed or has been opened by the user.
-(implementation note: Use the google drive `changes.list` api, and iterate through the list of files)
+Event driven sync may be initiated by a per-file event, but applies changes queued for all local files and looks for changes in all Drive files.
+(implementation note: Use the google drive `changes.list` api, and iterate through the list of files).
+Its goal is to ensure:
+- user starts with globally current data when opening the plugin
+- user sees globally current data when working with a particular file
+- a local client cannot fail to upload pending changes for "too" long when the client goes idle.
 
 When a notification event is received, ignore it if the referenced file is not within the scope of the plugin: 
 ie, on Google Drive, files must be under the sync root folder.
 Also ignore it if it's a change event caused by a recently run resolution task, 
-or if that file already has a task in the queue (because the task will do whatever resolution is necessary given the 
-state of things when it runs).
+or if that file already has a task in the queue (because the task will do whatever resolution is necessary given the state of things when it runs).
 
-Local file modification events use a per-path trailing hold-down (debounce) timer with a max-wait cap (configurable in Advanced settings)
-so bursts of small edits do not flood Drive. File-open checks are not debounced.
+Plugin lifecycle events (`startup`, `visible`, `online`, `quit`, and desktop `focus`) and file/view events (`file-open`, `active-leaf-change`, and closing an active tab on `layout-change`) flush all buffered local edits and check Drive via `changes.list`. On `hidden` and desktop `blur`, VaultShare flushes all buffered local edits and completes whatever network I/O is necessary to sync local changes to Drive (best effort), without running a `changes.list` check.
+
+Local `delete` and `rename` events sync immediately in both modes (after brief delete/create rename correlation). Local `modify` and `create` events depend on the continuous sync mode:
+- In **Single active client** mode, local edits are buffered in memory (counted in the **Sync** indicator) and flushed together on any event-driven trigger or after a trailing idle-flush period (`localMaxWaitMs`, also checked by wall-clock age when a mobile app returns from background).
+- In **Multiple active clients** mode, local edits use a per-path trailing hold-down (`localDebounceMs`) with a max-wait cap (`localMaxWaitMs`) so bursts of small edits do not flood Drive. 
+
 State transitions must be crash-safe (advancing `startPageToken` only after Drive changes are recorded/processed, and flushing debounced edits
 on `visibilitychange` as a best effort) because Obsidian does not reliably await async cleanup on exit or mobile backgrounding.
 
@@ -177,6 +174,8 @@ Tasks queued by event notifications are queued at higher priority than tasks que
 Traverses all local and Drive files by directory (not sync state DB), initializing or updating Sync State DB as needed, but queuing
 resolution tasks to handle any resolution of any conflicts detected. These resolution tasks are queued at lower priority than event-driven sync.
 
+This operation is initiated during [](#initial-sync) (when needed by the session and policy) and periodically via a dedicated timer while a session is active (configurable in Advanced settings), when it always implements the "merge local and Drive" policy. Routine startups skip Full Scan unless the periodic interval has elapsed.
+
 This may discover previously unknown files, or, in the case of Drive, duplicate-named files.
 
 The scan runs to completion without user interaction, though it may flag conflicts for later manual intervention.
@@ -185,17 +184,12 @@ Current status and performance of the scan is visible on the Sync Status page
 (and any newly discovered conflicts update the [](#global-conflict-indicator)).
 However, the scan does *not* show a distracting Notice when it's done.
 
-Full Scan runs once at startup to initialize or refresh the Sync State DB.
-
-It runs periodically while the plugin is active to audit the Sync State DB (interval configurable in Advanced settings).
-
 On mobile, Obsidian's WebView runtime does not support background plugin execution, so Full Scan cannot continue while backgrounded.
 So that many short sessions still cover the whole vault, Full Scan works through every Google Drive folder in a fixed round-robin order
 and remembers where it stopped. The next session continues from there, wraps around to the beginning, and stops when it is back where
 that session started: folders finished in an earlier session are scanned again, because they may have changed since.
 
-When auditing the Sync State DB, Full Scan logs INFO messages for any unknown or newer files it finds (compared to info in Sync State DB), but
-logs WARN messages for any discrepancies it finds (e.g file on disk appears *older* than info in Sync State DB).
+When reconciling a file against the Sync State DB, VaultShare logs INFO messages for unknown or newer files it finds, and logs WARN messages for discrepancies (e.g. a file on disk appearing *older* than info in Sync State DB).
 
 Full Scan, each batch of Drive changes, and the startup check also run a "reasonability" check. Deletions visible in a trash are
 trusted and mirrored, however many there are. But if one of them finds more than 20 synced files simply missing (gone with no trace in
@@ -206,14 +200,13 @@ A single missing file just becomes a conflict.
 The vault's own folder in Google Drive follows the same rule:
 - If it is in the Drive trash, that trash is trusted: every note in it is removed from each device too (into that device's trash), and
   new notes aren't uploaded until the folder is restored. Restoring the folder in Google Drive within 30 days brings everything back.
-- If it can't be found at all, the plugin pauses sync with a notice. Resuming sync creates a new folder and starts fresh: nothing is
-  deleted, and files are matched again by content or uploaded again.
+- If the vault's sync root folder itself can't be found at all (deleted permanently or access lost; missing subfolders are handled per-file as missing conflicts above), the plugin pauses sync with a notice. Resuming sync clears local sync baselines, creates a fresh sync root folder in Drive, and uploads local files silently (no Initial Sync dialog, since the new Drive folder is empty): nothing is deleted.
 
 ### conflict handling tasks 
 
 Both event-driven and full scan queue tasks to perform sync resolutions on identified files.
 The tasks are self-contained, in that they can perform any or all resolution actions and
-determine what to do based on metadata and Sync Status DB data collected when they run. This avoids status race conditions and
+determine what to do based on metadata and Sync State DB data collected when they run. This avoids status race conditions and
 allows requests for the same file to be coalesced into one.
 
 Executing tasks are removed from the queue when picked up by a worker.
@@ -221,7 +214,7 @@ Deduplication applies only against currently queued tasks by path (upgrading pri
 A per-path execution lock prevents two workers from running the same path concurrently; if a new event arrives while a worker is running,
 it naturally re-enqueues once without needing a separate rerun flag.
 
-There is a high priority and bulk priority level, such that all the high priority work is completed before any bulk priority work is started.
+There are three strict priority levels—interactive (currently open/active files), high (live events), and bulk (Full Scan)—such that each higher priority level drains completely before any lower-priority work starts.
 
 ## User visible commands and settings
 (not exhaustive)
@@ -231,33 +224,31 @@ The folder in Drive that corresponds to the root of the local vault.  Default is
 The full folder path in Drive is `My Drive / VaultShare / <syncRootFolder>`.  All folders created by the plugin are children of `VaultShare`.
 
 #### Setting: Sync Resolution options
-A list of resolution handling techniques:
-- Merge (text only) -- if present, must be first in list
-- Keep newest
-- Keep oldest
-- Keep local version
-- Keep Drive version - (this one fails if there are multiple Drive files with same name due to API non-atomicity)
-- Manual resolution - always present and always last in list
+Users configure resolution via two controls:
+- **Merge text files** (toggle, enabled by default): tries automatic three-way text merge first for text files.
+- **Non-text conflict handling** (fallback rule, used for non-text files or when text merge is disabled): `None (manual only)`, `Keep newest` (default), `Keep oldest`, `Keep local`, or `Keep Drive`.
+- **Manual resolution** is always enabled last (`Reconcile conflicts`).
 
-When resolving a conflict, VaultShare tries each option in the order specified by user until one can be applied.
+When resolving a conflict, VaultShare tries the enabled merge rule (for text files), then the configured fallback rule, and finally queues unresolved conflicts for **Manual resolution**.
 
-Default: [Merge (text only), Keep newest, Manual resolution]
+Alternative fallback setting appropriate for a secondary "slave" client: **Merge text files** enabled + **Keep Drive** fallback.
 
-Alternative setting, appropriate for a secondary, "slave" client:
-[Merge (text only), Keep drive, Manual resolution]
+### Setting: Continuous sync mode
+- **Single active client** (default): Disables periodic Drive polling; uploads local edits on event-driven triggers or trailing idle timeout.
+- **Multiple active clients**: Enables local edit debouncing and fixed-interval Drive `changes.list` polling (`drivePollIntervalMs`).
 
 ### Settings: Advanced (Timers)
-Configurable timers grouped under an Advanced section in Settings:
-- Local edit hold-down (trailing debounce) timer and max-wait cap for local modification events.
-- Google Drive `changes.list` polling timer (active / idle cadence). While checks keep finding changes from another device, the plugin
-  checks every few seconds, then slows down again as checks come back empty, to the active cadence while you are editing and the idle
-  cadence otherwise. The **Sync status** page shows the current interval. Besides the timer, the plugin checks Drive whenever a file is opened or focused, Obsidian becomes visible, or the network
-  comes back.
-- Periodic Full Scan audit timer.
-- Minimum time between automatic Full Scans (default 10 minutes), counted across sessions, so quitting and reopening Obsidian doesn't
-  start a new scan straight away. A scan you start yourself isn't held back.
-- Open file wait limit: the longest a newly opened file stays locked while a newer Drive version is fetched
-  (default 5 seconds; 0 means never wait).
+Configurable timers grouped under Timers in Settings:
+- **Local edit hold-down** (`localDebounceMs`, default 30 s; Multiple active clients mode only): trailing debounce delay before queuing local edits.
+- **Local edit max wait** (`localMaxWaitMs`, default 5 min): max-wait cap during continuous editing in Multiple mode, or trailing idle-flush delay in Single mode.
+- **Drive poll interval** (`drivePollIntervalMs`, default 30 s; Multiple active clients mode only): fixed polling interval for Google Drive `changes.list` while Obsidian is visible.
+- **Full scan audit interval** (`fullScanIntervalMin`, default 24 h): dedicated periodic Full Scan interval measured from the last completed Full Scan (no startup Full Scan unless overdue).
+- **Open file wait limit** (`openLockTimeoutMs`, default 5 s; 0 means never wait): the longest a newly opened file stays locked while a pending Drive version is fetched.
+- **Quit flush timeout** (`quitFlushTimeoutMs`, default 5 s; 0 skips flushing on quit): max time Obsidian waits on quit to flush and poll Drive.
+
+### Command: Reset sync history and run initial sync
+
+Clears local sync history (retaining Google Drive login and local/Drive files) and always opens the Initial Sync dialog so the user can pick a fresh initial sync policy. Also available via **Reset sync history** in Settings.
 
 ### Command: Full Scan
 
@@ -271,7 +262,7 @@ When user says Resume, the next task is started.
 
 Global status indicator shows current state.
 The paused state persists across plugin restarts; if the plugin loads paused, it displays a persistent Notice
-(all plugin Notices persist until explicitly dismissed by the user).
+(errors, warnings, and important state-change notices persist until dismissed; routine success notices auto-dismiss).
 
 Full Scan has no separate pause control, but automatically pauses whenever conflict resolution is paused and resumes when resumed.
 
@@ -279,11 +270,10 @@ Full Scan has no separate pause control, but automatically pauses whenever confl
 
 Primary command **Reconcile conflicts** opens or focuses a dedicated non-modal workspace tab (`ItemView` via `workspace.getLeaf('tab')`)
 that steps through all files flagged for manual intervention in the Sync State DB (`Conflict 1 of N`, with `Previous`, `Next`, and `Skip`).
-Additional editor commands **Next conflict marker** and **Previous conflict marker** navigate markers inside an open file.
+Additional editor commands **Find next conflict** and **Find previous conflict** navigate markers inside an open file.
 
 If the conflict is a merged text file containing conflict markers, VaultShare opens the note in a normal editor tab and uses a
-CodeMirror 6 editor extension to highlight conflict regions and offer inline chunk actions (`Accept Local`, `Accept Drive`,
-`Accept Both`, `Next Conflict`), clearing the conflict flag in the Sync State DB once no conflict markers remain.
+CodeMirror 6 editor extension to highlight conflict regions and float a panel with per-segment resolution buttons (`base`, `A1`, `A2`, …, `Next`, `Prev`), clearing the conflict flag in the Sync State DB once no conflict markers remain.
 
 If the conflict involves multiple conflicting versions of the file, the non-modal tab shows:
 - a list of candidate versions with metadata (Local vs. Drive, Drive file ID for duplicates, modified time, size),
@@ -294,17 +284,11 @@ If the conflict involves multiple conflicting versions of the file, the non-moda
 - leaving the conflict for later: moving on or closing the tab keeps it listed.
 
 ### Global conflict indicator
-A single compact status bar item on desktop (`addStatusBarItem()`), mirrored on ribbon icons on mobile (where the status bar is hidden),
+A single compact status bar item on desktop (`addStatusBarItem()`), mirrored by a floating pill and ribbon icons on mobile (where the status bar is hidden),
 using a three-part layout:
-- **Engine icon (left)**: shows conflict resolution state only (**paused** vs. **running**; Full Scan status is intentionally omitted
-  from the icon to keep it uncluttered). Clicking opens or focuses the **Sync Status** window.
-- **Pending work (middle; its own ribbon icon on mobile)**: how many files still have changes to send to Google Drive, or changes found
-  on Drive still to apply, not counting Full Scan. When it shows no count and is faint, everything is synced and it is safe to close
-  Obsidian. Clicking it runs **Flush pending sync**: VaultShare saves open notes, checks Drive, and sends and applies everything pending
-  straight away instead of waiting for its timers. While sync is paused or you are signed out, the count still shows, and clicking
-  explains why nothing can be sent. A notice also says when Google Drive couldn't be reached, when changes are still waiting after the
-  flush, or when a Full Scan is running: your changes are still sent then, and Drive is checked for other devices' changes once the
-  scan finishes.
+- **Engine icon (left)**: shows conflict resolution state only (**paused**, **running**, **sign in required**, or **initial setup**; Full Scan status is intentionally omitted
+  from the icon to keep it uncluttered). Clicking opens or focuses **Sync Status** (or Settings when signed out, or the Initial Sync dialog when awaiting initial setup).
+- **Sync (middle; its own ribbon icon on mobile)**: renders icon + `"Sync"` label (and pending file count when `> 0`, e.g., `Sync 3`) on desktop and the mobile floating pill; on the mobile ribbon icon, shows the pending count in the hover tooltip (`"Sync"` / `"Sync (N pending)"`). It always uses normal text color (never faint) so the user knows it is always clickable. Shows how many files still have pending local edits or Drive changes to apply, not counting Full Scan. Clicking it opens the Initial Sync dialog if awaiting setup, otherwise runs **Flush pending sync**: VaultShare saves open notes, checks Drive, and sends and applies everything pending straight away instead of waiting for its timers. While sync is paused or you are signed out, the count still shows, and clicking explains why nothing can be sent. A notice also says when Google Drive couldn't be reached, when changes are still waiting after the flush, or when a Full Scan is running: your changes are still sent then, and Drive is checked for other devices' changes once the scan finishes.
 - **Conflict badge (right, shown only when conflicts > 0)**: high-contrast count pill (e.g., `⚠ 3`) for pending manual interventions.
   Clicking opens **Reconcile conflicts**.
 
@@ -315,16 +299,7 @@ Might have Pause/Resume button.
 
 ### Side window: Sync Status
 
-Shows current conflict resolution status (paused or running) and has a Pause/Resume button.
-It also shows whether Full Scan is currenty running and some kind of progress bar.
-
-Shows statistics of queued resolution tasks by priority (High vs. Bulk), with separate performance metrics:
-- **High-priority latency** (enqueued to completion): EWMA average alongside last task latency (and optional max/p95 in tooltip).
-- **Bulk / Full Scan**: progress bar and throughput (`files/s`) rather than queue-wait latency.
-
-Shows counts of kinds of resolutions actually performed counts reset at start of plugin session.
-
-Window autorefreshes, but has a refresh button with a countdown till next refresh.
+Shows current state and statistics for all sync operations and includes controls for managing them, updating live while open.
 
 ### Updating an open file, file locking
 A sync event or Full Scan may need to update a file while the user has it open.  When that happens, the open file view will display an overlay with text "Synchronizing..." that prevents user changes to the file.  
@@ -337,19 +312,11 @@ Sync will arrange the order of operations to minimize the time that the file is 
 Catching up with Drive at startup and Full Scan both run in the background. Neither delays Obsidian or plugin load, and neither blocks
 the user from working.
 
-The one exception: when the user opens a file, the plugin checks it with Drive first. If Drive has a newer version, the file shows the
-"Synchronizing..." overlay before the user can type, while the new version is fetched; the overlay is removed as soon as the file is
-up to date.
+The one exception: when opening or activating a file with a pending Drive change (discovered via `changes.list` or during initial sync), the file shows the `"Synchronizing..."` overlay before the user can type while the new version is fetched; the overlay is removed as soon as the file is up to date.
 
-The wait is limited by the **Open file wait limit** setting, counted from when the file was opened. If the new version has not arrived
-in that time (slow network), the overlay is removed and the user can edit the version they have; when the Drive version does arrive, it
-is reconciled with their edits in the usual way. Offline, paused, or signed out, the file opens normally. Switching to a tab that is
-already open never shows the overlay, since the user may be in the middle of editing it.
+The wait is limited by the **Open file wait limit** setting, counted from when the sync wait begins. If the new version has not arrived in that time (slow network), the overlay is removed and the user can edit the version they have; when the Drive version does arrive, it is reconciled with their edits in the usual way. Offline, paused, or signed out, the file opens normally.
 
-Right after Obsidian starts, the plugin first catches up: it checks local changes made while it was closed and reads what changed in
-Google Drive, and nothing else syncs until that is done (the Sync status view shows how long it took). A file the user opens during
-the catch-up is synced at once anyway, if the plugin has synced it before and it is still in the same place in Drive. Otherwise (a new
-file, or one renamed or moved in Drive meanwhile) it waits for the catch-up.
+Right after Obsidian starts, the plugin catches up in the background: it checks local changes made while closed (unless awaiting initial sync) and drains what changed in Google Drive (the **Sync status** view shows how long catch-up took). During an active initial sync, opening an untouched file prioritizes syncing it immediately under the active initial policy (showing the `"Synchronizing..."` overlay for `"merge"` and `"prefer Drive"`).
 
 ## Multiple devices
 

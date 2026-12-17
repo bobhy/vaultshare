@@ -12,8 +12,7 @@ Human-readable design docs live in Go `doc.go`/package godoc under `go/syncstate
 - **Boundary serialization**: Marshal/unmarshal one JSON blob per record (`JSON.parse` / `JSON.stringify`), never unpack fields via `syscall/js`.
 - **DB naming & isolation**: `vaultshare-<sanitizedVaultName>` (lowercase alphanumeric + `-` slug, `"default"` fallback; distinct from v1
   `vault-share-<name>`).
-- **Schema versioning**: `DB_VERSION = 1`. Pre-1.0 upgrades cold-start (drop all object stores and recreate). This is lossless because no base
-  content blobs are stored locally; Full Scan rebuilds state.
+- **Schema versioning**: `DB_VERSION = 2`. Pre-1.0 upgrades cold-start (drop all object stores and recreate). On upgrade from v1 to v2, all stores recreate cleanly, sending upgrading users through the initial sync session check (auto-merging silently when local or Drive is empty, or prompting when both are populated). This is lossless because no base content blobs are stored locally; Full Scan rebuilds state.
 
 ## 2. Write-Through Cache & Secondary Indexes
 
@@ -143,13 +142,15 @@ type FolderRecord struct {
 | `"changeToken"` | `ChangeTokenMeta` | `StartPageToken`, `UpdatedAtMs` |
 | `"engineState"` | `EngineStateMeta` | `Paused bool` — persisted across restarts; if `true` on load, show persistent Notice (`duration = 0`) |
 | `"clientId"` | `ClientIDMeta` | `ID string` — per-vault UUID (version 4), created by the engine at `Start` when none is stored. Also this client's identity in Drive stamps (`vsw`, `vst`), so it is created once and kept by `ResetSyncScope`: replacing it makes this client stop recognizing its own earlier uploads (they read as another client's, which is safe but skips the lost-write check for them). `ClearAll` may replace it, because it also drops every baseline. |
-| `"fullScan"` | `FullScanMeta` | `Initialized bool`, `LastStartedAtMs`, `LastCompletedAtMs`, `NextFolderID` (where the round-robin cycle over Drive folder IDs resumes; optional, so `DB_VERSION` stays 1) |
+| `"session"` | `SessionMeta` | Unified initial-sync & Full Scan state: `State` (`"pending"` \| `"running"` \| `"done"`), `Policy` (`"merge"` \| `"preferDrive"` \| `"preferLocal"`), `DeleteUnmatched bool`, `DeleteUnmatchedConfirmed bool`, `StartedAtMs int64`, `ForcePrompt bool`, `NextFolderID string` (round-robin Drive folder cursor), `LastCompletedAtMs int64` |
 | `"driveAccount"` | `DriveAccountMeta` | `PermissionID string` — Google account the sync state belongs to; a login with another account resets the sync scope. `CheckPending bool` — set before a new login's token is saved, cleared once its account is confirmed; while set, sync stays blocked, even across restarts. Kept by both `ResetSyncScope` and `ClearAll` (in the same write), since the token outlives them; see `syncstate.ResetSyncScopeMetaKeys` / `ClearAllMetaKeys` |
 | `"retryPaths"` | `RetryPathsMeta` | `Paths []string` — failed sync paths persisted **before** `meta["changeToken"]` advances so a restart re-queues them via `Start()`; cleared on `ResetSyncScope` and `ClearAll` |
 
 - **`syncRootFolder` change handling**: When `settings.syncRootFolder` differs from `meta["syncRoot"].RootFolderName`, confirm with the user,
-  clear `files`, `folders`, and `changeToken` (preserving `clientId`, `engineState`, and `driveAccount`), resolve/create the new `RootFolderID`, capture a fresh
-  `GetStartPageToken()`, and run `Full Scan`.
+  clear `files`, `folders`, and `changeToken` (`ResetSyncScope`, preserving `clientId`, `engineState`, and `driveAccount`), set `meta["session"] = {State: "pending", ForcePrompt: false}`, and run the new-session initial sync check.
+- **`ResetSyncScope` vs. `ClearAll`**:
+  - `ResetSyncScope` (sync root change, Google account change, or recreating a missing sync root folder): clears `files`, `folders`, `changeToken`, and `retryPaths` (preserving `clientId`, `engineState`, and `driveAccount`), and writes `meta["session"] = {State: "pending", ForcePrompt: false}` so empty sides auto-merge without prompting.
+  - `ClearAll` (manual **Reset sync history**): clears `files`, `folders`, `changeToken`, `retryPaths`, and `engineState` (retaining `driveAccount` and regenerating `clientId`), and writes `meta["session"] = {State: "pending", ForcePrompt: true}` so the Initial Sync modal always opens.
 
 ## 4. Crash-Safety & Recovery Invariants (No `pending_tasks` Store)
 
@@ -163,12 +164,12 @@ type FolderRecord struct {
    not know. On the next resolve the head's MD5 equals the local file's, so the task re-baselines without transfer and copies the
    head's write stamp into `LastSynced.Write`. Because that stamp names this client, the baseline counts as authored here again
    (`TestCrashAfterUploadRebaselines`).
-4. **Schema**: the new fields are optional, so `DB_VERSION` stays 1 and no rebuild is needed. A record written before
-   them reads as `Write == nil`, the same as a baseline whose revision was unstamped: not authored here, so no lost-write check until
-   the baseline next advances. A rebuild would cost more than it saves: it drops every merge base and every record of an offline
-   deletion.
+4. **Schema (`DB_VERSION = 2`)**: `DB_VERSION` bumped from `1` to `2` to replace `meta["fullScan"]` (`Initialized`, `LastStartedAtMs`) with unified `meta["session"]` (`SessionMeta`). No legacy `Initialized` or `State == ""` fallback shims are kept; a record without `LastSynced.Write` still reads as `Write == nil` (external unstamped write: no lost-write check until the baseline next advances).
    - If `clientId` is ever replaced, older baselines stop matching it and so stop counting as authored here, with no cleanup step.
-5. **Periodic & Initial Full Scan**: Runs when `!Initialized` (resuming without waiting) or when `FullScanIntervalMin` has elapsed (respecting internal 10-minute retry spacing across sessions), continuing the round-robin cycle over Drive folder IDs from `NextFolderID`, to audit Drive duplicates and recover any unseen remote shifts. Initialized routine startups skip Full Scan and rely on the persisted `changeToken`, `StartupLocalDiff`, and `meta["retryPaths"]`.
+5. **Initial Sync & Periodic Full Scan**:
+   - **`session.State == "pending"`**: No `StartupLocalDiff` or sync work runs until the new-session check auto-confirms (`"merge"` if `!ForcePrompt` and local or Drive is empty) or the user picks a policy in the Initial Sync modal. If both sides are empty under auto-merge, `State` transitions straight to `"done"` (with `LastCompletedAtMs = now`) and Full Scan is skipped.
+   - **`session.State == "running"`**: Skips `StartupLocalDiff` and resumes the persisted `Policy` and `NextFolderID` cursor automatically across restarts without re-prompting. `State` flips to `"done"` (recording `LastCompletedAtMs`) only once the initial Full Scan cycle finishes (`complete == true`), no >20-file `DeleteUnmatched` guard confirmation is pending, and all queued initial-scan tasks have drained.
+   - **`session.State == "done"`**: Routine startups skip Full Scan and rely on persisted `changeToken`, `StartupLocalDiff`, and `meta["retryPaths"]`. A dedicated periodic Full Scan timer fires when `now - LastCompletedAtMs >= FullScanIntervalMin` (continuing from `NextFolderID`, with no 10-minute cross-session retry spacing).
 
 ## 5. `syncstate.Store` Interface & Transactions
 
@@ -211,4 +212,4 @@ Run a shared behavioral test suite against `MemoryStore` + `Cache` covering:
 - `LastSynced.Write` round-trips, survives `MigrateFilePath`, and is `nil` for a record stored without it;
   `AuthoredBy` is true only for a stamp naming the given client (false for `nil` and for another client); `clientId` is unchanged by
   `ResetSyncScope`; `Write` / `Trash` on `DriveVersionState` round-trip.
-- Meta persistence round-trip, `ResetSyncScope`, and `ClearAll` for all 7 keys (`syncRoot`, `changeToken`, `engineState`, `clientId`, `fullScan`, `driveAccount`, `retryPaths`).
+- Meta persistence round-trip, `ResetSyncScope` (`SessionMeta{State: "pending", ForcePrompt: false}`), and `ClearAll` (`SessionMeta{State: "pending", ForcePrompt: true}`) for all 7 keys (`syncRoot`, `changeToken`, `engineState`, `clientId`, `session`, `driveAccount`, `retryPaths`).

@@ -72,6 +72,7 @@ type VaultPort interface {
 }
 
 type DrivePort interface {
+	FindSyncRoot(ctx context.Context, syncRootFolder string) (SyncRootIDs, bool, error) // read-only lookup; never creates folders
 	EnsureSyncRoot(ctx context.Context, syncRootFolder string) (SyncRootIDs, error)
 	ListChildren(ctx context.Context, folderID string) ([]DriveEntry, error)
 	FindByPath(ctx context.Context, rootID, relPath string) ([]DriveFile, error) // [] supports duplicates
@@ -91,7 +92,7 @@ type DrivePort interface {
 }
 
 type EventSink interface {
-	EmitGlobalStatus(ev settings.GlobalStatusEvent) // {Paused, NeedsLogin, ConflictsTotal}
+	EmitGlobalStatus(ev settings.GlobalStatusEvent) // {Paused, NeedsLogin, AwaitingInitialSync, PendingInitialDeletes, ConflictsTotal, PendingWork, CatchingUp}
 	EmitLog(entry settings.LogEntry)
 	EmitNotice(message string) // TS renders persistent Notice (duration = 0)
 }
@@ -127,22 +128,23 @@ type EventSink interface {
 ## 2. Event Ingestion, Debouncing, Echo Suppression & Rename Handling
 
 ### Local Vault Events (`src/main.ts` → Go)
-- **`OnLocalOpen(path)`** (`workspace.on('file-open')`): does not blindly enqueue a `TaskSync`; updates activity and requests a
-  `changes.list` poll (§2), relying on the feed + `pendingRemote` to pull any Drive change at `PriorityInteractive` (with 1b early locking
-  for the active file, §7). `OpenPathsTracker` (`src/ui/open-paths.ts`) pushes `SetOpenPaths` after each open/layout change.
+- **`TriggerEventSync(ctx, reason, path)`** (`file-open`, `active-leaf-change`, `layout-change` tab close, desktop `focus`, `online`): drains `eventCh`, flushes all `dirtyLocal`/debounced paths to `PriorityHigh`, and requests a coalesced `changes.list` poll (§2), relying on the feed + `pendingRemote` to pull any Drive change at `PriorityInteractive` (with 1b early locking for the active file, §7). On `reason == "open"` during `session.State == "running"`, immediately enqueues an untouched (`LastSynced == nil` and not `postStartLocal`) `path` at `PriorityInteractive` (with `EarlyLock` for `"merge"` / `"preferDrive"`, never for `"preferLocal"`). (`OnVaultEvent` covers filesystem mutations `"create"|"modify"|"delete"|"rename"` only.) `OpenPathsTracker` (`src/ui/open-paths.ts`) pushes `SetOpenPaths` after each open/layout change.
 - **`SetOpenPaths(paths, active)`**: the files currently open in workspace views and the active one, pushed by TypeScript
   (`src/ui/open-paths.ts`) at engine start, on `layout-change`, and on `file-open`. The coordinator keeps the list as `openPaths`
   and promotes any entry also in `pendingRemote` to `PriorityInteractive`.
 - **`OnLocalRename(oldPath, newPath)`** (`vault.on('rename')`): authoritative in-Obsidian rename (for `TFolder`, walks all tracked descendant paths
   in `Cache`). Suppresses follow-up echo, mirrors via `DrivePort.MoveRenameFile` + `Cache.MigrateFilePath` (preserving `LastSyncedRevisionID`),
-  then, when the old path had an edit pending (a hold-down or a queued task, which the rename cancels or orphans; recorded at ingestion
+  then, when the old path had an edit pending (a `dirtyLocal` entry, hold-down, or queued task, which the rename cancels or orphans; recorded at ingestion
   in `SyncTask.EditPending`), queues the new path at High so the edit is uploaded now instead of at the next Full Scan. Renames of
   unchanged files, such as a folder's, queue nothing. If recording the rename fails after the Drive move, both paths are queued. Falls
   back to conflict check if missing on Drive. Remote renames mirror locally via `VaultPort.Rename` (`vault.rename`, no link rewrites).
 - **`OnLocalModify(path)` / `OnLocalCreate(path)`**:
   1. Check `recentLocalWrites` / `LastSynced` checksum+mtime to ignore self-echoes.
   2. For `Create`, check `pendingDeletes` first (size + hash match → symmetric rename correlation).
-  3. Otherwise start/reset per-path trailing hold-down debounce timer with max-wait cap (Advanced settings) → enqueue at `PriorityHigh`.
+  3. If `session.State == "running"`, record `path` in `postStartLocal` (alongside its `mtimeMs >= StartedAtMs`) so `"preferDrive"` never overwrites or deletes edits/creates made by the user after policy selection.
+  4. Schedule upload according to `PluginSettings.ContinuousSyncMode`:
+     - **`"single"` (Single active client, default)**: Skip `localDebounceMs`. Record `path` in the coordinator's in-memory `dirtyLocal` map (`{firstDirtyAt, lastDirtyAt}`, included in `pendingWork()`) and reset a single trailing idle-flush timer (`localMaxWaitMs`, default 5 min). All `dirtyLocal` entries flush to `PriorityHigh` together (O(K) over the in-memory map, never scanning the DB or vault) on any event-driven trigger (`TriggerEventSync` or `FlushPending`). On mobile `SetVisible(true)`, any `dirtyLocal` entry whose wall-clock age (`now - lastDirtyAt >= localMaxWaitMs`) elapsed while backgrounded is flushed immediately (because mobile WebViews freeze `setTimeout` in background), and offline/suspension-failed `retries` wake immediately.
+     - **`"multi"` (Multiple active clients)**: Start/reset per-path trailing hold-down debounce timer (`localDebounceMs`) with max-wait cap (`localMaxWaitMs`) → enqueue at `PriorityHigh` (also flushed early on any `TriggerEventSync` or `FlushPending`).
 - **`OnLocalDelete(path)`**:
   1. If `TFolder`, expands to all tracked descendant paths in `Cache`.
   2. Held in `pendingDeletes` (1–2 s) alongside cached `{size, md5, sha256}` from `Cache`.
@@ -163,23 +165,17 @@ type EventSink interface {
   uploading newly created non-text files.
 
 ### Google Drive Poller (`changes.list`)
-- Capture `GetStartPageToken()` **before** startup `Full Scan` begins. Poll on active/idle cadence (Advanced settings); skip while `Paused`.
-- **Poll triggers**, in addition to the timer. All coalesce into one pending poll in the coordinator, with a short
-  minimum spacing so a burst of triggers costs one call:
-  - `file-open`, `active-leaf-change`, and desktop window `focus` (the user is about to read or edit; see §7, Fresh on focus).
-  - Window or app becoming visible (`SetVisible(true, longAbsence)`; when `longAbsence` is true, runs `StartupLocalDiff` and closes the
-    drain gate before polling), and network coming back online.
-  - Start, login and **Resume sync** (the drain gate, §7).
-  - Before a worker's first upload after an idle period.
-- **Cadence** (adaptive, rewrite plan P8.5): a poll that finds work (a page with paths to sync, or another client's stamp; never this
-  client's own echoes) brings the next timer poll `fastPollInterval` (5 s, matching `minPollSpacing`) later; each poll that finds nothing
-  doubles the interval, up to a cap: the active cadence while the user edited within 5 minutes, the idle cadence otherwise and always
-  while offline or held (the step is dropped once it reaches the idle cadence). The snapshot reports the current interval
-  (`pollIntervalMs`). At 5 s, `changes.list` (100 quota units per call) uses under 0.4% of Drive's default per-user quota
-  (325,000 units a minute; developers.google.com/workspace/drive/api/guides/limits, read 2026-12-03); no timer polls run while the window
-  is hidden (`SetVisible(false)`; `SetVisible(true, ...)` / `RequestPoll("visible")` covers the return). Triggered polls are at least 5 s
-  apart (`minPollSpacing`). The 1-minute heartbeat pauses while hidden (`SetVisible(false)`) and never resets the poll timer (remediation
-  B2.1).
+- Capture `GetStartPageToken()` **before** the initial Full Scan starts (or when auto-completing an empty-both-sides session).
+- **Poll triggers**, in addition to the timer (in `"multi"` mode). All coalesce into one pending `changes.list` poll in the coordinator, with `minPollSpacing` (5 s) so a burst of triggers costs one call:
+  - `TriggerEventSync(reason, path?)` from `file-open`, `active-leaf-change`, `layout-change` (tab close), desktop window `focus`, and `online` (flushes all `dirtyLocal` / debounced edits to `PriorityHigh` and requests a coalesced `changes.list` poll).
+  - Window or app becoming visible (`SetVisible(true, longAbsence)`: wakes idle-expired `dirtyLocal` and failed retries; when `longAbsence` is true, also runs `StartupLocalDiff` when `session.State == "done"` and closes the drain gate before polling).
+  - Start, login, **Resume sync** (the drain gate, §7), and `FlushPending(poll=true)`.
+- **Mode-driven polling schedule**:
+  - **`"single"` (Single active client, default)**: Periodic Drive polling timer is **disabled** (`armPollTimer` is a no-op). Drive is checked strictly on event-driven triggers above plus the periodic Full Scan timer.
+  - **`"multi"` (Multiple active clients)**: Fixed polling timer at `PluginSettings.DrivePollIntervalMs` (default `30000` ms / 30 s). No timer polls run while the window is hidden (`SetVisible(false)`); `SetVisible(true, ...)` polls immediately and re-arms the timer. The 1-minute heartbeat pauses while hidden and never resets the poll timer.
+  - Adaptive polling (`drivePollActiveMs` / `drivePollIdleMs`, `fastPollInterval`, `activityWindow`, `pollStep`, and `msgActivity`) is removed.
+- **Periodic Full Scan timer** (decoupled from polls so Single active client mode is never starved):
+  - When `session.State == "done"` and the window is visible, the coordinator arms a dedicated `scanTimer` for `max(0, FullScanIntervalMin - (now - session.LastCompletedAtMs))`. No Full Scan runs on startup unless already overdue (or required by initial sync); no 10-minute cross-session `autoScanRetrySpacing`.
 - Processes `ChangePage` entries:
   1. Check `foldersByID[change.FileID]` **before** inspecting `change.File` (permanently deleted folders with `removed: true` omit `file`).
      Update `folders` cache across all transitions: rename in place, move within sync root, move into sync root (walk subtree), move out of
@@ -225,18 +221,12 @@ type EventSink interface {
 - **`PriorityInteractive`**, above `PriorityHigh`: the file the user is looking at. A path enters it when it is in both `openPaths` and
   `pendingRemote` (either already queued lower and upgraded, or newly promoted). The active file is popped first. The lane is small by
   construction (open tabs only), so it cannot starve `PriorityHigh`.
-- **Nothing here delays plugin load**: `onload` starts no sync work; `start` returns once the DB is loaded, persisted `meta["retryPaths"]`
-  are re-seeded, and the local stat diff is queued (offline renames it finds are queued as actions, not mirrored inside `start`). Its
-  Drive work (account check, sync root, first token) runs as the startup system job. **Every loop start is a session start** (`Start`,
-  and the restart after a scope reset): the startup job, then a drain behind the closed gate; routine startups skip Full Scan once
-  `meta["fullScan"].Initialized` is true (relying on the persisted `changeToken`, `StartupLocalDiff`, and `meta["retryPaths"]`), running
-  a Full Scan only when uninitialized, when `FullScanIntervalMin` has elapsed (for initialized vaults, still spaced by internal 10-minute
-  retry spacing `autoScanRetrySpacing` across sessions; `!Initialized` resumes without waiting), when a change token is rejected, or on
-  manual **Scan now**. A **Scan now** from the
-  user doesn't wait. The duration of the startup catch-up (local diff plus first drain) is on the Sync status page
-  (`SyncStatusSnapshot.StartupCatchUp`). `ReturnToForeground(ctx, longAbsence)` re-runs `StartupLocalDiff` and closes the drain gate
-  before polling when returning after a long absence. The only thing that ever holds the user is the open-file lock, and only for one
-  file at a time.
+- **Nothing here delays plugin load**: `onload` starts no sync work; `start` returns once the DB is loaded, persisted `meta["retryPaths"]` are re-seeded, and—only when `session.State == "done"`—`StartupLocalDiff` is queued (offline renames it finds are queued as actions, not mirrored inside `start`). Its Drive work (account check, session/initial-sync check, sync root, first token) runs as the startup system job. **Every loop start is a session start** (`Start`, and the restart after a scope reset):
+  - **`session.State == "pending"`** (new DB, `DB_VERSION = 2` upgrade, `ResetSyncScope`, or manual **Reset sync history**): sets `awaitingInitialSync = true` (included in `blocked()`), skips `StartupLocalDiff`, and **does not** eagerly create the Drive sync root folder. Once logged in & online, `sysStartup` checks local in-scope count (`ListAllStats`) and Drive (`FindSyncRoot` + `ListChildren` if needed):
+    - If `!ForcePrompt` and (local is empty OR Drive root does not exist OR Drive root is empty): silently auto-confirms `Policy = "merge"`. If **both** local and Drive are empty, ensures Drive root, captures `GetStartPageToken()`, sets `session.State = "done"` and `LastCompletedAtMs = now`, and skips Full Scan. If one side has files, ensures Drive root, captures `GetStartPageToken()`, sets `session.State = "running"`, and starts initial Full Scan.
+    - Otherwise (`ForcePrompt == true` or both sides populated): keeps `awaitingInitialSync = true` and emits `GlobalStatusEvent.AwaitingInitialSync = true` so TS opens the Initial Sync modal immediately (running a bounded progressive `ListChildren` check up to a cap for `"Empty"` / `"Populated"` UI status).
+  - **`session.State == "running"`** (interrupted initial sync): skips `StartupLocalDiff`, resumes the persisted `Policy` and `NextFolderID` cursor automatically without re-prompting, drains behind the closed gate, and completes the initial Full Scan.
+  - **`session.State == "done"`** (consistent existing DB): normal startup catch-up (`StartupLocalDiff` + closed-gate drain), skipping Full Scan unless the dedicated periodic Full Scan timer (`FullScanIntervalMin` since `LastCompletedAtMs`) is due. The duration of the startup catch-up (local diff plus first drain) is on the Sync status page (`SyncStatusSnapshot.StartupCatchUp`). `ReturnToForeground(ctx, longAbsence)` re-runs `StartupLocalDiff` (when `session.State == "done"`) and closes the drain gate before polling when returning after a long absence, and flushes any `dirtyLocal` entries whose wall-clock idle age reached `localMaxWaitMs` plus wakes failed retries. The only thing that ever holds the user is the open-file lock, and only for one file at a time.
 - **Queue deduplication & per-path execution lock**:
   - `queued map[string]*Task` indexes items currently waiting in either lane (`High` or `Bulk`).
   - `inFlight map[string]bool` tracks paths currently executing in a worker; tasks are removed from `queued` upon worker pickup.
@@ -263,7 +253,7 @@ One goroutine, the **coordinator**, owns all scheduling state; workers do the I/
   - **Coordinator** (one, for the engine's lifetime): a `select` loop over its inbox channel and its timers (poll cadence, heartbeat).
     It owns the lanes and the `queued` / `inFlight` maps, path leases, debounce entries, pending deletes and creates, the echo maps,
     in-session delete marks, deferred folder-trash checks, the active change batch, Full Scan and poll scheduling, settings, and every
-    hold (paused, `NeedsLogin`, login pending, offline, sync root trashed or missing, mass-missing guard). Nothing else touches them, so
+    hold (paused, `NeedsLogin`, login pending, `awaitingInitialSync`, offline, sync root trashed or missing, mass-missing guard, `pendingInitialDeletes`). Nothing else touches them, so
     they need no mutex.
   - **File workers** (`WorkerCount`, default 3): each loops on a job channel fed by the coordinator and reports `JobDone`.
   - **System worker** (one): runs poll and Full Scan jobs, so a long scan never takes every file worker, a poll never waits behind a
@@ -322,11 +312,7 @@ One goroutine, the **coordinator**, owns all scheduling state; workers do the I/
     30 days to restore the folder, which brings them back down). Uploads of new notes are refused while it is trashed (a file created inside a
     trashed folder is trashed itself, and would then be deleted locally): `pushNewLocalFile` asks Drive each time (`checkSyncRoot`), so the
     hold lifts as soon as the folder is restored. `syncRootTrashed` only dedupes the persistent Notice.
-- **`FlushHighPriority(ctx)` & `FlushPath(ctx, relPath)`**: Both first drain the `eventCh` FIFO barrier so any preceding
-  `vault.on('modify')` reaches the coordinator before flushing timers. `FlushHighPriority` cancels/fires all active local debounce
-  timers immediately and blocks until `PriorityHigh` queue and in-flight High tasks drain to 0 (called on `visibilitychange` hide and
-  desktop `blur`). `FlushPath` cancels/fires `relPath`'s active debounce (if any) and enqueues `relPath` immediately at `PriorityHigh`
-  without blocking for upload completion (called when leaving a file via `active-leaf-change` or closing the active tab).
+- **`TriggerEventSync(ctx, reason, path)` & `FlushPending(ctx, poll)`**: Both drain the `eventCh` FIFO barrier so any preceding `vault.on('modify')` reaches the coordinator first, then flush all `dirtyLocal` paths, active local debounces, and held pending deletes onto `PriorityHigh`. `TriggerEventSync` returns immediately and asks the coordinator for a coalesced `changes.list` poll (`minPollSpacing = 5 s`), used on `file-open` (with `path` to prioritize untouched files during initial sync), `active-leaf-change`, `layout-change` (tab close), desktop `focus`, and `online`. `FlushPending(ctx, poll)` blocks until `PriorityHigh` drains: `poll=false` is used on `visibilitychange` `hidden` and desktop `blur` settle; `poll=true` first waits for a `changes.list` poll (unless deferred behind an active Full Scan) and is used on `quit`, the **Sync** indicator click, and Sync Status **Flush and sync now**. (`FlushPath` / `msgFlushPath` are removed.)
 
 ## 4. Self-Contained Task Execution & Resolution Pipeline
 
@@ -367,7 +353,7 @@ and which wait for the user is decided per entry in §8; the rules below are the
    - **Primary Drive file**: when several Drive files share the path, the one with the smallest ID receives the result and the others
      are trashed after it is written (§7, Convergence). This choice only decides which file ID survives. Which *content* survives is
      decided by the rule below, and timestamps take part in that only under `Keep newest` / `Keep oldest`, where the user asked for it.
-   - **`Merge (text only)`**: Skip if `DisableTextMerge` or non-text extension. Pre-fetch all Drive version contents + `DownloadRevision(fileID,
+   - **`Merge (text only)`**: Skip if not in `SyncResolution` or non-text extension. Pre-fetch all Drive version contents + `DownloadRevision(fileID,
      LastSyncedRevisionID)` **before** locking. Inside `WithOpenFileLock`, re-read local, run N-way merge (clean text uses 3-way `diff3`; any
      marker-bearing text uses `nway` `ReconcileText` union, never raw `diff3`), write local. Release lock, re-check `GetFileMeta(fileID).
      headRevisionId` immediately before `UpdateFile` (re-run merge if Drive changed in the meantime), upload merged result to primary Drive file,
@@ -414,21 +400,18 @@ and which wait for the user is decided per entry in §8; the rules below are the
   then the local file, then the record. Drive goes first because it can fail; a Drive 404 counts as already gone. On any failure the record,
   and so the conflict, stays listed, usually with the local file untouched.
 
-## 5. Full Scan Walker
+## 5. Full Scan Walker & Initial Sync Policy Execution
 
-- **Triggers**: initial uninitialized vaults (`!Initialized`, resuming immediately without retry spacing), the periodic audit timer
-  (`FullScanIntervalMin`, spaced by internal 10-minute `autoScanRetrySpacing` across sessions), rejected `changes.list` tokens, and the
-  manual `Full Scan` command. Routine initialized startups skip Full Scan and rely on `changes.list` + `StartupLocalDiff` + persisted
-  `meta["retryPaths"]`.
-- **Pause coupling**: checks the holds before each folder; when sync is paused (or otherwise held) the scan stops, keeping its cycle
-  position, and the next scan continues the cycle (zero Drive API calls while paused). (Earlier wording said it parked on a resume
-  signal; the code returns, and the round-robin cursor makes that equivalent.)
-- **Round-robin cycle** (decided 2026-12-02, replacing a randomized order): a scan is one cycle over every known Drive folder ID (the
-  sync root and the cached `FolderRecord`s) sorted by ID. It starts at `meta["fullScan"].NextFolderID`, records the next ID after each
-  folder it finishes, wraps from the end of the list to the start, and stops back at the folder this session started from. Folders done
-  in an earlier session are visited again (they may have changed), short sessions continue the cycle instead of starting over, and a
-  folder interrupted mid-listing is rescanned. Folders found during the cycle are added to it; a cached folder Drive no longer has is
-  forgotten. Only a full cycle sets `Initialized` and `LastCompletedAtMs`.
+- **Triggers**: initial sync (`session.State == "running"`), the dedicated periodic audit timer (`FullScanIntervalMin` since `session.LastCompletedAtMs`, no 10-min `autoScanRetrySpacing`), rejected `changes.list` tokens, and the manual `Full Scan` command. Routine startups with `session.State == "done"` skip Full Scan unless the periodic timer is due.
+- **Initial Sync Policies (`ConfirmInitialSync` / `ResolveInitialDeleteGuard`)**:
+  - Only active while `session.State == "running"`, `rec.LastSynced == nil`, and `path` is not marked in `postStartLocal` (or local `mtimeMs < session.StartedAtMs`). Post-start user edits/creates, periodic scans, and manual scans always use `"merge"`.
+  - **`"merge"`**: standard §4 resolution pipeline (`SyncResolution`).
+  - **`"preferDrive"`**: identical checksums re-baseline without transfer; 1 live Drive file overwrites local under `WithOpenFileLock` (even if local differs) and updates `LastSynced`; `>1` Drive duplicates fall back to normal `SyncResolution`/`Manual`; Drive-only files download; local-only files either upload (`!DeleteUnmatched`) or enter `initialDeleteCandidates` (`DeleteUnmatched`).
+  - **`"preferLocal"`**: identical checksums re-baseline without transfer; local file uploads to primary Drive file (smallest ID) and trashes extra Drive duplicates; local-only files upload; Drive-only files either download (`!DeleteUnmatched`) or enter `initialDeleteCandidates` (`DeleteUnmatched`).
+  - **20-file mass-deletion guard on `DeleteUnmatched`**: `initialDeleteCandidates` are held until the initial Full Scan cycle finishes (`complete == true`). If `<= 20` or `DeleteUnmatchedConfirmed == true`, they are moved to native trash (`VaultPort.Trash` / stamped `DrivePort.TrashFile`). If `> 20` and `!DeleteUnmatchedConfirmed`, the engine pauses, records `PendingInitialDeletes{Count, Side}` (included in `GlobalStatusEvent`), and emits a persistent Notice naming the exact count `N`; `ResolveInitialDeleteGuard(confirmDelete)` either sets `DeleteUnmatchedConfirmed = true` and resumes trashing them, or clears `DeleteUnmatched` and resumes syncing them normally.
+  - **Clean completion invariant**: `session.State` flips to `"done"` (recording `LastCompletedAtMs`) **only** once the initial Full Scan cycle finishes (`complete == true`), no `PendingInitialDeletes` confirmation is outstanding, **and** all queued initial-scan tasks have drained (so workers never lose the active policy mid-queue).
+- **Pause coupling**: checks the holds before each folder; when sync is paused (or otherwise held) the scan stops, keeping its cycle position, and the next scan continues the cycle (zero Drive API calls while paused).
+- **Round-robin cycle**: a scan is one cycle over every known Drive folder ID (the sync root and the cached `FolderRecord`s) sorted by ID. It starts at `meta["session"].NextFolderID`, records the next ID after each folder it finishes, wraps from the end of the list to the start, and stops back at the folder this session started from. Folders done in an earlier session are visited again (they may have changed), short sessions continue the cycle instead of starting over, and a folder interrupted mid-listing is rescanned. Folders found during the cycle are added to it; a cached folder Drive no longer has is forgotten. Only a full cycle advances `LastCompletedAtMs` (and, when initial tasks drain, marks `session.State = "done"`).
   - Local files absent on Drive are found per directory, once every Drive folder at that path has been listed this session; local files
     in a directory with no Drive folder are found in a final pass that needs no Drive call. Missing files from the whole session still
     go past the mass-deletion guard together.
@@ -456,10 +439,9 @@ and which wait for the user is decided per entry in §8; the rules below are the
 - `SessionResolutions`: counters reset at plugin load (`Merged`, `KeptNewer`, `KeptOlder`, `KeptLocal`, `KeptDrive`, `Pushed`, `Pulled`, `Trashed`,
   `Renamed`, `ManualFlagged`).
 - `Conflicts`: `{Markers int, Versions int, Missing int, Total int}` (from `Cache.conflictPaths`).
-- **Global indicator push (`EventSink.EmitGlobalStatus`)**: Emits `GlobalStatusEvent{Paused, NeedsLogin, ConflictsTotal}` immediately on any
-  `Paused`, `NeedsLogin`, or `Conflicts.Total` transition **plus a 1-minute heartbeat** so the global indicator cannot go stale.
-- **Sync Status pull (`Engine.GetStatusSnapshot`)**: No Go-side 1 Hz ticker. While the Sync Status window is open, its autorefresh countdown
-  timer (≥ 1 s) and Refresh button pull `SyncStatusSnapshot` O(1) from Go memory; zero snapshot traffic occurs when closed.
+- `AwaitingInitialSync bool`, `PendingInitialDeletes *InitialDeleteGuard` (in `GlobalStatusEvent`; `SyncStatusView` reads `continuousSyncMode` from `PluginSettings` directly).
+- **Global indicator push (`EventSink.EmitGlobalStatus`)**: Emits `GlobalStatusEvent{Paused, NeedsLogin, AwaitingInitialSync, PendingInitialDeletes, ConflictsTotal, PendingWork, CatchingUp}` immediately on any status transition **plus a 1-minute heartbeat** so the global indicator cannot go stale.
+- **Sync Status pull (`Engine.GetStatusSnapshot`)**: No Go-side 1 Hz ticker. While the Sync Status window is open, it polls `SyncStatusSnapshot` O(1) from Go memory every 2 s (and on `globalStatus` events) without a Refresh button; zero snapshot traffic occurs when closed.
 - **Logging stream**: Go retains an in-memory ring buffer for hydration on open and pushes `EmitLog` only while a Logging view is subscribed.
 
 ### Native Go Test Suite (`go test ./go/syncengine/...`)
@@ -472,14 +454,12 @@ and which wait for the user is decided per entry in §8; the rules below are the
   `PriorityInteractive` while in `pendingRemote`; it is released at `OpenLockTimeoutMs` with the file untouched, and edits typed after
   the release are merged; `0` or an absent `pendingRemote` entry never locks before the download; opening a file requests a poll
   without blindly enqueueing `TaskSync`.
-- Interactive lane, gate and start (`interactive_test.go`, `gate_test.go`, `drivefeed_test.go`, `cadence_test.go`, `loops_test.go`):
+- Interactive lane, gate, initial sync, continuous modes, and start (`interactive_test.go`, `gate_test.go`, `drivefeed_test.go`, `cadence_test.go`, `loops_test.go`, `initialsync_test.go`):
   `PriorityInteractive` preempts `PriorityHigh`, active file first; **everything** (except the startup system job) waits while the drain
-  gate is closed; `pendingRemote` is filled per page and by Full Scan, and cleared on a task's success; `start` returns before the
-  first `changes.list` call; the poll cadence on a virtual clock; a failing path doesn't hold back the token and is persisted in
-  `meta["retryPaths"]` before the token commits; periodic Full Scan respects internal `autoScanRetrySpacing` while `!Initialized` resumes
-  without waiting (`fullscan_test.go`) without running on initialized routine startups; 1-minute heartbeat pauses while hidden and catches
-  up on `SetVisible(true)` (`cadence_test.go`); `FlushPath` drains the `eventCh` barrier and enqueues only the target path and
-  `ReturnToForeground(ctx, true)` closes the gate + runs `StartupLocalDiff` (`loops_test.go`); review-round regressions (`review4b_test.go`).
+  gate is closed or `awaitingInitialSync` is true; `pendingRemote` is filled per page and by Full Scan, and cleared on a task's success; `start` returns before the
+  first `changes.list` call; Single active client mode (`dirtyLocal`, `localMaxWaitMs` trailing idle timer, no periodic poll timer, mobile `SetVisible(true)` wall-clock idle flush + retry wake) vs. Multiple active clients mode (per-path debounce + fixed `drivePollIntervalMs` timer); a failing path doesn't hold back the token and is persisted in
+  `meta["retryPaths"]` before the token commits; initial sync session detection (auto-merge when empty, empty-both-sides skips Full Scan, `ForcePrompt` always prompts, `preferDrive` / `preferLocal` with `postStartLocal` protection, `>20` `DeleteUnmatched` mass-deletion guard pause/confirm, and `State = "done"` only after initial tasks drain); periodic Full Scan respects `FullScanIntervalMin` from `LastCompletedAtMs` without running on routine startups; 1-minute heartbeat pauses while hidden and catches
+  up on `SetVisible(true)` (`cadence_test.go`); `TriggerEventSync` drains the `eventCh` barrier, flushes all `dirtyLocal`/debounces, and requests a coalesced poll; `ReturnToForeground(ctx, true)` closes the gate + runs `StartupLocalDiff` (`loops_test.go`).
 - N-version resolution: duplicate Drive files folded by `Merge`, skipped by `Keep Drive` to fall through to `Manual resolution`.
 - Modify-vs-delete and missing-without-trash → `Conflict{Kind: "missing"}`; a Drive `404` flags `missing`, never a local trash; a path
   already flagged `missing` is never deleted automatically.
@@ -538,8 +518,9 @@ Written in the same request as the change they describe. Keys are short because 
 
 ### Fresh on Focus (Client Starts Editing a File Another Client Changed)
 
-- `file-open`, `active-leaf-change`, and desktop `focus` trigger a `changes.list` poll (§2), and any pending change for an open tab enters
+- `file-open`, `active-leaf-change`, `layout-change` (tab close), and desktop `focus` call `TriggerEventSync(ctx, reason, path?)` (which flushes `dirtyLocal`/debounces and requests a coalesced `changes.list` poll, §2), and any pending change for an open tab enters
   `PriorityInteractive` (active file first).
+- During an active initial sync (`session.State == "running"`), `TriggerEventSync(ctx, "open", path)` on an untouched file (`LastSynced == nil`, not `postStartLocal`) also promotes that path directly to `PriorityInteractive` (with early lock for `"merge"` / `"preferDrive"`, never for `"preferLocal"`).
 - If the local file is unchanged since its baseline, the newer Drive content replaces it under `WithOpenFileLock` before the user types.
 - Obsidian cannot hold back typing while that runs. Edits made in the gap make the same file a content conflict (C1), so the merge path
   is required regardless of how fast notification is.

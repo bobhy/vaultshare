@@ -18,18 +18,14 @@ Note: `manifest.json` has `minAppVersion: "1.13.0"` and `isDesktopOnly: false` (
    - Register `vault` events (`create`, `modify`, `delete`, `rename`), `workspace.on('file-open')`, `document` `visibilitychange`, and
      desktop (`!Platform.isMobile`) `window` `blur` / `focus` (`src/sync-triggers.ts`):
      - On `hidden`: record `hiddenAt = Date.now()`, call `bridge.setVisible(false)` first (never after the flush, so a newer visible
-       state is never overwritten), then save dirty open editors (`saveOpenEditors`) before calling `bridge.flushHighPriority()`.
+       state is never overwritten), then save dirty open editors (`saveOpenEditors`) before calling `bridge.flushPending({ poll: false })`.
      - On `visible`: compute `longAbsence = hiddenAt > 0 && Date.now() - hiddenAt >= 300_000` (5 min), reset `hiddenAt`, and call
-       `bridge.setVisible(true, longAbsence)`. Right after `bridge.start`, call `reportVisibility` once because the engine assumes
+       `bridge.setVisible(true, longAbsence)` (wakes idle-expired `dirtyLocal` and failed retries; requests a poll). Right after `bridge.start`, call `reportVisibility` once because the engine assumes
        visible and a hide during startup reached no engine.
-     - On desktop `blur`: start a 10 s settle timer that calls `saveOpenEditors` + `bridge.flushHighPriority()`, cancelled if `focus`,
+     - On desktop `blur`: start a 10 s settle timer that calls `saveOpenEditors` + `bridge.flushPending({ poll: false })`, cancelled if `focus`,
        `visible`, or unload occurs first.
-     - When leaving a file (`workspace.on('active-leaf-change')`, or when `layout-change` sees the previous active file is no longer
-       shown): save dirty editors for that file (`saveFileEditors`) and call `bridge.flushPath(leftPath)`.
-   - Also register the Drive poll triggers of `sync-engine-design.md` §2 (`src/sync-triggers.ts`), calling
-     `bridge.requestPoll(reason)`: `window` `online` (`"online"`), desktop `window` `focus` (`"focus"`), and
-     `workspace.on('active-leaf-change')` (`"focus"`). `file-open` needs no extra call: Go triggers a poll from the `"open"` vault event,
-     and `visibilitychange` (`visible`) triggers a poll (and optional local scan on `longAbsence`) inside `setVisible`.
+     - On `file-open`, `active-leaf-change`, or `layout-change` (when leaving/closing an active file): save dirty editors for the previous file (`saveFileEditors`), push `setOpenPaths(...)`, and call a single RPC `bridge.triggerEventSync({ reason: 'open', path })` (on `file-open`) or `bridge.triggerEventSync({ reason: 'focus' })` (on `active-leaf-change` / `layout-change`).
+   - Also register `window` `online` and desktop `window` `focus` (`src/sync-triggers.ts`), calling `bridge.triggerEventSync({ reason: 'online' | 'focus' })`.
      All use `this.registerDomEvent` / `this.registerEvent`, and do nothing until the engine has started (a trigger never starts Wasm).
    - Call `bridge.setOpenPaths(...)` once after `bridge.start`, on every `workspace.on('layout-change')`, and on `workspace.on('file-open')`
      (`src/ui/open-paths.ts`; see the RPC table).
@@ -44,16 +40,18 @@ Runtime validators in `src/wasm/validators.ts` narrow parsed JSON without `any`.
 
 | Method | Payload → Result | Notes |
 | :--- | :--- | :--- |
-| `start` | `PluginSettings` → `GlobalStatusEvent` | Loads IDB + refresh token; runs startup stat diff; starts engine/poller. |
+| `start` | `PluginSettings` → `GlobalStatusEvent` | Loads IDB + refresh token; runs startup stat diff (when `session.State == "done"`); starts engine/poller. |
 | `updateSettings` | `PluginSettings` → `{}` | Reconfigures timers, `MaxPendingRequests`, `SyncResolution` live. |
 | `setRefreshToken` | `{token}` → `GlobalStatusEvent` | Stores in `SecretStorage`, clears `NeedsLogin`, triggers immediate sync. |
 | `logout` | `{}` → `GlobalStatusEvent` | Clears local SecretStorage secret (no Google `/revoke`), enters `NeedsLogin`. |
-| `onVaultEvent` | `VaultEventPayload` → `{}` | `kind`: `"open"\|"create"\|"modify"\|"delete"\|"rename"`. |
-| `flushHighPriority` | `{}` → `{drained: bool, driveCheck: ""}` | Drains the `eventCh` barrier, cancels local debounces, and waits for High-pri queue + in-flight High. Used on hide and desktop blur (after TS saves open editors). |
-| `flushPath` | `{path}` → `{}` | Drains the `eventCh` barrier and cancels/enqueues `path`'s active local debounce (if any) at `PriorityHigh` without waiting for upload completion. Used when leaving a file (`active-leaf-change` / closing the active tab). |
-| `flushAndPoll` | `{}` → `{drained: bool, driveCheck: string}` | **Flush pending sync** (command, pending-work indicator, Sync status page; `src/ui/flush-pending.ts`): like `flushHighPriority`, but first asks for a `changes.list` poll and waits for that poll to finish, so what it found is drained too. The poll goes ahead of a due Full Scan; if a scan is already running it isn't waited for (`driveCheck: "deferred"`, the poll runs after the scan) and only local work is flushed. `driveCheck` is `DRIVE_CHECK.done`, `failed` (Drive unreachable) or `deferred` (generated from Go's `settings.DriveCheck*`). TS saves open editors first; when the engine isn't running, paused or signed out it only shows a notice saying why; otherwise one notice for a failed check, undrained work or a deferred check, none on success. Go: `Engine.FlushAndPoll`. |
-| `setVisible` | `{visible, longAbsence?}` → `{}` | Window visibility: while hidden no timer polls run; `true` calls `ReturnToForeground(ctx, longAbsence)` (polls immediately, and when `longAbsence` is true, also runs `StartupLocalDiff` and closes the drain gate). Go: `Engine.SetVisible` / `Engine.ReturnToForeground`. |
-| `requestPoll` | `{reason}` → `{}` | `reason`: `"visible"\|"online"\|"focus"`. Asks the coordinator for a `changes.list` poll and returns at once; Go coalesces bursts and ignores it while paused or `NeedsLogin`. `"visible"` also restarts the poll timer, which stops while hidden. |
+| `clearAllState` | `{}` → `GlobalStatusEvent` | Halts workers under epoch barrier, clears sync state via `ClearAll` (retaining `driveAccount`, setting `session = {State: "pending", ForcePrompt: true}`), and restarts in `awaitingInitialSync` state so the Initial Sync modal opens. |
+| `onVaultEvent` | `VaultEventPayload` → `{}` | `kind`: `"create"\|"modify"\|"delete"\|"rename"` (filesystem mutations only). |
+| `triggerEventSync` | `{reason, path?}` → `{}` | `reason`: `"open"\|"focus"\|"online"`. Drains `eventCh`, flushes all `dirtyLocal`/debounced paths to `PriorityHigh`, and requests a coalesced `changes.list` poll (`minPollSpacing = 5 s`), returning at once. Optional `path` on `"open"` prioritizes an untouched file at `PriorityInteractive` during `session.State == "running"` (with `EarlyLock` for `"merge"` / `"preferDrive"`). |
+| `flushPending` | `{poll, timeoutMs?}` → `{drained: bool, driveCheck: string}` | Drains `eventCh`, flushes all `dirtyLocal`/debounces/held deletes, and blocks until `PriorityHigh` drains (bounded by `timeoutMs` when set). `poll: false` is used on `hidden` and desktop `blur` (`driveCheck: ""`). `poll: true` is **Flush pending sync** (command, **Sync** indicator, Sync status page, `quit`): requests a `changes.list` poll first and waits for it (or returns `driveCheck: "deferred"` behind a running Full Scan, flushing local work only). TS saves open editors first; when paused, signed out, or `awaitingInitialSync`, a notice explains why; otherwise one notice on failed check, undrained work, or deferred check, none on success. Go: `Engine.FlushPending`. |
+| `setVisible` | `{visible, longAbsence?}` → `{}` | Window visibility: while hidden no timer polls run; `true` calls `ReturnToForeground(ctx, longAbsence)` (flushes idle-expired `dirtyLocal` + wakes retries, polls immediately, and when `longAbsence` is true and `session.State == "done"`, also runs `StartupLocalDiff` and closes the drain gate). Go: `Engine.SetVisible` / `Engine.ReturnToForeground`. |
+| `getInitialSyncSummary` | `{}` → `InitialSyncSummary` | Returns qualitative local status (`"empty"\|"populated"`) and progressive Drive status (`"scanning"\|"notCreated"\|"empty"\|"populated"`), starting/polling the bounded BFS Drive probe up to its cap. |
+| `confirmInitialSync` | `{policy, deleteUnmatched}` → `GlobalStatusEvent` | Persists `SessionMeta` (`"merge"\|"preferDrive"\|"preferLocal"`, `DeleteUnmatched`, `StartedAtMs`), ensures sync root, captures `GetStartPageToken()`, clears `awaitingInitialSync`, and starts initial Full Scan (or finishes immediately if both sides are empty under `"merge"`). |
+| `resolveInitialDeleteGuard` | `{confirmDelete}` → `GlobalStatusEvent` | Resolves `pendingInitialDeletes` (`>20` unmatched files): `true` sets `DeleteUnmatchedConfirmed` and resumes trashing them; `false` clears `DeleteUnmatched` and resumes syncing them normally. |
 | `pause` / `resume` | `{}` → `GlobalStatusEvent` | Persists `engineState.Paused`; pauses/resumes workers and Full Scan. |
 | `startFullScan` | `{}` → `{}` | Manually triggers Full Scan walker (`PriorityBulk`). |
 | `getStatusSnapshot` | `{}` → `SyncStatusSnapshot` | O(1) read from Go memory; polled by `SyncStatusView` only while open. |
@@ -106,13 +104,8 @@ numeric bounds `NormalizeSettings` enforces, used as the settings controls' min/
 
 - **Placement**: Single `addStatusBarItem()` on desktop; when `Platform.isMobile`, rendered as a persistent floating pill (`vaultshare-mobile-pill`, positioned above the phone navbar on `.is-phone` and bottom-right on tablet, removed on `onunload`) in addition to the mobile ribbon menu actions (since modern Obsidian Mobile hides the left `.side-dock-ribbon`).
 - **Three-part layout**:
-  - **Engine icon (left)**: shows **paused**, **running**, or **needs login** (Full Scan omitted to keep it clean). Click opens/focuses
-    `SyncStatusView` (or Settings login when `NeedsLogin`).
-  - **Pending work (middle; on mobile its own ribbon icon)**: `GlobalStatusEvent.pendingWork`, the number of files with event-driven
-    Drive work pending (edits in the hold-down, deletes awaiting rename matching, queued or running tasks other than Full Scan), shown
-    as a count; also active during the startup catch-up (`catchingUp`, reported only while sync can run: not when paused, signed out or
-    offline). A running task counts once by its target path, however many paths it locks. Faint when idle: safe to close Obsidian. While paused the count
-    shows as usual. Click runs **Flush pending sync** (`flushAndPoll`). Rewrite plan P8.4.
+  - **Engine icon (left)**: shows **paused**, **running**, **needs login**, or **setup required** (`awaitingInitialSync`) (Full Scan omitted to keep it clean). Click opens/focuses `SyncStatusView` (or Settings login when `NeedsLogin`, or Initial Sync modal when `awaitingInitialSync`).
+  - **Sync (middle; on mobile its own ribbon icon)**: icon + `"Sync"` label (+ count when `pendingWork > 0`) on desktop status bar and mobile floating pill; compact icon on mobile ribbon with count shown in tooltip on hover (`"Sync"` / `"Sync (N pending)"`). **Always normal text color (`--text-normal`)** — never faint (`--text-faint`) or idle-dimmed, so the user always knows they can click to sync. Counts `GlobalStatusEvent.pendingWork` (`dirtyLocal`, debounces, deletes awaiting rename matching, queued or running tasks other than Full Scan) and reflects `catchingUp` during startup catch-up. Click opens the Initial Sync modal if `awaitingInitialSync`, otherwise runs **Flush pending sync** (`flushPending({ poll: true })`).
   - **Conflict badge (right, hidden when `conflictsTotal === 0`)**: high-contrast pill `⚠ <N>`. Click runs `Reconcile conflicts`.
 - **Freshness**: Driven by `GlobalStatusEvent`, which Go re-checks after every coordinator message and pushes when it changed, plus the
   1-minute Go heartbeat. The pending-work count walks every queued path, so it is recomputed at most every 250 ms (and with any other
@@ -120,15 +113,21 @@ numeric bounds `NormalizeSettings` enforces, used as the settings controls' min/
 
 ## 5. Workspace Views (`ItemView` in `src/ui/`)
 
+### Initial Sync Modal (`src/ui/initial-sync-modal.ts`)
+- Opens automatically when `GlobalStatusEvent.awaitingInitialSync` transitions to `true` (and on demand via **Sync** / engine indicator click, `SyncStatusView`, or the **Reset sync history and run initial sync** command).
+- Displays qualitative status for both stores (`Empty` / `Populated` for Local immediately; `Scanning...` → `Not created yet` / `Empty` / `Populated` for Drive via `getInitialSyncSummary` polling while open, bounded up to a cap).
+- Policy choices: **Merge local and Drive**, **Prefer Drive** (with `Keep local-only files` / `Move local-only files to trash`), and **Prefer local** (with `Keep Drive-only files` / `Move Drive-only files to trash`).
+- **Start sync** is enabled immediately (clicking cancels any ongoing Drive inventory scan and calls `confirmInitialSync`); **Cancel** leaves sync on hold (`awaitingInitialSync: true`).
+
 ### `SyncStatusView` (`src/ui/sync-status-view.ts`)
 - **Layout**: Settings-matched typography (`--font-interface`, `--font-ui-medium`, `--font-ui-small`, `--background-secondary` cards), with
-  each action button placed at the top right of its card: **Pause / Resume / Log in** (Engine), **Scan now** (Full scan), **Flush and sync
-  now** (Queues and latency — cancels local debounces, calls `flushHighPriority()`, displays `"Synced — safe to switch"` confirmation), and
+  each action button placed at the top right of its card: **Pause / Resume / Log in / Choose initial sync** (Engine), **Scan now** (Full scan), **Flush and sync
+  now** (Queues and latency — saves open editors and calls `flushPending({ poll: true })`), and
   **Reconcile (N)** (Conflicts, when `total > 0`).
+- **Initial-sync mass-deletion guard banner**: When `pendingInitialDeletes` is present (`>20` unmatched files awaiting confirmation), displays the count `N` and side (`local` / `Drive`) with **Move N files to trash** and **Keep files instead** (`resolveInitialDeleteGuard`).
 - **Live updates**: Subscribes to `globalStatus` events and polls `bridge.getStatusSnapshot()` every 2 s via `registerInterval` (stops in
   `onClose()`), updating values and progress in place without a **Refresh** button or DOM rebuilds.
-- **Displays**: Full Scan status + progress bar + `files/s`; High & Bulk queue counts + In-flight count; High-pri latency (`EWMA`, `Last`,
-  `Max` tooltip); session resolution counters; conflict counts by kind (`Markers`, `Versions`, `Missing`).
+- **Displays**: Continuous sync mode (`Single active client` / `Multiple active clients`), Full Scan status + progress bar + `files/s`; High & Bulk queue counts + In-flight count; High-pri latency (`EWMA`, `Last`, `Max` tooltip); session resolution counters; conflict counts by kind (`Markers`, `Versions`, `Missing`).
 
 ### `LogView` (`src/ui/log-view.ts`)
 - Ported from `../vault-share` log UI + severity filter (`DEBUG` / `INFO` / `WARNING` / `ERROR`), **Clear**, and synced **Pause / Resume**.
@@ -141,11 +140,11 @@ numeric bounds `NormalizeSettings` enforces, used as the settings controls' min/
   trashed/missing flag), non-modal **Preview** (lazy-fetched via `getConflictContent`), and **Keep local** / **Keep Drive** per candidate (no
   rename control). Below the candidates: **Merge all versions** when `ConflictItem.mergeable`, and **Delete everywhere**. Leaving the item
   (**Next**, **Skip**, closing the tab) defers it: it stays listed.
-- **Text marker conflicts**: For `.md` notes, opens in an editor tab and jumps to the first marker via `Next conflict marker`. For non-`.md`
+- **Text marker conflicts**: For `.md` notes, opens in an editor tab and jumps to the first marker via **Find next conflict**. For non-`.md`
   text files (which Obsidian does not open natively in `MarkdownView`), `ReconcileView` renders an inline segment chooser for plain markers.
 - **CM6 extension** (ported from `../vault-share/src/ui/conflict-marker-navigator.ts`): Highlights conflict regions and floats a CM6 panel (top
   on desktop, bottom on mobile) with per-segment buttons (`base`, `A1`, `A2`, ..., `Next`, `Prev`). Commands: **Reconcile conflicts**,
-  **Next conflict marker**, **Previous conflict marker**.
+  **Find next conflict**, **Find previous conflict**.
 
 ## 6. Declarative Settings Tab (`src/settings.ts`)
 
@@ -155,26 +154,22 @@ Path A (`minAppVersion: "1.13.0"`): implement `getSettingDefinitions()` only (no
   - `syncRootFolder` (default sanitized vault name → `My Drive/VaultShare/<syncRootFolder>`; changing resets local sync history after confirmation).
   - **Trash safety check**: visible warning notice row when Obsidian's trash setting is not `.trash`. Because `Vault.getConfig` and `trashOption` are not public in `obsidian.d.ts`, defensively read `${app.vault.configDir}/app.json` via `vault.adapter.read` (treating missing `trashOption` as system trash).
   - `maxPendingRequests` slider (`SETTINGS_LIMITS`).
-- **Sync conflict handling** (*When both local and Drive file have changed since last sync*):
-  - **Merge text files** toggle: controls `'merge'` first in `syncResolution` and keeps `disableTextMerge` in sync.
+- **Continuous sync & conflict handling** (*Sync mode and conflict rules*):
+  - **Continuous sync mode** dropdown (`continuousSyncMode`: `'single'` **Single active client** [default] vs. `'multi'` **Multiple active clients**).
+  - **Merge text files** toggle: controls whether `'merge'` is first in `syncResolution` (no separate `disableTextMerge` field).
   - **Non-text conflict handling** dropdown: `None (manual only)`, `Keep newest`, `Keep oldest`, `Keep local`, or `Keep Drive` (single fallback rule in `syncResolution` before `'manual'`, used for non-text files or when text merge is disabled).
   - **Manual resolution** read-only row (`Always enabled` badge) reminding the user unresolved conflicts always go to **Reconcile conflicts**.
-- **Timers**: `localDebounceMs` (default 30000), `localMaxWaitMs` (default 300000), `openLockTimeoutMs`, `quitFlushTimeoutMs`, `drivePollActiveMs` (default 60000), `drivePollIdleMs` (default 600000), `fullScanIntervalMin`. Bounds come from `SETTINGS_LIMITS`. Declarative definitions only: `minAppVersion` is 1.13.0, so there is no `display()` fallback.
+- **Timers**: `localDebounceMs` (default 30000; Multiple active clients mode only), `localMaxWaitMs` (default 300000; cap in Multiple mode, trailing idle-flush delay in Single mode), `openLockTimeoutMs`, `quitFlushTimeoutMs`, `drivePollIntervalMs` (default 30000; Multiple active clients mode only), `fullScanIntervalMin` (default 1440; periodic Full Scan timer, no 10-minute cross-session retry spacing). Bounds come from `SETTINGS_LIMITS`. Declarative definitions only: `minAppVersion` is 1.13.0, so there is no `display()` fallback.
   - `openLockTimeoutMs` (**Open file wait limit**; default 5000, `0` = never make the user wait, max 60000): the
     longest the **Synchronizing...** overlay holds a newly opened file while a known Drive change is fetched.
   - `quitFlushTimeoutMs` (**Quit flush timeout**; default 5000, `0` = skip flushing on quit, max 60000): max time `workspace.on('quit', tasks)`
-    waits to save open editors, poll `changes.list`, and flush high-priority work (`flushAndPoll(timeoutMs)`). In `finally`, captures the
+    waits to save open editors, poll `changes.list`, and flush high-priority work (`flushPending({ poll: true, timeoutMs })`). In `finally`, captures the
     last 5 s of `LogEntry` records (plus any timeout/error entry) into vault `localStorage` (`vaultshare:prevQuitLogs`); on the next
     `start()`, the engine replays them into the fresh log, writes `Welcome to VaultShare v<version>`, and continues initializing.
-  - Automatic Full Scans keep an internal 10-minute spacing across sessions when retrying an overdue periodic scan (skipped when `!Initialized`; **Scan now** isn't held back).
-  - No other new setting: `drivePollActiveMs` caps the timer interval while the user is editing and `drivePollIdleMs` otherwise;
-    polls that find other devices' changes speed the timer up to a fixed 5 s, and empty ones slow it again (sync-engine-design.md §2,
-    Cadence). Event-triggered polls and the fast interval are not configurable.
 - **Logging**: `logMinSeverity` dropdown, `logHorizon` number (`SETTINGS_LIMITS`).
-- **Initial synchronization**: **Reset sync history** two-click destructive button (`clearAllState()`). **Pause**, **Resume**, and **Scan now** live on **Sync status** rather than Settings.
+- **Initial synchronization**: **Reset sync history** two-click destructive button (`clearAllState()`, sets `ForcePrompt: true` and opens the Initial Sync modal; also exposed via the **Reset sync history and run initial sync** command). **Pause**, **Resume**, and **Scan now** live on **Sync status** rather than Settings.
 - **Sync status view**: also shows the startup catch-up (local diff plus first drain): its last and longest duration, or that it is
-  running (`SyncStatusSnapshot.startupCatchUp`; done 2026-12-02), and the Drive check interval in use
-  (`SyncStatusSnapshot.pollIntervalMs`; rewrite plan P8.5).
+  running (`SyncStatusSnapshot.startupCatchUp`; done 2026-12-02).
 - Mutating settings calls `saveSettings()` + `bridge.updateSettings(settings)`.
 
 ## 7. Testing (`npm test` via Vitest + `npm run build && npm run lint`)
@@ -183,4 +178,4 @@ Path A (`minAppVersion: "1.13.0"`): implement `getSettingDefinitions()` only (no
   and clean `unload()`.
 - **`src/auth/oauth.test.ts`**: State CSRF verification, protocol callback, `isLegacyVaultShareEnabled`.
 - **`src/ui/` tests**: `OpenFileLock` (non-open fast path, open-file CM6 `editable=false` + overlay cleanup on error), `GlobalStatusBar`,
-  `ConflictMarkerNavigator` (backtick + plain markers), and `SyncStatusView` (countdown refresh stops on `onClose`).
+  `ConflictMarkerNavigator` (backtick + plain markers), and `SyncStatusView` (2 s polling interval stops on `onClose`).
