@@ -49,7 +49,7 @@ describe('SyncStatusView', () => {
 		let snapshot = { ...sampleSnapshot };
 		const getStatusSnapshot = vi.fn(() => Promise.resolve(snapshot));
 		const startFullScan = vi.fn(() => Promise.resolve());
-		const flushPendingSync = vi.fn(() => Promise.resolve());
+		const syncChanges = vi.fn(() => Promise.resolve());
 		const openInitialSyncModal = vi.fn();
 		const resolveInitialDeleteGuard = vi.fn(() => Promise.resolve());
 		const plugin = {
@@ -60,7 +60,7 @@ describe('SyncStatusView', () => {
 				resolveInitialDeleteGuard,
 			}),
 			startFullScan,
-			flushPendingSync,
+			syncChanges,
 			openInitialSyncModal,
 			pauseSync: vi.fn(() => Promise.resolve()),
 			resumeSync: vi.fn(() => Promise.resolve()),
@@ -101,7 +101,7 @@ describe('SyncStatusView', () => {
 		flushBtn?.click();
 		await Promise.resolve();
 		expect(startFullScan).toHaveBeenCalledTimes(1);
-		expect(flushPendingSync).toHaveBeenCalledTimes(1);
+		expect(syncChanges).toHaveBeenCalledTimes(1);
 
 		// Awaiting initial sync & delete-guard confirmation banner updates.
 		snapshot = {

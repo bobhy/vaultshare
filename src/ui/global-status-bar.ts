@@ -3,7 +3,7 @@
  * displaying engine state (`running`, `paused`, `needsLogin`), unresolved
  * conflict count, and pending Drive work: how many files still have
  * event-driven work (not Full Scan) to do. No pending work means it is safe to
- * close Obsidian; clicking the pending-work part runs "Flush pending sync".
+ * close Obsidian; clicking the pending-work part runs "Sync changes".
  *
  * @packageDocumentation
  */
@@ -21,7 +21,7 @@ export interface GlobalIndicatorCallbacks {
 	onOpenInitialSync: () => void;
 	/** Opens Reconcile conflicts (conflict badge). */
 	onOpenReconcile: () => void;
-	/** Runs "Flush pending sync" (the Sync button). */
+	/** Runs "Sync changes" (the Sync button). */
 	onFlush: () => void;
 }
 

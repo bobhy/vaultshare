@@ -31,7 +31,7 @@ import { InitialSyncModal } from './ui/initial-sync-modal';
 import { LogView, VIEW_TYPE_LOG_VIEW } from './ui/log-view';
 import { OpenFileLocker, openFileLockExtension } from './ui/open-file-lock';
 import { OpenPathsTracker } from './ui/open-paths';
-import { flushPendingSync } from './ui/flush-pending';
+import { syncChanges } from './ui/flush-pending';
 import { ReconcileView, VIEW_TYPE_RECONCILE } from './ui/reconcile-view';
 import { SyncStatusView, VIEW_TYPE_SYNC_STATUS } from './ui/sync-status-view';
 import { GoWasmBridge } from './wasm/bridge';
@@ -100,7 +100,7 @@ export default class VaultSharePlugin extends Plugin {
 				void this.openReconcileView();
 			},
 			onFlush: () => {
-				void this.flushPendingSync();
+				void this.syncChanges();
 			},
 		});
 
@@ -280,9 +280,9 @@ export default class VaultSharePlugin extends Plugin {
 	 * Saves open editors, polls Drive and waits until pending sync is done
 	 * (`src/ui/flush-pending.ts`); a notice explains when it can't.
 	 */
-	flushPendingSync(): Promise<boolean> {
+	syncChanges(): Promise<boolean> {
 		const running = this.wasmBridge && !this.dormant && this.engineStarted ? this.wasmBridge : null;
-		return flushPendingSync(this.app, running, this.currentStatus);
+		return syncChanges(this.app, running, this.currentStatus);
 	}
 
 	/** Clears all local Sync State DB records while retaining OAuth credentials. */
@@ -354,14 +354,14 @@ export default class VaultSharePlugin extends Plugin {
 		});
 		this.addCommand({
 			id: 'open-sync-status',
-			name: 'Open sync status',
+			name: 'View sync status',
 			callback: () => {
 				void this.openSyncStatusView();
 			},
 		});
 		this.addCommand({
 			id: 'open-sync-log',
-			name: 'Open sync log',
+			name: 'View sync log',
 			callback: () => {
 				void this.openLogView();
 			},
@@ -405,9 +405,9 @@ export default class VaultSharePlugin extends Plugin {
 		});
 		this.addCommand({
 			id: 'flush-pending-sync',
-			name: 'Flush pending sync',
+			name: 'Sync changes',
 			callback: () => {
-				void this.flushPendingSync();
+				void this.syncChanges();
 			},
 		});
 		this.addCommand({

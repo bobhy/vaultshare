@@ -180,7 +180,7 @@ export class SyncStatusView extends ItemView {
 			.setButtonText('Flush and sync now')
 			.setCta()
 			.onClick(() => {
-				void this.plugin.flushPendingSync().then(() => this.refreshSnapshot());
+				void this.plugin.syncChanges().then(() => this.refreshSnapshot());
 			});
 		const queueCountsEl = queueCard.createDiv({ cls: 'vaultshare-status-primary' });
 		const latencyEl = queueCard.createDiv({ cls: 'vaultshare-muted' });

@@ -1,5 +1,5 @@
 /**
- * The "Flush pending sync" action, shared by the command, the pending-work
+ * The "Sync changes" action, shared by the command, the pending-work
  * indicator and the Sync status page: save open editors, ask the engine for a
  * Drive poll, and wait until this device's changes are sent and what the poll
  * found is applied (`GoWasmBridge.flushPending`).
@@ -43,7 +43,7 @@ export const FLUSH_NOTICES = {
  * is its latest global status. Returns whether everything was sent and Drive
  * was checked.
  */
-export async function flushPendingSync(
+export async function syncChanges(
 	app: App,
 	engine: FlushTarget | null,
 	status: GlobalStatusEvent,

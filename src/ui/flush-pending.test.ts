@@ -1,6 +1,6 @@
 /**
  * Unit tests for the pending-work indicator's wording and the shared
- * "Flush pending sync" action.
+ * "Sync changes" action.
  *
  * @packageDocumentation
  */
@@ -14,7 +14,7 @@ import {
 	makeWorkspaceApp,
 	resetRecordedNotices,
 } from '../test-helpers';
-import { FLUSH_NOTICES, flushPendingSync } from './flush-pending';
+import { FLUSH_NOTICES, syncChanges } from './flush-pending';
 import { describePendingWork, INITIAL_GLOBAL_STATUS } from './global-status-bar';
 
 const running: GlobalStatusEvent = { ...INITIAL_GLOBAL_STATUS, needsLogin: false };
@@ -34,7 +34,7 @@ describe('describePendingWork', () => {
 	});
 });
 
-describe('flushPendingSync', () => {
+describe('syncChanges', () => {
 	beforeEach(() => {
 		resetRecordedNotices();
 	});
@@ -81,7 +81,7 @@ describe('flushPendingSync', () => {
 	])('$name', async ({ status, result, ok, calls, notice, noEngine }) => {
 		const s = setup(result);
 		vi.spyOn(console, 'error').mockImplementation(() => undefined);
-		expect(await flushPendingSync(s.app, noEngine ? null : s.engine, status)).toBe(ok);
+		expect(await syncChanges(s.app, noEngine ? null : s.engine, status)).toBe(ok);
 		expect(s.calls).toEqual(calls);
 		expect(getRecordedNotices()).toEqual(notice ? [{ message: notice, duration: 0 }] : []);
 	});

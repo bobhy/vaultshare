@@ -59,7 +59,7 @@ Single living list of open bugs, deferred improvements, and documentation tasks.
 - [ ] **B4.3 (`H17`, `M2`, `M10`, `H21`, `H23`) Fix view restoration across restart, startup/unload races, editor save before flush, and mobile wake (`src/main.ts`, `src/ui/log-view.ts`, `src/ui/sync-status-view.ts`, `src/ui/reconcile-view.ts`):**
   - Trigger `globalStatus` listeners after setting `this.engineStarted = true` in `startEngineAndWatchers()` so a restored `LogView` connects immediately on startup.
   - Guard `SyncStatusView` and `ReconcileView` on `this.plugin.isEngineStarted()` before calling `bridge` RPCs, and re-check DOM refs after `await` in `catch` blocks.
-  - Register vault watchers and check unload state cleanly across `startEngineAndWatchers()`; save dirty open `TextFileView` buffers before `flushPending()` in `flushPendingSync()` (save-before-flush on `visibilitychange` hide, desktop `blur` settle, leave-file flush, and `longAbsence` foreground poll/local diff are now implemented).
+  - Register vault watchers and check unload state cleanly across `startEngineAndWatchers()`; save dirty open `TextFileView` buffers before `flushPending()` in `syncChanges()` (save-before-flush on `visibilitychange` hide, desktop `blur` settle, leave-file flush, and `longAbsence` foreground poll/local diff are now implemented).
 
 - [ ] **B4.4 (`H20`, `H22`, `H24`, `M11`, `M12`, `IR-H3`, `IR-H5`, `B2.10`/`B2.14` UI) Harden `ReconcileView`, `OpenFileLocker`, `LogView`, `GlobalStatusIndicator`, and `styles.css`:**
   - `ReconcileView`: add two-step confirmation on **Delete everywhere**, label Drive-trashed candidates **Restore Drive version** (wired to untrash-and-pull), send `driveFileId` for **Keep local**, add a **Skip** button, switch opened `.md` conflict tabs to source mode, serialize `loadConflicts()` / `loadPreview()`, and add a bulk **Apply all N deletions** action (with confirmation) for deletions held by the mass-deletion guard.
@@ -76,6 +76,11 @@ Single living list of open bugs, deferred improvements, and documentation tasks.
 
 - [ ] **Toolbar Full Scan in-progress indicator (rewrite backlog, 2026-12-02):**
   - Show in the status indicator when a Full Scan cycle is in progress (has not returned to where this session started); report it from Go (e.g., as a field of `GlobalStatusEvent`).
+
+- [ ] **Settings reorganization & timer audit (`src/settings.ts`, `dev-docs/bridge-ui-design.md`, `dev-docs/functional spec.md`) — needs focused design discussion:**
+  - Audit timer settings for any redundant or duplicative timers.
+  - Consider renaming **Continuous sync & conflict handling** (e.g., to **Synchronization**) and renaming **Continuous sync mode** (e.g., to **Collaboration mode**).
+  - Consider moving relevant timers/counters directly under the mode setting.
 
 ---
 

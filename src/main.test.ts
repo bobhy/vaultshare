@@ -153,6 +153,9 @@ describe('VaultSharePlugin lifecycle', () => {
 		const resetCmd = commands.find((c) => c.id === 'reset-sync-history');
 		expect(resetCmd).toBeDefined();
 		expect(resetCmd?.name).toBe('Reset sync history and run initial sync');
+		expect(commands.find((c) => c.id === 'open-sync-status')?.name).toBe('View sync status');
+		expect(commands.find((c) => c.id === 'open-sync-log')?.name).toBe('View sync log');
+		expect(commands.find((c) => c.id === 'flush-pending-sync')?.name).toBe('Sync changes');
 
 		Object.assign(plugin, { wasmBridge: { clearAllState } });
 		resetCmd?.callback?.();
