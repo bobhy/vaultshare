@@ -81,10 +81,10 @@ func virtualEngine(t *testing.T, cfg settings.PluginSettings, prep func(drive *f
 	return eng, drive, vault, sink
 }
 
-func multiModeSettings(pollIntervalMs int) settings.PluginSettings {
+func multiModeSettings(pollIntervalSec int) settings.PluginSettings {
 	cfg := settings.DefaultSettings()
-	cfg.ContinuousSyncMode = settings.ContinuousSyncMulti
-	cfg.DrivePollIntervalMs = pollIntervalMs
+	cfg.CollaborationMode = settings.CollaborationMulti
+	cfg.DriveSyncLatencySec = pollIntervalSec
 	return cfg
 }
 
@@ -104,23 +104,23 @@ func TestCadenceModesAndHeartbeat(t *testing.T) {
 		},
 		{
 			name:    "multi mode default 30s polls repeatedly and survives heartbeat",
-			cfg:     multiModeSettings(30_000),
+			cfg:     multiModeSettings(30),
 			atLeast: 60, atMost: 64, wantOffline: false,
 		},
 		{
 			name:    "multi mode 90s interval fires",
-			cfg:     multiModeSettings(90_000),
+			cfg:     multiModeSettings(90),
 			atLeast: 18, atMost: 23, wantOffline: false,
 		},
 		{
 			name:    "multi mode recovers after going offline",
-			cfg:     multiModeSettings(90_000),
+			cfg:     multiModeSettings(90),
 			act:     func(eng *Engine) { eng.setOffline(true) },
 			atLeast: 18, atMost: 23, wantOffline: false,
 		},
 		{
 			name:    "multi mode suppresses timer polls while hidden",
-			cfg:     multiModeSettings(90_000),
+			cfg:     multiModeSettings(90),
 			act:     func(eng *Engine) { eng.SetVisible(false) },
 			atLeast: 1, atMost: 1, wantOffline: false,
 		},
@@ -139,18 +139,18 @@ func TestCadenceModesAndHeartbeat(t *testing.T) {
 }
 
 func TestSingleModeDirtyLocalIdleFlushAndMobileWake(t *testing.T) {
-	t.Run("trailing idle-flush timer resets across edits and flushes batch at LocalMaxWaitMs", func(t *testing.T) {
+	t.Run("trailing idle-flush timer resets across edits and flushes batch at IdleSyncDelaySec", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			cfg := settings.DefaultSettings()
-			cfg.ContinuousSyncMode = settings.ContinuousSyncSingle
-			cfg.LocalMaxWaitMs = 60_000
+			cfg.CollaborationMode = settings.CollaborationSingle
+			cfg.IdleSyncDelaySec = 60
 			eng, drive, vault, _ := virtualEngine(t, cfg, nil)
 
 			localEdit(t, eng, vault, "a.md", "alpha", "create")
 			time.Sleep(40 * time.Second)
 			synctest.Wait()
 			if driveHasFile(drive, "a.md", "alpha") {
-				t.Fatal("a.md flushed before LocalMaxWaitMs")
+				t.Fatal("a.md flushed before IdleSyncDelaySec")
 			}
 
 			// Second edit resets trailing idle timer to another 60s (total 100s from start).
@@ -169,7 +169,7 @@ func TestSingleModeDirtyLocalIdleFlushAndMobileWake(t *testing.T) {
 		})
 	})
 
-	t.Run("SetVisible(true) flushes dirtyLocal immediately when wall-clock age exceeds LocalMaxWaitMs", func(t *testing.T) {
+	t.Run("SetVisible(true) flushes dirtyLocal immediately when wall-clock age exceeds IdleSyncDelaySec", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			var clockMu sync.Mutex
 			now := time.Unix(1_700_000_000, 0)
@@ -193,7 +193,7 @@ func TestSingleModeDirtyLocalIdleFlushAndMobileWake(t *testing.T) {
 			})
 			t.Cleanup(eng.Close)
 			cfg := settings.DefaultSettings()
-			cfg.LocalMaxWaitMs = 300_000
+			cfg.IdleSyncDelaySec = 300
 			if err := eng.Start(context.Background(), cfg, "MyVault", true); err != nil {
 				t.Fatalf("Start: %v", err)
 			}
@@ -208,6 +208,33 @@ func TestSingleModeDirtyLocalIdleFlushAndMobileWake(t *testing.T) {
 
 			if !driveHasFile(drive, "mobile.md", "offline edit") {
 				t.Fatal("SetVisible(true) did not flush wall-clock expired dirtyLocal entry")
+			}
+		})
+	})
+
+	t.Run("live UpdateSettings reducing IdleSyncDelaySec in single mode immediately flushes or rearms dirtyLocal", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := context.Background()
+			cfg := settings.DefaultSettings()
+			cfg.CollaborationMode = settings.CollaborationSingle
+			cfg.IdleSyncDelaySec = 300
+			eng, drive, vault, _ := virtualEngine(t, cfg, nil)
+
+			localEdit(t, eng, vault, "rearm.md", "waiting", "create")
+			time.Sleep(15 * time.Second)
+			synctest.Wait()
+			if driveHasFile(drive, "rearm.md", "waiting") {
+				t.Fatal("setup: edit flushed prematurely")
+			}
+
+			next := cfg
+			next.IdleSyncDelaySec = 10
+			if err := eng.UpdateSettings(ctx, next); err != nil {
+				t.Fatalf("UpdateSettings: %v", err)
+			}
+			synctest.Wait()
+			if !driveHasFile(drive, "rearm.md", "waiting") {
+				t.Fatal("UpdateSettings reducing IdleSyncDelaySec did not flush elapsed dirtyLocal entry")
 			}
 		})
 	})
@@ -248,13 +275,39 @@ func TestSingleModeDirtyLocalIdleFlushAndMobileWake(t *testing.T) {
 	})
 }
 
+func TestMultiModeContinuousTypingCap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := multiModeSettings(30)
+		cfg.LocalEditLatencySec = 30
+		// Even if IdleSyncDelaySec is shorter than 5m, multi mode uses its internal 5m cap.
+		cfg.IdleSyncDelaySec = 10
+		eng, drive, vault, _ := virtualEngine(t, cfg, nil)
+
+		localEdit(t, eng, vault, "typing.md", "v0", "create")
+		for i := 1; i <= 14; i++ {
+			time.Sleep(20 * time.Second)
+			synctest.Wait()
+			if i == 14 && driveHasFile(drive, "typing.md", "v14") {
+				t.Fatalf("continuous typing flushed prematurely at %ds before 5m cap", (i)*20)
+			}
+			localEdit(t, eng, vault, "typing.md", "v"+string(rune('a'+i)), "modify")
+		}
+		// 14*20s = 280s elapsed so far; wait past 300s (multiModeMinMaxWait = 5m).
+		time.Sleep(25 * time.Second)
+		synctest.Wait()
+		if !driveHasFile(drive, "typing.md", "v"+string(rune('a'+14))) {
+			t.Fatal("multi mode internal continuous-typing cap did not flush at 5m")
+		}
+	})
+}
+
 func TestLiveSettingsSwitchBetweenSingleAndMulti(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := context.Background()
 		cfg := settings.DefaultSettings()
-		cfg.ContinuousSyncMode = settings.ContinuousSyncSingle
-		cfg.LocalMaxWaitMs = 300_000
-		cfg.DrivePollIntervalMs = 30_000
+		cfg.CollaborationMode = settings.CollaborationSingle
+		cfg.IdleSyncDelaySec = 300
+		cfg.DriveSyncLatencySec = 30
 
 		var polls atomic.Int32
 		eng, drive, vault, _ := virtualEngine(t, cfg, func(d *fakeDrive) {
@@ -273,7 +326,7 @@ func TestLiveSettingsSwitchBetweenSingleAndMulti(t *testing.T) {
 
 		// Switch live to Multi active clients mode: flushes dirtyLocal and starts 30s polls.
 		next := cfg
-		next.ContinuousSyncMode = settings.ContinuousSyncMulti
+		next.CollaborationMode = settings.CollaborationMulti
 		if err := eng.UpdateSettings(ctx, next); err != nil {
 			t.Fatalf("UpdateSettings: %v", err)
 		}
@@ -373,7 +426,7 @@ func TestPeriodicFullScanTimerInSingleMode(t *testing.T) {
 		})
 		t.Cleanup(eng.Close)
 		cfg := settings.DefaultSettings()
-		cfg.ContinuousSyncMode = settings.ContinuousSyncSingle
+		cfg.CollaborationMode = settings.CollaborationSingle
 		cfg.FullScanIntervalMin = 10
 		if err := eng.Start(ctx, cfg, "MyVault", true); err != nil {
 			t.Fatalf("Start: %v", err)

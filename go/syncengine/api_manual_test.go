@@ -18,7 +18,7 @@ func TestUpdateSettings(t *testing.T) {
 		syncedNote(t, eng, v, d, d.rootID, "keep.md", "v1")
 
 		cfg := settings.DefaultSettings()
-		cfg.DrivePollIntervalMs = 15_000
+		cfg.DriveSyncLatencySec = 15
 		if err := eng.UpdateSettings(ctx, cfg); err != nil {
 			t.Fatalf("UpdateSettings: %v", err)
 		}

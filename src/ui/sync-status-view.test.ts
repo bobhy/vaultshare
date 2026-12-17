@@ -53,7 +53,7 @@ describe('SyncStatusView', () => {
 		const openInitialSyncModal = vi.fn();
 		const resolveInitialDeleteGuard = vi.fn(() => Promise.resolve());
 		const plugin = {
-			settings: { continuousSyncMode: 'single' },
+			settings: { collaborationMode: 'single' },
 			getBridge: () => ({
 				on: (name: string, cb: (...data: unknown[]) => unknown) => events.on(name, cb),
 				getStatusSnapshot,
@@ -73,7 +73,7 @@ describe('SyncStatusView', () => {
 
 		expect(getStatusSnapshot).toHaveBeenCalledTimes(1);
 		expect(view.contentEl.textContent).toContain('Sync status');
-		expect(view.contentEl.textContent).toContain('Sync mode: Single active client');
+		expect(view.contentEl.textContent).toContain('Collaboration mode: Single active client');
 		expect(view.contentEl.textContent).not.toContain('Refresh');
 
 		// Verify Scan now is inside Full scan card and Flush and sync now is inside Queues and latency card.

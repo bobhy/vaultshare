@@ -12,7 +12,7 @@ import (
 // With a Known Pending Change). When changes.list reports a pending Drive
 // change for the active open file (EarlyLock), it holds the open-file lock from
 // before the download so the user doesn't type into a version about to be
-// replaced, bounded by OpenLockTimeoutMs.
+// replaced, bounded by OpenLockTimeoutSec.
 
 // resolveUnderEarlyLock resolves relPath in a child goroutine while holding the
 // open-file lock, until the resolve ends or deadline passes, whichever is first.

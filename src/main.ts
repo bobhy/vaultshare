@@ -16,7 +16,7 @@ import {
 } from 'obsidian';
 import { OAUTH_PROTOCOL_ACTION, OAuthFlow, isLegacyVaultShareEnabled } from './auth/oauth';
 import {
-	DEFAULT_SETTINGS,
+	normalizePluginSettings,
 	VaultShareSettingTab,
 	type PluginSettings,
 } from './settings';
@@ -120,7 +120,7 @@ export default class VaultSharePlugin extends Plugin {
 		registerSyncTriggers(
 			this,
 			() => (this.engineStarted && !this.dormant ? this.wasmBridge : null),
-			() => this.settings.quitFlushTimeoutMs,
+			() => this.settings.quitFlushTimeoutSec * 1000,
 		);
 
 		this.app.workspace.onLayoutReady(() => {
@@ -139,12 +139,10 @@ export default class VaultSharePlugin extends Plugin {
 		this.wasmBridge = null;
 	}
 
-	/** Loads persisted settings merged with defaults generated from Go. */
+	/** Loads persisted settings merged with normalized defaults generated from Go. */
 	async loadSettings(): Promise<void> {
-		this.settings = Object.assign(
-			{},
-			DEFAULT_SETTINGS,
-			(await this.loadData()) as Partial<PluginSettings>,
+		this.settings = normalizePluginSettings(
+			(await this.loadData()) as Partial<PluginSettings> | null | undefined,
 		);
 	}
 

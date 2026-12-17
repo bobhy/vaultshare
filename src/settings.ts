@@ -41,7 +41,154 @@ const FALLBACK_LABELS: Record<FallbackResolutionOption, string> = {
 	keepDrive: 'Keep Drive',
 };
 
-const MAX_MIDDLE_RULES = 2;
+const VALID_SEVERITIES = new Set(['DEBUG', 'INFO', 'WARNING', 'ERROR']);
+
+interface PositiveBounds {
+	def: number;
+	min: number;
+	max: number;
+}
+
+const POSITIVE_TIMER_BOUNDS = {
+	idleSyncDelaySec: {
+		def: DEFAULT_SETTINGS.idleSyncDelaySec,
+		min: SETTINGS_LIMITS.minIdleSyncDelaySec,
+		max: SETTINGS_LIMITS.maxIdleSyncDelaySec,
+	},
+	localEditLatencySec: {
+		def: DEFAULT_SETTINGS.localEditLatencySec,
+		min: SETTINGS_LIMITS.minLocalEditLatencySec,
+		max: SETTINGS_LIMITS.maxLocalEditLatencySec,
+	},
+	driveSyncLatencySec: {
+		def: DEFAULT_SETTINGS.driveSyncLatencySec,
+		min: SETTINGS_LIMITS.minDriveSyncLatencySec,
+		max: SETTINGS_LIMITS.maxDriveSyncLatencySec,
+	},
+	fullScanIntervalMin: {
+		def: DEFAULT_SETTINGS.fullScanIntervalMin,
+		min: SETTINGS_LIMITS.minFullScanIntervalMin,
+		max: SETTINGS_LIMITS.maxFullScanIntervalMin,
+	},
+	maxPendingRequests: {
+		def: DEFAULT_SETTINGS.maxPendingRequests,
+		min: SETTINGS_LIMITS.minPendingRequests,
+		max: SETTINGS_LIMITS.maxPendingRequests,
+	},
+	logHorizon: {
+		def: DEFAULT_SETTINGS.logHorizon,
+		min: SETTINGS_LIMITS.minLogHorizon,
+		max: SETTINGS_LIMITS.maxLogHorizon,
+	},
+} as const satisfies Record<string, PositiveBounds>;
+
+const ZERO_ALLOWED_TIMEOUT_BOUNDS = {
+	openLockTimeoutSec: {
+		def: DEFAULT_SETTINGS.openLockTimeoutSec,
+		max: SETTINGS_LIMITS.maxOpenLockTimeoutSec,
+	},
+	quitFlushTimeoutSec: {
+		def: DEFAULT_SETTINGS.quitFlushTimeoutSec,
+		max: SETTINGS_LIMITS.maxQuitFlushTimeoutSec,
+	},
+} as const;
+
+type PositiveNumericKey = keyof typeof POSITIVE_TIMER_BOUNDS;
+type ZeroAllowedNumericKey = keyof typeof ZERO_ALLOWED_TIMEOUT_BOUNDS;
+type DeclarativeControlKey =
+	| PositiveNumericKey
+	| ZeroAllowedNumericKey
+	| 'collaborationMode'
+	| 'logMinSeverity';
+
+const DECLARATIVE_CONTROL_KEYS = new Set<string>([
+	'maxPendingRequests',
+	'collaborationMode',
+	'idleSyncDelaySec',
+	'localEditLatencySec',
+	'driveSyncLatencySec',
+	'openLockTimeoutSec',
+	'quitFlushTimeoutSec',
+	'fullScanIntervalMin',
+	'logMinSeverity',
+	'logHorizon',
+]);
+
+function clampPositiveInt(value: unknown, bounds: PositiveBounds): number {
+	if (typeof value !== 'number' || !Number.isFinite(value)) {
+		return bounds.def;
+	}
+	const truncated = Math.trunc(value);
+	if (truncated <= 0) {
+		return bounds.def;
+	}
+	return Math.min(bounds.max, Math.max(bounds.min, truncated));
+}
+
+function clampNonNegativeInt(value: unknown, defVal: number, maxVal: number): number {
+	if (typeof value !== 'number' || !Number.isFinite(value)) {
+		return defVal;
+	}
+	const truncated = Math.trunc(value);
+	if (truncated < 0) {
+		return defVal;
+	}
+	return Math.min(maxVal, truncated);
+}
+
+/**
+ * Returns a deeply cloned and bounds-normalized `PluginSettings` object matching
+ * Go's `settings.NormalizeSettings` (while preserving `0` as "off" for
+ * `openLockTimeoutSec` and `quitFlushTimeoutSec` and defaulting missing keys).
+ */
+export function normalizePluginSettings(raw?: Partial<PluginSettings> | null): PluginSettings {
+	const src = raw && typeof raw === 'object' ? raw : {};
+	return {
+		syncRootFolder:
+			typeof src.syncRootFolder === 'string'
+				? src.syncRootFolder.trim()
+				: DEFAULT_SETTINGS.syncRootFolder,
+		syncResolution: normalizeSyncResolutionRules(
+			Array.isArray(src.syncResolution) ? src.syncResolution : [],
+		),
+		collaborationMode: src.collaborationMode === 'multi' ? 'multi' : 'single',
+		idleSyncDelaySec: clampPositiveInt(
+			src.idleSyncDelaySec,
+			POSITIVE_TIMER_BOUNDS.idleSyncDelaySec,
+		),
+		localEditLatencySec: clampPositiveInt(
+			src.localEditLatencySec,
+			POSITIVE_TIMER_BOUNDS.localEditLatencySec,
+		),
+		driveSyncLatencySec: clampPositiveInt(
+			src.driveSyncLatencySec,
+			POSITIVE_TIMER_BOUNDS.driveSyncLatencySec,
+		),
+		fullScanIntervalMin: clampPositiveInt(
+			src.fullScanIntervalMin,
+			POSITIVE_TIMER_BOUNDS.fullScanIntervalMin,
+		),
+		maxPendingRequests: clampPositiveInt(
+			src.maxPendingRequests,
+			POSITIVE_TIMER_BOUNDS.maxPendingRequests,
+		),
+		logMinSeverity:
+			typeof src.logMinSeverity === 'string' && VALID_SEVERITIES.has(src.logMinSeverity)
+				? src.logMinSeverity
+				: DEFAULT_SETTINGS.logMinSeverity,
+		logHorizon: clampPositiveInt(src.logHorizon, POSITIVE_TIMER_BOUNDS.logHorizon),
+		openLockTimeoutSec: clampNonNegativeInt(
+			src.openLockTimeoutSec,
+			ZERO_ALLOWED_TIMEOUT_BOUNDS.openLockTimeoutSec.def,
+			ZERO_ALLOWED_TIMEOUT_BOUNDS.openLockTimeoutSec.max,
+		),
+		quitFlushTimeoutSec: clampNonNegativeInt(
+			src.quitFlushTimeoutSec,
+			ZERO_ALLOWED_TIMEOUT_BOUNDS.quitFlushTimeoutSec.def,
+			ZERO_ALLOWED_TIMEOUT_BOUNDS.quitFlushTimeoutSec.max,
+		),
+	};
+}
 
 /**
  * Normalizes a `syncResolution` rule list using the same invariants as Go's
@@ -59,7 +206,7 @@ export function normalizeSyncResolutionRules(rules: readonly string[]): string[]
 		} else if (
 			(MIDDLE_RESOLUTION_OPTIONS as readonly string[]).includes(r) &&
 			!seen.has(r) &&
-			middle.length < MAX_MIDDLE_RULES
+			middle.length < SETTINGS_LIMITS.maxMiddleResolutions
 		) {
 			seen.add(r);
 			middle.push(r);
@@ -135,6 +282,55 @@ export class VaultShareSettingTab extends PluginSettingTab {
 		this.statusRef = null;
 	}
 
+	/** Reads a declarative setting control value from `this.plugin.settings`. */
+	getControlValue(key: string): unknown {
+		return this.plugin.settings[key as keyof PluginSettings];
+	}
+
+	/**
+	 * Validates, persists, and pushes declarative control updates live to Go
+	 * via `plugin.saveSettings()`, refreshing conditional DOM visibility when
+	 * `collaborationMode` changes.
+	 */
+	async setControlValue(key: string, value: unknown): Promise<void> {
+		if (!DECLARATIVE_CONTROL_KEYS.has(key)) {
+			return;
+		}
+		const typedKey = key as DeclarativeControlKey;
+		let nextValue: unknown;
+		if (typedKey === 'collaborationMode') {
+			if (value !== 'single' && value !== 'multi') {
+				return;
+			}
+			nextValue = value;
+		} else if (typedKey === 'logMinSeverity') {
+			if (typeof value !== 'string' || !VALID_SEVERITIES.has(value)) {
+				return;
+			}
+			nextValue = value;
+		} else {
+			const parsed =
+				typeof value === 'number'
+					? value
+					: typeof value === 'string' && value.trim() !== ''
+						? Number(value)
+						: Number.NaN;
+			if (!Number.isFinite(parsed)) {
+				return;
+			}
+			nextValue = parsed;
+		}
+
+		this.plugin.settings = normalizePluginSettings({
+			...this.plugin.settings,
+			[typedKey]: nextValue,
+		});
+		await this.plugin.saveSettings();
+		if (typedKey === 'collaborationMode') {
+			this.refreshDomState();
+		}
+	}
+
 	/**
 	 * Returns declarative setting definitions for Obsidian 1.13.0+ (rendered
 	 * automatically and indexed in global settings search).
@@ -186,14 +382,22 @@ export class VaultShareSettingTab extends PluginSettingTab {
 							syncAuthUI(this.plugin.getGlobalStatus());
 
 							const bridge = this.plugin.getBridge();
-							if (bridge) {
-								if (this.statusRef) {
-									bridge.offref(this.statusRef);
-								}
-								this.statusRef = bridge.on('globalStatus', (payload: unknown) => {
-									syncAuthUI(payload as GlobalStatusEvent);
-								});
+							if (!bridge) {
+								return;
 							}
+							if (this.statusRef) {
+								bridge.offref(this.statusRef);
+							}
+							const ref = bridge.on('globalStatus', (payload: unknown) => {
+								syncAuthUI(payload as GlobalStatusEvent);
+							});
+							this.statusRef = ref;
+							return () => {
+								bridge.offref(ref);
+								if (this.statusRef === ref) {
+									this.statusRef = null;
+								}
+							};
 						},
 					},
 					{
@@ -201,19 +405,31 @@ export class VaultShareSettingTab extends PluginSettingTab {
 						desc: 'Folder name under My Drive / VaultShare. Changing this resets the local sync history.',
 						render: (setting) => {
 							let draft = this.plugin.settings.syncRootFolder;
+							let armed = false;
+							let applyBtn: ButtonComponent | null = null;
+							const disarm = (): void => {
+								if (!armed) {
+									return;
+								}
+								armed = false;
+								applyBtn?.setButtonText('Apply root').removeDestructive();
+							};
+
 							setting.addText((text) =>
 								text
 									.setPlaceholder(this.app.vault.getName())
 									.setValue(draft)
 									.onChange((val) => {
 										draft = val;
+										disarm();
 									}),
 							);
-							let armed = false;
-							setting.addButton((button) =>
+							setting.addButton((button) => {
+								applyBtn = button;
 								button.setButtonText('Apply root').onClick(async () => {
 									const next = draft.trim();
 									if (next === this.plugin.settings.syncRootFolder) {
+										disarm();
 										new Notice('Sync root folder is unchanged.');
 										return;
 									}
@@ -223,13 +439,12 @@ export class VaultShareSettingTab extends PluginSettingTab {
 										button.setDestructive();
 										return;
 									}
-									armed = false;
-									button.setButtonText('Apply root');
+									disarm();
 									this.plugin.settings.syncRootFolder = next;
 									await this.plugin.saveSettings();
 									new Notice('Updated sync root folder.');
-								}),
-							);
+								});
+							});
 						},
 					},
 					{
@@ -258,20 +473,8 @@ export class VaultShareSettingTab extends PluginSettingTab {
 			},
 			{
 				type: 'group',
-				heading: 'Continuous sync & conflict handling',
+				heading: 'Conflict resolution',
 				items: [
-					{
-						name: 'Continuous sync mode',
-						desc: 'Single active client syncs on focus, visibility, and local idle; multiple active clients adds periodic Drive polling.',
-						control: {
-							type: 'dropdown',
-							key: 'continuousSyncMode',
-							options: {
-								single: 'Single active client',
-								multi: 'Multiple active clients',
-							},
-						},
-					},
 					{
 						name: '',
 						desc: 'When both local and Drive file have changed since last sync.',
@@ -335,58 +538,82 @@ export class VaultShareSettingTab extends PluginSettingTab {
 			},
 			{
 				type: 'group',
-				heading: 'Timers',
+				heading: 'Collaboration',
 				items: [
 					{
-						name: 'Local edit hold-down (ms)',
-						desc: 'Trailing debounce delay before queuing local file modifications (multiple active clients mode only).',
+						name: 'Collaboration mode',
+						desc: 'Single active client syncs on focus, visibility, and local idle; multiple active clients adds periodic Drive polling.',
 						control: {
-							type: 'number',
-							key: 'localDebounceMs',
-							min: 500,
-							step: 500,
+							type: 'dropdown',
+							key: 'collaborationMode',
+							options: {
+								single: 'Single active client',
+								multi: 'Multiple active clients',
+							},
 						},
 					},
 					{
-						name: 'Local edit max wait (ms)',
-						desc: 'Idle flush delay in single active client mode, or maximum wait before syncing continuous typing in multiple active clients mode.',
+						name: 'Idle sync delay (seconds)',
+						desc: 'Delay after the last local edit before syncing while idle.',
+						visible: () => this.plugin.settings.collaborationMode !== 'multi',
 						control: {
 							type: 'number',
-							key: 'localMaxWaitMs',
-							min: 1000,
-							step: 1000,
+							key: 'idleSyncDelaySec',
+							min: SETTINGS_LIMITS.minIdleSyncDelaySec,
+							max: SETTINGS_LIMITS.maxIdleSyncDelaySec,
+							step: 1,
 						},
 					},
 					{
-						name: 'Open file wait limit (ms)',
+						name: 'Local edit latency (seconds)',
+						desc: 'Trailing debounce delay before queuing local file modifications.',
+						visible: () => this.plugin.settings.collaborationMode === 'multi',
+						control: {
+							type: 'number',
+							key: 'localEditLatencySec',
+							min: SETTINGS_LIMITS.minLocalEditLatencySec,
+							max: SETTINGS_LIMITS.maxLocalEditLatencySec,
+							step: 1,
+						},
+					},
+					{
+						name: 'Drive sync latency (seconds)',
+						desc: 'Polling interval for Google Drive changes while Obsidian is visible.',
+						visible: () => this.plugin.settings.collaborationMode === 'multi',
+						control: {
+							type: 'number',
+							key: 'driveSyncLatencySec',
+							min: SETTINGS_LIMITS.minDriveSyncLatencySec,
+							max: SETTINGS_LIMITS.maxDriveSyncLatencySec,
+							step: 1,
+						},
+					},
+				],
+			},
+			{
+				type: 'group',
+				heading: 'Synchronization',
+				items: [
+					{
+						name: 'Drive file open limit (seconds)',
 						desc: 'Longest time opening a file waits for a newer version on Google Drive before showing it. 0 never waits.',
 						control: {
 							type: 'number',
-							key: 'openLockTimeoutMs',
-							min: 0,
-							max: SETTINGS_LIMITS.maxOpenLockTimeoutMs,
-							step: 1000,
+							key: 'openLockTimeoutSec',
+							min: SETTINGS_LIMITS.minOpenLockTimeoutSec,
+							max: SETTINGS_LIMITS.maxOpenLockTimeoutSec,
+							step: 1,
 						},
 					},
 					{
-						name: 'Quit flush timeout (ms)',
+						name: 'Quit flush timeout (seconds)',
 						desc: 'Max time to wait for Drive when quitting Obsidian. 0 skips flushing on quit.',
 						control: {
 							type: 'number',
-							key: 'quitFlushTimeoutMs',
-							min: 0,
-							max: SETTINGS_LIMITS.maxQuitFlushTimeoutMs,
-							step: 1000,
-						},
-					},
-					{
-						name: 'Drive poll interval (ms)',
-						desc: 'Polling interval for Google Drive changes while Obsidian is visible (multiple active clients mode only).',
-						control: {
-							type: 'number',
-							key: 'drivePollIntervalMs',
-							min: 5000,
-							step: 1000,
+							key: 'quitFlushTimeoutSec',
+							min: SETTINGS_LIMITS.minQuitFlushTimeoutSec,
+							max: SETTINGS_LIMITS.maxQuitFlushTimeoutSec,
+							step: 1,
 						},
 					},
 					{
@@ -395,7 +622,8 @@ export class VaultShareSettingTab extends PluginSettingTab {
 						control: {
 							type: 'number',
 							key: 'fullScanIntervalMin',
-							min: 5,
+							min: SETTINGS_LIMITS.minFullScanIntervalMin,
+							max: SETTINGS_LIMITS.maxFullScanIntervalMin,
 							step: 5,
 						},
 					},
@@ -437,13 +665,13 @@ export class VaultShareSettingTab extends PluginSettingTab {
 				heading: 'Initial synchronization',
 				items: [
 					{
-						name: 'Reset sync history',
-						desc: 'Clears all prior sync history, does a fresh initial scan. Does not sign you out or delete files.',
+						name: 'Reset and initialize history from file comparison',
+						desc: 'Clears all prior sync history and compares local and Drive files fresh. Does not sign you out or delete files.',
 						render: (setting) => {
 							let armedReset = false;
 							setting.addButton((btn) =>
 								btn
-									.setButtonText('Reset sync history')
+									.setButtonText('Reset')
 									.setDestructive()
 									.onClick(async () => {
 										if (!armedReset) {
@@ -452,7 +680,7 @@ export class VaultShareSettingTab extends PluginSettingTab {
 											return;
 										}
 										armedReset = false;
-										btn.setButtonText('Reset sync history');
+										btn.setButtonText('Reset');
 										await this.plugin.clearAllState();
 									}),
 							);

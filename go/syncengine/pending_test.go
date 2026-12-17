@@ -69,7 +69,7 @@ func TestPendingWorkCountsEventWork(t *testing.T) {
 func TestPendingWorkPushed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := settings.DefaultSettings()
-		cfg.ContinuousSyncMode = settings.ContinuousSyncMulti
+		cfg.CollaborationMode = settings.CollaborationMulti
 		eng, drive, vault, sink := virtualEngine(t, cfg, nil)
 		sink.mu.Lock()
 		sawCatchUp := false

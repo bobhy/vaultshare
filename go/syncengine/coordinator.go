@@ -385,12 +385,17 @@ func (c *coState) handle(m any) {
 		prev := c.h.cfg
 		c.h.cfg = m.cfg
 		c.publish()
-		if prev.ContinuousSyncMode != m.cfg.ContinuousSyncMode {
+		if prev.CollaborationMode != m.cfg.CollaborationMode {
 			c.flushLocalChanges()
 			c.armPollTimer()
 			c.armScanTimer(true)
-		} else if prev.DrivePollIntervalMs != m.cfg.DrivePollIntervalMs {
-			c.armPollTimer()
+		} else {
+			if prev.DriveSyncLatencySec != m.cfg.DriveSyncLatencySec {
+				c.armPollTimer()
+			}
+			if m.cfg.CollaborationMode != settings.CollaborationMulti && prev.IdleSyncDelaySec != m.cfg.IdleSyncDelaySec {
+				c.rearmIdleFlushForDirty()
+			}
 		}
 		if prev.FullScanIntervalMin != m.cfg.FullScanIntervalMin {
 			c.armScanTimer(true)
@@ -476,21 +481,7 @@ func (c *coState) handle(m any) {
 		c.syncHeartbeat()
 		c.armPollTimer()
 		if m.visible {
-			if len(c.local.dirtyLocal) > 0 {
-				var latest time.Time
-				for _, ent := range c.local.dirtyLocal {
-					if ent.lastDirtyAt.After(latest) {
-						latest = ent.lastDirtyAt
-					}
-				}
-				maxWait := time.Duration(c.h.cfg.LocalMaxWaitMs) * time.Millisecond
-				elapsed := c.now().Sub(latest)
-				if elapsed >= maxWait {
-					c.flushLocalChanges()
-				} else {
-					c.armIdleFlushTimer(maxWait - elapsed)
-				}
-			}
+			c.rearmIdleFlushForDirty()
 			for p, r := range c.retries {
 				if r.timer != nil {
 					r.timer.Stop()
@@ -955,10 +946,10 @@ const minPollSpacing = 5 * time.Second
 // mode; in Single active client mode (and when hidden) the timer is disabled.
 func (c *coState) armPollTimer() {
 	c.sys.stopTimer()
-	if c.hidden || !c.h.loopsActive || c.h.cfg.ContinuousSyncMode != settings.ContinuousSyncMulti {
+	if c.hidden || !c.h.loopsActive || c.h.cfg.CollaborationMode != settings.CollaborationMulti {
 		return
 	}
-	c.armPollTimerIn(time.Duration(c.h.cfg.DrivePollIntervalMs) * time.Millisecond)
+	c.armPollTimerIn(time.Duration(c.h.cfg.DriveSyncLatencySec) * time.Second)
 }
 
 // armPollTimerIn arms the poll timer to fire after d. Unlike the cadence, a

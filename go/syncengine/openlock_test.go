@@ -70,23 +70,23 @@ func takeActiveAndRun(t *testing.T, eng *Engine) error {
 func TestOpenFileEarlyLock(t *testing.T) {
 	cases := []struct {
 		name          string
-		limitMs       int
+		limitSec      int
 		remoteChange  bool
 		localEditOnly bool
 		activePath    string
 		wantEarlyLock bool
 	}{
-		{name: "active file with pending remote change locks early", limitMs: 5000, remoteChange: true, activePath: "n.md", wantEarlyLock: true},
-		{name: "zero limit never locks early", limitMs: 0, remoteChange: true, activePath: "n.md"},
-		{name: "no remote change never locks", limitMs: 5000, activePath: "n.md"},
-		{name: "background open tab never locks early", limitMs: 5000, remoteChange: true, activePath: "other.md"},
-		{name: "local edit on active file never locks early", limitMs: 5000, localEditOnly: true, activePath: "n.md"},
+		{name: "active file with pending remote change locks early", limitSec: 5, remoteChange: true, activePath: "n.md", wantEarlyLock: true},
+		{name: "zero limit never locks early", limitSec: 0, remoteChange: true, activePath: "n.md"},
+		{name: "no remote change never locks", limitSec: 5, activePath: "n.md"},
+		{name: "background open tab never locks early", limitSec: 5, remoteChange: true, activePath: "other.md"},
+		{name: "local edit on active file never locks early", limitSec: 5, localEditOnly: true, activePath: "n.md"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				cfg := settings.DefaultSettings()
-				cfg.OpenLockTimeoutMs = tc.limitMs
+				cfg.OpenLockTimeoutSec = tc.limitSec
 				eng, v, d, _ := startedEngine(t, cfg)
 				df := syncedNote(t, eng, v, d, d.rootID, "n.md", "one\n")
 				eng.SetOpenPaths([]string{"n.md", "other.md"}, tc.activePath)
@@ -143,7 +143,7 @@ func TestOpenFileLockReleasedAtLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := context.Background()
 		cfg := settings.DefaultSettings()
-		cfg.OpenLockTimeoutMs = 50
+		cfg.OpenLockTimeoutSec = 1
 		eng, v, d, _ := startedEngine(t, cfg)
 		df := syncedNote(t, eng, v, d, d.rootID, "n.md", "1\n2\n3\n")
 		eng.SetOpenPaths([]string{"n.md"}, "n.md")

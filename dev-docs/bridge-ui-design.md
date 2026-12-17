@@ -93,7 +93,7 @@ numeric bounds `NormalizeSettings` enforces, used as the settings controls' min/
    inside the view; focus the user moved elsewhere is left alone.
 4. **Early lock (1b)**: step 1 has one exception. When `popJob` pops the active file from `PriorityInteractive` and it is in
    `pendingRemote`, Go marks `EarlyLock` and calls `withOpenFileLock` *before* the download completes; `fn` waits for the sync or for
-   `openLockTimeoutMs` (`sync-engine-design.md` §7). The
+   `openLockTimeoutSec` (`sync-engine-design.md` §7). The
    timeout lives in Go, so `fn` always returns and the overlay is always removed. Go's usual late lock then runs *inside* the early
    one, so `OpenFileLocker` counts holders per path. Every holder locks (and flushes) only the leaves showing the path that aren't
    locked yet, such as a split opened during the lock; it never saves an already locked leaf again, since that leaf's buffer may be
@@ -129,7 +129,7 @@ All three workspace views (**Sync status**, **Sync log**, and **Reconcile confli
 - **Initial-sync mass-deletion guard banner**: When `pendingInitialDeletes` is present (`>20` unmatched files awaiting confirmation), displays the count `N` and side (`local` / `Drive`) with **Move N files to trash** and **Keep files instead** (`resolveInitialDeleteGuard`).
 - **Live updates**: Subscribes to `globalStatus` events and polls `bridge.getStatusSnapshot()` every 2 s via `registerInterval` (stops in
   `onClose()`), updating values and progress in place without a **Refresh** button or DOM rebuilds.
-- **Displays**: Continuous sync mode (`Single active client` / `Multiple active clients`), Full Scan status + progress bar + `files/s`; High & Bulk queue counts + In-flight count; High-pri latency (`EWMA`, `Last`, `Max` tooltip); session resolution counters; conflict counts by kind (`Markers`, `Versions`, `Missing`).
+- **Displays**: Collaboration mode (`Single active client` / `Multiple active clients`), Full Scan status + progress bar + `files/s`; High & Bulk queue counts + In-flight count; High-pri latency (`EWMA`, `Last`, `Max` tooltip); session resolution counters; conflict counts by kind (`Markers`, `Versions`, `Missing`).
 
 ### `LogView` (`src/ui/log-view.ts`)
 - Ported from `../vault-share` log UI + severity filter (`DEBUG` / `INFO` / `WARNING` / `ERROR`), **Clear**, and synced **Pause / Resume**.
@@ -156,23 +156,30 @@ Path A (`minAppVersion: "1.13.0"`): implement `getSettingDefinitions()` only (no
   - `syncRootFolder` (default sanitized vault name → `My Drive/VaultShare/<syncRootFolder>`; changing resets local sync history after confirmation).
   - **Trash safety check**: visible warning notice row when Obsidian's trash setting is not `.trash`. Because `Vault.getConfig` and `trashOption` are not public in `obsidian.d.ts`, defensively read `${app.vault.configDir}/app.json` via `vault.adapter.read` (treating missing `trashOption` as system trash).
   - `maxPendingRequests` slider (`SETTINGS_LIMITS`).
-- **Continuous sync & conflict handling** (*Sync mode and conflict rules*):
-  - **Continuous sync mode** dropdown (`continuousSyncMode`: `'single'` **Single active client** [default] vs. `'multi'` **Multiple active clients**).
+- **Conflict resolution** (*Conflict rules*):
+  - Explanatory note: `"When both local and Drive file have changed since last sync."`
   - **Merge text files** toggle: controls whether `'merge'` is first in `syncResolution` (no separate `disableTextMerge` field).
   - **Non-text conflict handling** dropdown: `None (manual only)`, `Keep newest`, `Keep oldest`, `Keep local`, or `Keep Drive` (single fallback rule in `syncResolution` before `'manual'`, used for non-text files or when text merge is disabled).
   - **Manual resolution** read-only row (`Always enabled` badge) reminding the user unresolved conflicts always go to **Reconcile conflicts**.
-- **Timers**: `localDebounceMs` (default 30000; Multiple active clients mode only), `localMaxWaitMs` (default 300000; cap in Multiple mode, trailing idle-flush delay in Single mode), `openLockTimeoutMs`, `quitFlushTimeoutMs`, `drivePollIntervalMs` (default 30000; Multiple active clients mode only), `fullScanIntervalMin` (default 1440; periodic Full Scan timer, no 10-minute cross-session retry spacing). Bounds come from `SETTINGS_LIMITS`. Declarative definitions only: `minAppVersion` is 1.13.0, so there is no `display()` fallback.
-  - `openLockTimeoutMs` (**Open file wait limit**; default 5000, `0` = never make the user wait, max 60000): the
+- **Collaboration**:
+  - **Collaboration mode** dropdown (`collaborationMode`: `'single'` **Single active client** [default] vs. `'multi'` **Multiple active clients**).
+  - **Idle sync delay (seconds)** (`idleSyncDelaySec`, default `300`, min `5`, max `3600`; visible in Single mode only).
+  - **Local edit latency (seconds)** (`localEditLatencySec`, default `30`, min `1`, max `300`; visible in Multiple mode only; Multi mode uses an internal continuous-typing cap `max(5m, 2*localEditLatency)`).
+  - **Drive sync latency (seconds)** (`driveSyncLatencySec`, default `30`, min `5`, max `3600`; visible in Multiple mode only).
+- **Synchronization**:
+  - `openLockTimeoutSec` (**Drive file open limit (seconds)**; default `5`, `0` = never make the user wait, max `60`): the
     longest the **Synchronizing...** overlay holds a newly opened file while a known Drive change is fetched.
-  - `quitFlushTimeoutMs` (**Quit flush timeout**; default 5000, `0` = skip flushing on quit, max 60000): max time `workspace.on('quit', tasks)`
-    waits to save open editors, poll `changes.list`, and flush high-priority work (`flushPending({ poll: true, timeoutMs })`). In `finally`, captures the
+  - `quitFlushTimeoutSec` (**Quit flush timeout (seconds)**; default `5`, `0` = skip flushing on quit, max `60`): max time `workspace.on('quit', tasks)`
+    waits to save open editors, poll `changes.list`, and flush high-priority work (`flushPending({ poll: true, timeoutMs })` with `timeoutMs = quitFlushTimeoutSec * 1000`). In `finally`, captures the
     last 5 s of `LogEntry` records (plus any timeout/error entry) into vault `localStorage` (`vaultshare:prevQuitLogs`); on the next
     `start()`, the engine replays them into the fresh log, writes `Welcome to VaultShare v<version>`, and continues initializing.
+  - `fullScanIntervalMin` (**Full scan audit interval (minutes)**; default `1440`, min `5`, max `10080`; periodic Full Scan timer, no 10-minute cross-session retry spacing).
+  - Bounds come from `SETTINGS_LIMITS`. Declarative definitions only: `minAppVersion` is 1.13.0, so there is no `display()` fallback; `setControlValue` validates/clamps inputs, saves live via `saveSettings()` (`bridge.updateSettings(settings)`), and calls `refreshDomState()` when `collaborationMode` changes.
 - **Logging**: `logMinSeverity` dropdown, `logHorizon` number (`SETTINGS_LIMITS`).
-- **Initial synchronization**: **Reset sync history** two-click destructive button (`clearAllState()`, sets `ForcePrompt: true` and opens the Initial Sync modal; also exposed via the **Reset sync history and run initial sync** command). **Pause**, **Resume**, and **Scan now** live on **Sync status** rather than Settings.
+- **Initial synchronization**: **Reset and initialize history from file comparison** two-click destructive button labeled **Reset** (`clearAllState()`, sets `ForcePrompt: true` and opens the Initial Sync modal; also exposed via the **Reset sync history and run initial sync** command). **Pause**, **Resume**, and **Scan now** live on **Sync status** rather than Settings.
 - **Sync status view**: also shows the startup catch-up (local diff plus first drain): its last and longest duration, or that it is
   running (`SyncStatusSnapshot.startupCatchUp`; done 2026-12-02).
-- Mutating settings calls `saveSettings()` + `bridge.updateSettings(settings)`.
+- Mutating custom/declarative settings calls `saveSettings()` + `bridge.updateSettings(settings)`.
 
 ## 7. Testing (`npm test` via Vitest + `npm run build && npm run lint`)
 

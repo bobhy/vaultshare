@@ -29,23 +29,33 @@ const (
 	LogError   = "ERROR"
 )
 
-// Concurrency and log buffer bounds.
+// Concurrency, timer, and log buffer bounds.
 const (
 	MinPendingRequests      = 1
 	MaxPendingRequestsLimit = 10
 	MinLogHorizon           = 50
 	MaxLogHorizon           = 5000
 	MaxMiddleResolutions    = 2
-	// MaxOpenLockTimeoutMs caps OpenLockTimeoutMs (one minute).
-	MaxOpenLockTimeoutMs = 60000
-	// MaxQuitFlushTimeoutMs caps QuitFlushTimeoutMs (one minute).
-	MaxQuitFlushTimeoutMs = 60000
+	MinIdleSyncDelaySec     = 5
+	MaxIdleSyncDelaySec     = 3600
+	MinLocalEditLatencySec  = 1
+	MaxLocalEditLatencySec  = 300
+	MinDriveSyncLatencySec  = 5
+	MaxDriveSyncLatencySec  = 3600
+	MinOpenLockTimeoutSec   = 0
+	// MaxOpenLockTimeoutSec caps OpenLockTimeoutSec (one minute).
+	MaxOpenLockTimeoutSec  = 60
+	MinQuitFlushTimeoutSec = 0
+	// MaxQuitFlushTimeoutSec caps QuitFlushTimeoutSec (one minute).
+	MaxQuitFlushTimeoutSec = 60
+	MinFullScanIntervalMin = 5
+	MaxFullScanIntervalMin = 10080
 )
 
-// Continuous sync mode identifiers stored in PluginSettings.ContinuousSyncMode.
+// Collaboration mode identifiers stored in PluginSettings.CollaborationMode.
 const (
-	ContinuousSyncSingle = "single"
-	ContinuousSyncMulti  = "multi"
+	CollaborationSingle = "single"
+	CollaborationMulti  = "multi"
 )
 
 // PluginSettings holds all user-configurable VaultShare settings shared between
@@ -53,23 +63,23 @@ const (
 type PluginSettings struct {
 	SyncRootFolder      string   `json:"syncRootFolder"`
 	SyncResolution      []string `json:"syncResolution"`
-	ContinuousSyncMode  string   `json:"continuousSyncMode"`
-	LocalDebounceMs     int      `json:"localDebounceMs"`
-	LocalMaxWaitMs      int      `json:"localMaxWaitMs"`
-	DrivePollIntervalMs int      `json:"drivePollIntervalMs"`
+	CollaborationMode   string   `json:"collaborationMode"`
+	IdleSyncDelaySec    int      `json:"idleSyncDelaySec"`
+	LocalEditLatencySec int      `json:"localEditLatencySec"`
+	DriveSyncLatencySec int      `json:"driveSyncLatencySec"`
 	FullScanIntervalMin int      `json:"fullScanIntervalMin"`
 	MaxPendingRequests  int      `json:"maxPendingRequests"`
 	LogMinSeverity      string   `json:"logMinSeverity"`
 	LogHorizon          int      `json:"logHorizon"`
-	// OpenLockTimeoutMs bounds how long the active open file waits while a pending
-	// Drive change reported by changes.list is fetched (UI: "Open file wait limit").
-	// 0 means never make the user wait, so unlike the other durations 0 is a real
+	// OpenLockTimeoutSec bounds how long the active open file waits while a pending
+	// Drive change reported by changes.list is fetched (UI: "Drive file open limit (seconds)").
+	// 0 means never make the user wait, so unlike positive-only durations 0 is a real
 	// value, not "unset": a key missing from saved settings gets its default on the
 	// TypeScript side, before Go sees it.
-	OpenLockTimeoutMs int `json:"openLockTimeoutMs"`
-	// QuitFlushTimeoutMs bounds how long Obsidian waits on quit to poll Drive,
+	OpenLockTimeoutSec int `json:"openLockTimeoutSec"`
+	// QuitFlushTimeoutSec bounds how long Obsidian waits on quit to poll Drive,
 	// save open files, and flush high-priority work. 0 disables flushing on quit.
-	QuitFlushTimeoutMs int `json:"quitFlushTimeoutMs"`
+	QuitFlushTimeoutSec int `json:"quitFlushTimeoutSec"`
 }
 
 // DefaultSettings returns the canonical default settings for VaultShare V2.
@@ -77,17 +87,40 @@ func DefaultSettings() PluginSettings {
 	return PluginSettings{
 		SyncRootFolder:      "",
 		SyncResolution:      []string{ResolutionMerge, ResolutionKeepNewest, ResolutionManual},
-		ContinuousSyncMode:  ContinuousSyncSingle,
-		LocalDebounceMs:     30000,
-		LocalMaxWaitMs:      300000,
-		DrivePollIntervalMs: 30000,
+		CollaborationMode:   CollaborationSingle,
+		IdleSyncDelaySec:    300,
+		LocalEditLatencySec: 30,
+		DriveSyncLatencySec: 30,
 		FullScanIntervalMin: 1440,
 		MaxPendingRequests:  3,
 		LogMinSeverity:      LogInfo,
 		LogHorizon:          500,
-		OpenLockTimeoutMs:   5000,
-		QuitFlushTimeoutMs:  5000,
+		OpenLockTimeoutSec:  5,
+		QuitFlushTimeoutSec: 5,
 	}
+}
+
+func clampPositive(v, defVal, minVal, maxVal int) int {
+	if v <= 0 {
+		return defVal
+	}
+	if v < minVal {
+		return minVal
+	}
+	if v > maxVal {
+		return maxVal
+	}
+	return v
+}
+
+func clampNonNegative(v, defVal, maxVal int) int {
+	if v < 0 {
+		return defVal
+	}
+	if v > maxVal {
+		return maxVal
+	}
+	return v
 }
 
 // NormalizeSettings applies defaults, clamps numeric bounds, and enforces
@@ -97,30 +130,14 @@ func NormalizeSettings(cfg PluginSettings) PluginSettings {
 	cfg.SyncRootFolder = strings.TrimSpace(cfg.SyncRootFolder)
 	cfg.SyncResolution = NormalizeSyncResolution(cfg.SyncResolution)
 
-	if cfg.ContinuousSyncMode != ContinuousSyncMulti {
-		cfg.ContinuousSyncMode = ContinuousSyncSingle
+	if cfg.CollaborationMode != CollaborationMulti {
+		cfg.CollaborationMode = CollaborationSingle
 	}
-	if cfg.LocalDebounceMs <= 0 {
-		cfg.LocalDebounceMs = def.LocalDebounceMs
-	}
-	if cfg.LocalMaxWaitMs <= 0 {
-		cfg.LocalMaxWaitMs = def.LocalMaxWaitMs
-	}
-	if cfg.LocalMaxWaitMs < cfg.LocalDebounceMs {
-		cfg.LocalMaxWaitMs = cfg.LocalDebounceMs
-	}
-	if cfg.DrivePollIntervalMs <= 0 {
-		cfg.DrivePollIntervalMs = def.DrivePollIntervalMs
-	}
-	if cfg.FullScanIntervalMin <= 0 {
-		cfg.FullScanIntervalMin = def.FullScanIntervalMin
-	}
-
-	if cfg.MaxPendingRequests <= 0 {
-		cfg.MaxPendingRequests = def.MaxPendingRequests
-	} else if cfg.MaxPendingRequests > MaxPendingRequestsLimit {
-		cfg.MaxPendingRequests = MaxPendingRequestsLimit
-	}
+	cfg.IdleSyncDelaySec = clampPositive(cfg.IdleSyncDelaySec, def.IdleSyncDelaySec, MinIdleSyncDelaySec, MaxIdleSyncDelaySec)
+	cfg.LocalEditLatencySec = clampPositive(cfg.LocalEditLatencySec, def.LocalEditLatencySec, MinLocalEditLatencySec, MaxLocalEditLatencySec)
+	cfg.DriveSyncLatencySec = clampPositive(cfg.DriveSyncLatencySec, def.DriveSyncLatencySec, MinDriveSyncLatencySec, MaxDriveSyncLatencySec)
+	cfg.FullScanIntervalMin = clampPositive(cfg.FullScanIntervalMin, def.FullScanIntervalMin, MinFullScanIntervalMin, MaxFullScanIntervalMin)
+	cfg.MaxPendingRequests = clampPositive(cfg.MaxPendingRequests, def.MaxPendingRequests, MinPendingRequests, MaxPendingRequestsLimit)
 
 	switch cfg.LogMinSeverity {
 	case LogDebug, LogInfo, LogWarning, LogError:
@@ -128,25 +145,9 @@ func NormalizeSettings(cfg PluginSettings) PluginSettings {
 		cfg.LogMinSeverity = def.LogMinSeverity
 	}
 
-	if cfg.OpenLockTimeoutMs < 0 {
-		cfg.OpenLockTimeoutMs = def.OpenLockTimeoutMs
-	} else if cfg.OpenLockTimeoutMs > MaxOpenLockTimeoutMs {
-		cfg.OpenLockTimeoutMs = MaxOpenLockTimeoutMs
-	}
-
-	if cfg.QuitFlushTimeoutMs < 0 {
-		cfg.QuitFlushTimeoutMs = def.QuitFlushTimeoutMs
-	} else if cfg.QuitFlushTimeoutMs > MaxQuitFlushTimeoutMs {
-		cfg.QuitFlushTimeoutMs = MaxQuitFlushTimeoutMs
-	}
-
-	if cfg.LogHorizon <= 0 {
-		cfg.LogHorizon = def.LogHorizon
-	} else if cfg.LogHorizon < MinLogHorizon {
-		cfg.LogHorizon = MinLogHorizon
-	} else if cfg.LogHorizon > MaxLogHorizon {
-		cfg.LogHorizon = MaxLogHorizon
-	}
+	cfg.OpenLockTimeoutSec = clampNonNegative(cfg.OpenLockTimeoutSec, def.OpenLockTimeoutSec, MaxOpenLockTimeoutSec)
+	cfg.QuitFlushTimeoutSec = clampNonNegative(cfg.QuitFlushTimeoutSec, def.QuitFlushTimeoutSec, MaxQuitFlushTimeoutSec)
+	cfg.LogHorizon = clampPositive(cfg.LogHorizon, def.LogHorizon, MinLogHorizon, MaxLogHorizon)
 
 	return cfg
 }

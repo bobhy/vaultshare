@@ -21,12 +21,13 @@ import {
 	buildSyncResolution,
 	DEFAULT_SETTINGS,
 	type FallbackResolutionOption,
+	normalizePluginSettings,
 	normalizeSyncResolutionRules,
 	type PluginSettings,
 	readConflictHandling,
 	VaultShareSettingTab,
 } from './settings';
-import type { GlobalStatusEvent } from './settings.generated';
+import { type GlobalStatusEvent, SETTINGS_LIMITS } from './settings.generated';
 import { getRecordedNotices, resetRecordedNotices } from './test-helpers';
 import { INITIAL_GLOBAL_STATUS } from './ui/global-status-bar';
 
@@ -138,7 +139,7 @@ interface SettingTabFixture {
 	logoutFromGoogle: ReturnType<typeof vi.fn>;
 	saveSettings: ReturnType<typeof vi.fn>;
 	clearAllState: ReturnType<typeof vi.fn>;
-	findCustomItem: (name: string) => (setting: Setting) => void;
+	findCustomItem: (name: string) => (setting: Setting) => void | (() => void);
 }
 
 function makeSettingTabFixture(options?: {
@@ -185,15 +186,13 @@ function makeSettingTabFixture(options?: {
 
 	const tab = new VaultShareSettingTab(app, plugin);
 
-	const findCustomItem = (name: string): ((setting: Setting) => void) => {
+	const findCustomItem = (name: string): ((setting: Setting) => void | (() => void)) => {
 		for (const def of tab.getSettingDefinitions()) {
 			if (isSettingGroup(def)) {
 				for (const item of def.items ?? []) {
 					if (item.name === name && 'render' in item && typeof item.render === 'function') {
 						const render = item.render;
-						return (setting: Setting) => {
-							render(setting, {} as unknown as SettingGroup);
-						};
+						return (setting: Setting) => render(setting, {} as unknown as SettingGroup);
 					}
 				}
 			}
@@ -204,7 +203,9 @@ function makeSettingTabFixture(options?: {
 	return {
 		tab,
 		bridge,
-		settings,
+		get settings() {
+			return plugin.settings;
+		},
 		readAdapter,
 		startGoogleLogin,
 		logoutFromGoogle,
@@ -282,6 +283,57 @@ describe('readConflictHandling and buildSyncResolution', () => {
 	});
 });
 
+describe('normalizePluginSettings', () => {
+	it('deep-clones defaults and handles missing or non-array syncResolution', () => {
+		const a = normalizePluginSettings({ syncResolution: 'bad' as unknown as string[] });
+		const b = normalizePluginSettings(undefined);
+		expect(a.syncResolution).toEqual(['merge', 'keepNewest', 'manual']);
+		a.syncResolution.push('keepLocal');
+		expect(DEFAULT_SETTINGS.syncResolution).toEqual(['merge', 'keepNewest', 'manual']);
+		expect(b.syncResolution).toEqual(['merge', 'keepNewest', 'manual']);
+	});
+
+	it('preserves 0 for openLockTimeoutSec and quitFlushTimeoutSec while defaulting negative/missing and clamping to max', () => {
+		expect(normalizePluginSettings({}).openLockTimeoutSec).toBe(DEFAULT_SETTINGS.openLockTimeoutSec);
+		expect(normalizePluginSettings({ openLockTimeoutSec: 0, quitFlushTimeoutSec: 0 })).toMatchObject({
+			openLockTimeoutSec: 0,
+			quitFlushTimeoutSec: 0,
+		});
+		expect(
+			normalizePluginSettings({
+				openLockTimeoutSec: -5,
+				quitFlushTimeoutSec: SETTINGS_LIMITS.maxQuitFlushTimeoutSec + 10,
+			}),
+		).toMatchObject({
+			openLockTimeoutSec: DEFAULT_SETTINGS.openLockTimeoutSec,
+			quitFlushTimeoutSec: SETTINGS_LIMITS.maxQuitFlushTimeoutSec,
+		});
+	});
+
+	it('clamps positive-only numeric timers and concurrency to Go SETTINGS_LIMITS', () => {
+		const got = normalizePluginSettings({
+			collaborationMode: 'bogus',
+			idleSyncDelaySec: 1,
+			localEditLatencySec: 999,
+			driveSyncLatencySec: -1,
+			fullScanIntervalMin: 99999,
+			maxPendingRequests: 99,
+			logHorizon: 5,
+			logMinSeverity: 'NOPE',
+		});
+		expect(got).toMatchObject({
+			collaborationMode: 'single',
+			idleSyncDelaySec: SETTINGS_LIMITS.minIdleSyncDelaySec,
+			localEditLatencySec: SETTINGS_LIMITS.maxLocalEditLatencySec,
+			driveSyncLatencySec: DEFAULT_SETTINGS.driveSyncLatencySec,
+			fullScanIntervalMin: SETTINGS_LIMITS.maxFullScanIntervalMin,
+			maxPendingRequests: SETTINGS_LIMITS.maxPendingRequests,
+			logHorizon: SETTINGS_LIMITS.minLogHorizon,
+			logMinSeverity: DEFAULT_SETTINGS.logMinSeverity,
+		});
+	});
+});
+
 describe('VaultShareSettingTab', () => {
 	beforeEach(() => {
 		resetRecordedNotices();
@@ -291,44 +343,84 @@ describe('VaultShareSettingTab', () => {
 		vi.restoreAllMocks();
 	});
 
-	it('exposes the five reorganized groups and timer ordering with spacing validation', () => {
+	it('exposes the six reorganized groups, SETTINGS_LIMITS bounds, and mode-conditional visibility', () => {
 		const fx = makeSettingTabFixture({ settings: { fullScanIntervalMin: 30 } });
 		const groups = fx.tab.getSettingDefinitions().filter(isSettingGroup);
 		expect(groups.map((g) => g.heading)).toEqual([
 			'Drive',
-			'Continuous sync & conflict handling',
-			'Timers',
+			'Conflict resolution',
+			'Collaboration',
+			'Synchronization',
 			'Logging',
 			'Initial synchronization',
 		]);
 
-		const modeGroup = groups.find((g) => g.heading === 'Continuous sync & conflict handling');
-		const modeItem = modeGroup?.items?.[0];
+		const collab = groups.find((g) => g.heading === 'Collaboration');
+		const collabItems = collab?.items ?? [];
+		const modeItem = collabItems[0];
 		expect(modeItem && 'control' in modeItem ? modeItem.control : undefined).toMatchObject({
 			type: 'dropdown',
-			key: 'continuousSyncMode',
+			key: 'collaborationMode',
 			options: { single: 'Single active client', multi: 'Multiple active clients' },
 		});
 
-		const timers = groups.find((g) => g.heading === 'Timers');
-		expect(timers).toBeDefined();
-		const timerKeys = (timers?.items ?? []).map((i) => ('control' in i ? i.control?.key : undefined));
-		expect(timerKeys).toEqual([
-			'localDebounceMs',
-			'localMaxWaitMs',
-			'openLockTimeoutMs',
-			'quitFlushTimeoutMs',
-			'drivePollIntervalMs',
-			'fullScanIntervalMin',
+		const isItemVisible = (item: (typeof collabItems)[number]): boolean =>
+			typeof item.visible === 'function' ? item.visible() : item.visible !== false;
+
+		// Single mode shows Idle sync delay and hides Multi-only timers.
+		expect(collabItems.map((i) => ({ key: 'control' in i ? i.control?.key : undefined, vis: isItemVisible(i) }))).toEqual([
+			{ key: 'collaborationMode', vis: true },
+			{ key: 'idleSyncDelaySec', vis: true },
+			{ key: 'localEditLatencySec', vis: false },
+			{ key: 'driveSyncLatencySec', vis: false },
+		]);
+
+		// Multi mode hides Idle sync delay and shows Local edit latency + Drive sync latency.
+		fx.settings.collaborationMode = 'multi';
+		expect(collabItems.map((i) => ({ key: 'control' in i ? i.control?.key : undefined, vis: isItemVisible(i) }))).toEqual([
+			{ key: 'collaborationMode', vis: true },
+			{ key: 'idleSyncDelaySec', vis: false },
+			{ key: 'localEditLatencySec', vis: true },
+			{ key: 'driveSyncLatencySec', vis: true },
+		]);
+
+		const syncGroup = groups.find((g) => g.heading === 'Synchronization');
+		expect(syncGroup).toBeDefined();
+		const syncKeys = (syncGroup?.items ?? []).map((i) => ({
+			name: i.name,
+			key: 'control' in i ? i.control?.key : undefined,
+			min: 'control' in i && i.control && 'min' in i.control ? i.control.min : undefined,
+			max: 'control' in i && i.control && 'max' in i.control ? i.control.max : undefined,
+		}));
+		expect(syncKeys).toEqual([
+			{
+				name: 'Drive file open limit (seconds)',
+				key: 'openLockTimeoutSec',
+				min: SETTINGS_LIMITS.minOpenLockTimeoutSec,
+				max: SETTINGS_LIMITS.maxOpenLockTimeoutSec,
+			},
+			{
+				name: 'Quit flush timeout (seconds)',
+				key: 'quitFlushTimeoutSec',
+				min: SETTINGS_LIMITS.minQuitFlushTimeoutSec,
+				max: SETTINGS_LIMITS.maxQuitFlushTimeoutSec,
+			},
+			{
+				name: 'Full scan audit interval (minutes)',
+				key: 'fullScanIntervalMin',
+				min: SETTINGS_LIMITS.minFullScanIntervalMin,
+				max: SETTINGS_LIMITS.maxFullScanIntervalMin,
+			},
 		]);
 	});
 
-	it('updates Google Drive auth button on live globalStatus events and detaches on hide()', async () => {
+	it('updates Google Drive auth button on live globalStatus events and detaches on returned cleanup or hide()', async () => {
 		const fx = makeSettingTabFixture({
 			globalStatus: { ...INITIAL_GLOBAL_STATUS, needsLogin: true },
 		});
 		const h = makeFakeSetting();
-		fx.findCustomItem('Google Drive account')(h.setting);
+		const cleanup = fx.findCustomItem('Google Drive account')(h.setting);
+		expect(typeof cleanup).toBe('function');
 
 		const authBtn = h.buttons[0]!.buttonEl;
 		expect(authBtn.textContent).toBe('Log in');
@@ -348,10 +440,40 @@ describe('VaultShareSettingTab', () => {
 		await flushMicrotasks();
 		expect(fx.logoutFromGoogle).toHaveBeenCalledTimes(1);
 
-		// After hide(), further globalStatus events no longer mutate the detached UI.
-		fx.tab.hide();
+		// Returned render cleanup detaches the listener immediately.
+		cleanup?.();
 		fx.bridge.trigger('globalStatus', { ...INITIAL_GLOBAL_STATUS, needsLogin: true });
 		expect(authBtn.textContent).toBe('Log out');
+
+		// Re-render while connected (needsLogin: false) and verify hide() also detaches cleanly.
+		fx.bridge.trigger('globalStatus', { ...INITIAL_GLOBAL_STATUS, needsLogin: false });
+		const h2 = makeFakeSetting();
+		fx.findCustomItem('Google Drive account')(h2.setting);
+		expect(h2.buttons[0]!.buttonEl.textContent).toBe('Log out');
+		fx.tab.hide();
+		fx.bridge.trigger('globalStatus', { ...INITIAL_GLOBAL_STATUS, needsLogin: true });
+		expect(h2.buttons[0]!.buttonEl.textContent).toBe('Log out');
+	});
+
+	it('setControlValue validates, saves live via saveSettings, ignores non-finite values, and refreshes DOM on mode change', async () => {
+		const fx = makeSettingTabFixture();
+		const refreshSpy = vi.spyOn(fx.tab, 'refreshDomState');
+
+		await fx.tab.setControlValue('idleSyncDelaySec', 2); // below min 5
+		expect(fx.settings.idleSyncDelaySec).toBe(SETTINGS_LIMITS.minIdleSyncDelaySec);
+		expect(fx.saveSettings).toHaveBeenCalledTimes(1);
+		expect(refreshSpy).not.toHaveBeenCalled();
+
+		// Empty / NaN numeric input is ignored without overwriting or saving.
+		await fx.tab.setControlValue('idleSyncDelaySec', '');
+		expect(fx.settings.idleSyncDelaySec).toBe(SETTINGS_LIMITS.minIdleSyncDelaySec);
+		expect(fx.saveSettings).toHaveBeenCalledTimes(1);
+
+		// Switching collaborationMode saves and calls refreshDomState().
+		await fx.tab.setControlValue('collaborationMode', 'multi');
+		expect(fx.settings.collaborationMode).toBe('multi');
+		expect(fx.saveSettings).toHaveBeenCalledTimes(2);
+		expect(refreshSpy).toHaveBeenCalledTimes(1);
 	});
 
 	it.each([
@@ -401,17 +523,30 @@ describe('VaultShareSettingTab', () => {
 			{ message: 'Sync root folder is unchanged.', duration: undefined },
 		]);
 
-		// Changed value arms on first click, saves on second click.
+		// Changed value arms on first click, clears destructive class on confirm or text edit.
 		resetRecordedNotices();
-		h.setTextInput('  RenamedVault  ');
+		h.setTextInput('  TempDraft  ');
 		applyBtn.click();
 		await flushMicrotasks();
 		expect(applyBtn.textContent).toBe('Confirm reset');
+		expect(applyBtn.classList.contains('mod-warning')).toBe(true);
 		expect(fx.saveSettings).not.toHaveBeenCalled();
+
+		// Editing text while armed disarms the button and clears destructive styling.
+		h.setTextInput('  RenamedVault  ');
+		expect(applyBtn.textContent).toBe('Apply root');
+		expect(applyBtn.classList.contains('mod-warning')).toBe(false);
+
+		// Re-arm and confirm.
+		applyBtn.click();
+		await flushMicrotasks();
+		expect(applyBtn.textContent).toBe('Confirm reset');
+		expect(applyBtn.classList.contains('mod-warning')).toBe(true);
 
 		applyBtn.click();
 		await flushMicrotasks();
 		expect(applyBtn.textContent).toBe('Apply root');
+		expect(applyBtn.classList.contains('mod-warning')).toBe(false);
 		expect(fx.settings.syncRootFolder).toBe('RenamedVault');
 		expect(fx.saveSettings).toHaveBeenCalledTimes(1);
 		expect(getRecordedNotices()).toEqual([
@@ -453,13 +588,13 @@ describe('VaultShareSettingTab', () => {
 		expect(manualHarness.controlEl.textContent).toContain('Always enabled');
 	});
 
-	it('requires two-click confirmation for Reset sync history', async () => {
+	it('requires two-click confirmation for Reset and initialize history from file comparison', async () => {
 		const fx = makeSettingTabFixture();
 		const h = makeFakeSetting();
-		fx.findCustomItem('Reset sync history')(h.setting);
+		fx.findCustomItem('Reset and initialize history from file comparison')(h.setting);
 
 		const resetBtn = h.buttons[0]!.buttonEl;
-		expect(resetBtn.textContent).toBe('Reset sync history');
+		expect(resetBtn.textContent).toBe('Reset');
 
 		resetBtn.click();
 		await flushMicrotasks();
@@ -468,7 +603,7 @@ describe('VaultShareSettingTab', () => {
 
 		resetBtn.click();
 		await flushMicrotasks();
-		expect(resetBtn.textContent).toBe('Reset sync history');
+		expect(resetBtn.textContent).toBe('Reset');
 		expect(fx.clearAllState).toHaveBeenCalledTimes(1);
 	});
 });

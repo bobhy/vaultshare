@@ -143,6 +143,9 @@ func emitTypeTree(buf *bytes.Buffer, t reflect.Type, doc string, emitted map[ref
 
 	// Emit nested struct dependencies first so interfaces remain well-ordered.
 	for field := range t.Fields() {
+		if !field.IsExported() {
+			continue
+		}
 		if jsonName, _ := parseJSONTag(field); jsonName == "" {
 			continue
 		}
@@ -165,6 +168,9 @@ func writeInterface(buf *bytes.Buffer, name, doc string, t reflect.Type) error {
 	fmt.Fprintf(buf, "/** %s */\n", doc)
 	fmt.Fprintf(buf, "export interface %s {\n", name)
 	for field := range t.Fields() {
+		if !field.IsExported() {
+			continue
+		}
 		jsonName, omitempty := parseJSONTag(field)
 		if jsonName == "" {
 			continue
@@ -198,6 +204,9 @@ func writeDefaults(buf *bytes.Buffer, defaults settings.PluginSettings) error {
 	t := v.Type()
 	for i := 0; i < t.NumField(); i++ {
 		field := t.Field(i)
+		if !field.IsExported() {
+			continue
+		}
 		jsonName, _ := parseJSONTag(field)
 		if jsonName == "" {
 			continue
@@ -225,8 +234,19 @@ func writeLimits(buf *bytes.Buffer) {
 		{"maxPendingRequests", settings.MaxPendingRequestsLimit},
 		{"minLogHorizon", settings.MinLogHorizon},
 		{"maxLogHorizon", settings.MaxLogHorizon},
-		{"maxOpenLockTimeoutMs", settings.MaxOpenLockTimeoutMs},
-		{"maxQuitFlushTimeoutMs", settings.MaxQuitFlushTimeoutMs},
+		{"maxMiddleResolutions", settings.MaxMiddleResolutions},
+		{"minIdleSyncDelaySec", settings.MinIdleSyncDelaySec},
+		{"maxIdleSyncDelaySec", settings.MaxIdleSyncDelaySec},
+		{"minLocalEditLatencySec", settings.MinLocalEditLatencySec},
+		{"maxLocalEditLatencySec", settings.MaxLocalEditLatencySec},
+		{"minDriveSyncLatencySec", settings.MinDriveSyncLatencySec},
+		{"maxDriveSyncLatencySec", settings.MaxDriveSyncLatencySec},
+		{"minOpenLockTimeoutSec", settings.MinOpenLockTimeoutSec},
+		{"maxOpenLockTimeoutSec", settings.MaxOpenLockTimeoutSec},
+		{"minQuitFlushTimeoutSec", settings.MinQuitFlushTimeoutSec},
+		{"maxQuitFlushTimeoutSec", settings.MaxQuitFlushTimeoutSec},
+		{"minFullScanIntervalMin", settings.MinFullScanIntervalMin},
+		{"maxFullScanIntervalMin", settings.MaxFullScanIntervalMin},
 	} {
 		fmt.Fprintf(buf, "\t%s: %d,\n", l.name, l.value)
 	}
@@ -316,14 +336,31 @@ func goTypeToTS(t reflect.Type) (string, error) {
 func tsLiteral(val any) (string, error) {
 	switch v := val.(type) {
 	case string:
-		r := strings.NewReplacer(
-			`\`, `\\`,
-			`'`, `\'`,
-			"\n", `\n`,
-			"\r", `\r`,
-			"\t", `\t`,
-		)
-		return "'" + r.Replace(v) + "'", nil
+		var b strings.Builder
+		b.Grow(len(v) + 2)
+		b.WriteByte('\'')
+		for _, r := range v {
+			switch r {
+			case '\\':
+				b.WriteString(`\\`)
+			case '\'':
+				b.WriteString(`\'`)
+			case '\n':
+				b.WriteString(`\n`)
+			case '\r':
+				b.WriteString(`\r`)
+			case '\t':
+				b.WriteString(`\t`)
+			default:
+				if r < 0x20 || r == 0x7f || r == '\u2028' || r == '\u2029' {
+					fmt.Fprintf(&b, `\u%04x`, r)
+				} else {
+					b.WriteRune(r)
+				}
+			}
+		}
+		b.WriteByte('\'')
+		return b.String(), nil
 	case []string:
 		parts := make([]string, len(v))
 		for i, item := range v {

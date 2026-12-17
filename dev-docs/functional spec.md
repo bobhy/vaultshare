@@ -32,10 +32,10 @@ After selecting an option, the initial Full Scan proceeds in the background and 
 
 When the user opens an untouched file during initial sync, the plugin prioritizes synchronizing that file with Drive immediately so the user does not work on stale data.
  
-### Continuous sync
+### Collaboration mode
 From the user's perspective, synchronization is always active while the plugin is enabled, operating in one of two configurable modes:
-- **Single active client** (default) — minimizes background network and battery overhead assuming files are edited on one client at a time. Periodic Drive polling is disabled; Drive is checked on event-driven triggers and periodic Full Scans, while local edits wait in memory for an event-driven flush or trailing idle timer (`localMaxWaitMs`).
-- **Multiple active clients** — debounces local edits briefly (`localDebounceMs`) and polls Google Drive on a fixed interval (`drivePollIntervalMs`, default 30 s) assuming another client may edit files concurrently.
+- **Single active client** (default) — minimizes background network and battery overhead assuming files are edited on one client at a time. Periodic Drive polling is disabled; Drive is checked on event-driven triggers and periodic Full Scans, while local edits wait in memory for an event-driven flush or trailing idle timer (`idleSyncDelaySec`, default 300 s).
+- **Multiple active clients** — debounces local edits briefly (`localEditLatencySec`, default 30 s) and polls Google Drive on a fixed interval (`driveSyncLatencySec`, default 30 s) assuming another client may edit files concurrently.
 
 Regardless of continuous sync mode, the user can count on seeing the most current version of a file when first opening it, and receiving all changed files from Drive whenever Drive is checked.  
 
@@ -161,9 +161,9 @@ or if that file already has a task in the queue (because the task will do whatev
 
 Plugin lifecycle events (`startup`, `visible`, `online`, `quit`, and desktop `focus`) and file/view events (`file-open`, `active-leaf-change`, and closing an active tab on `layout-change`) flush all buffered local edits and check Drive via `changes.list`. On `hidden` and desktop `blur`, VaultShare flushes all buffered local edits and completes whatever network I/O is necessary to sync local changes to Drive (best effort), without running a `changes.list` check.
 
-Local `delete` and `rename` events sync immediately in both modes (after brief delete/create rename correlation). Local `modify` and `create` events depend on the continuous sync mode:
-- In **Single active client** mode, local edits are buffered in memory (counted in the **Sync** indicator) and flushed together on any event-driven trigger or after a trailing idle-flush period (`localMaxWaitMs`, also checked by wall-clock age when a mobile app returns from background).
-- In **Multiple active clients** mode, local edits use a per-path trailing hold-down (`localDebounceMs`) with a max-wait cap (`localMaxWaitMs`) so bursts of small edits do not flood Drive. 
+Local `delete` and `rename` events sync immediately in both modes (after brief delete/create rename correlation). Local `modify` and `create` events depend on the collaboration mode:
+- In **Single active client** mode, local edits are buffered in memory (counted in the **Sync** indicator) and flushed together on any event-driven trigger or after a trailing idle-flush period (`idleSyncDelaySec`, also checked by wall-clock age when a mobile app returns from background).
+- In **Multiple active clients** mode, local edits use a per-path trailing hold-down (`localEditLatencySec`) with an internal continuous-typing cap (`max(5 min, 2 × localEditLatency)`) so bursts of small edits do not flood Drive.
 
 State transitions must be crash-safe (advancing `startPageToken` only after Drive changes are recorded/processed, and flushing debounced edits
 on `visibilitychange` as a best effort) because Obsidian does not reliably await async cleanup on exit or mobile backgrounding.
@@ -233,22 +233,20 @@ When resolving a conflict, VaultShare tries the enabled merge rule (for text fil
 
 Alternative fallback setting appropriate for a secondary "slave" client: **Merge text files** enabled + **Keep Drive** fallback.
 
-### Setting: Continuous sync mode
-- **Single active client** (default): Disables periodic Drive polling; uploads local edits on event-driven triggers or trailing idle timeout.
-- **Multiple active clients**: Enables local edit debouncing and fixed-interval Drive `changes.list` polling (`drivePollIntervalMs`).
+### Setting: Collaboration
+- **Collaboration mode** (`collaborationMode`):
+  - **Single active client** (default): Disables periodic Drive polling; uploads local edits on event-driven triggers or trailing idle timeout (**Idle sync delay (seconds)**, `idleSyncDelaySec`, default `300` s).
+  - **Multiple active clients**: Enables local edit debouncing (**Local edit latency (seconds)**, `localEditLatencySec`, default `30` s) and fixed-interval Drive `changes.list` polling (**Drive sync latency (seconds)**, `driveSyncLatencySec`, default `30` s).
 
-### Settings: Advanced (Timers)
-Configurable timers grouped under Timers in Settings:
-- **Local edit hold-down** (`localDebounceMs`, default 30 s; Multiple active clients mode only): trailing debounce delay before queuing local edits.
-- **Local edit max wait** (`localMaxWaitMs`, default 5 min): max-wait cap during continuous editing in Multiple mode, or trailing idle-flush delay in Single mode.
-- **Drive poll interval** (`drivePollIntervalMs`, default 30 s; Multiple active clients mode only): fixed polling interval for Google Drive `changes.list` while Obsidian is visible.
-- **Full scan audit interval** (`fullScanIntervalMin`, default 24 h): dedicated periodic Full Scan interval measured from the last completed Full Scan (no startup Full Scan unless overdue).
-- **Open file wait limit** (`openLockTimeoutMs`, default 5 s; 0 means never wait): the longest a newly opened file stays locked while a pending Drive version is fetched.
-- **Quit flush timeout** (`quitFlushTimeoutMs`, default 5 s; 0 skips flushing on quit): max time Obsidian waits on quit to flush and poll Drive.
+### Settings: Synchronization
+Configurable synchronization limits and periodic audit timing in Settings:
+- **Drive file open limit (seconds)** (`openLockTimeoutSec`, default `5` s; `0` means never wait): the longest a newly opened file stays locked while a pending Drive version is fetched.
+- **Quit flush timeout (seconds)** (`quitFlushTimeoutSec`, default `5` s; `0` skips flushing on quit): max time Obsidian waits on quit to flush and poll Drive.
+- **Full scan audit interval (minutes)** (`fullScanIntervalMin`, default `1440` min / 24 h): dedicated periodic Full Scan interval measured from the last completed Full Scan (no startup Full Scan unless overdue).
 
 ### Command: Reset sync history and run initial sync
 
-Clears local sync history (retaining Google Drive login and local/Drive files) and always opens the Initial Sync dialog so the user can pick a fresh initial sync policy. Also available via **Reset sync history** in Settings.
+Clears local sync history (retaining Google Drive login and local/Drive files) and always opens the Initial Sync dialog so the user can pick a fresh initial sync policy. Also available via **Reset and initialize history from file comparison** (**Reset**) in Settings.
 
 ### Command: Full Scan
 

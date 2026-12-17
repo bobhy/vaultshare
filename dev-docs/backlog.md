@@ -5,7 +5,6 @@ Single living list of open bugs, deferred improvements, and documentation tasks.
 > **Dependencies & ordering notes:**
 > - **B3.2** (per-vault ID) must land before **B4.6** removes `refreshTokenSecretKey` in TypeScript.
 > - **B3.4** (`fileManager.trashFile`) must land to make `README.md`'s deletion behavior accurate.
-> - **B2.8** timer bounds feed **B5.2**'s generated constants (`src/settings.ts` then switches from hand-set limits to generated constants).
 
 ---
 
@@ -46,10 +45,6 @@ Single living list of open bugs, deferred improvements, and documentation tasks.
 
 ## 2. TypeScript UI, Settings, Lifecycle & OAuth
 
-- [ ] **B4.1 (`C6`, `H18`, `H23`, `M12`) Fix Settings live reactivity and settings races (`src/settings.ts`, `src/main.ts`):** *(Note: `MAX_MIDDLE_RULES = 2` is already set.)*
-  - Override `setControlValue(key, value)` in `VaultShareSettingTab` (or hook `saveSettings`) with input validation so all declarative `control:` settings propagate live to the running Go engine via `wasmBridge.updateSettings()`.
-  - Clone `DEFAULT_SETTINGS` deeply in `loadSettings()` (guarding `Array.isArray(syncResolution)`), serialize `saveRules()` in `renderResolutionEditor` (if still present), reset `button.removeDestructive()` and disarm on edit in `Sync root folder`, and return a listener cleanup closure from Account `render()`.
-
 - [ ] **B4.2 (`C7`, `H19`) Fix `ConflictMarkerNavigator` live-edit safety, `view.save()` ordering, empty-segment newline, and navigation (`src/ui/conflict-marker-navigator.ts`, `src/main.ts`):**
   - Re-parse or map conflict block ranges on document changes (`tr.docChanged`) and resolve against fresh editor lines so editing while the banner is open never overwrites wrong lines.
   - Flush `await view.save()` before invoking `wasmBridge.clearMarkerConflict(filePath)`.
@@ -77,18 +72,9 @@ Single living list of open bugs, deferred improvements, and documentation tasks.
 - [ ] **Toolbar Full Scan in-progress indicator (rewrite backlog, 2026-12-02):**
   - Show in the status indicator when a Full Scan cycle is in progress (has not returned to where this session started); report it from Go (e.g., as a field of `GlobalStatusEvent`).
 
-- [ ] **Settings reorganization & timer audit (`src/settings.ts`, `dev-docs/bridge-ui-design.md`, `dev-docs/functional spec.md`) — needs focused design discussion:**
-  - Audit timer settings for any redundant or duplicative timers.
-  - Consider renaming **Continuous sync & conflict handling** (e.g., to **Synchronization**) and renaming **Continuous sync mode** (e.g., to **Collaboration mode**).
-  - Consider moving relevant timers/counters directly under the mode setting.
-
 ---
 
 ## 3. Codegen, Repo Hygiene & Documentation
-
-- [ ] **B5.2 (`H25`, `IR-M7`) Harden `go/cmd/gents/main.go` and emit remaining shared constants:** *(Note: `minLogHorizon`/`maxLogHorizon`, `minPendingRequests`/`maxPendingRequests`, `maxOpenLockTimeoutMs`, `maxQuitFlushTimeoutMs`, and `DRIVE_CHECK` are already emitted.)*
-  - Skip unexported fields, handle `reflect.Map` in `omitempty`, escape control characters in `tsLiteral`, emit `MAX_MIDDLE_RESOLUTIONS` and the B2.8 timer/poll-interval bounds, and add `go/cmd/gents/main_test.go`.
-  - Switch `src/settings.ts` (`normalizeSyncResolutionRules` and timer bounds) to the generated constants and add a Vitest parity test against Go's behavior.
 
 - [ ] **B5.3 (`M14`, `L1`–`L6`) Repo config hygiene (`.gitignore`, `package.json`, `eslint.config.mts`, `version-bump.mjs`, `.npmrc`):**
   - Check/fix `.gitignore` LF line endings and `.vscode` trailing space; remove unused `devDependencies` in `package.json`; remove obsolete sample-plugin comment/rule in `eslint.config.mts`; ensure trailing newlines in `version-bump.mjs` and `.npmrc`.
@@ -117,9 +103,8 @@ Single living list of open bugs, deferred improvements, and documentation tasks.
 - [ ] **B2.5 (`IR-M4`) Single Drive move on local folder rename (`go/syncengine/`):**
   - Replace per-file moves (`handleLocalFolderRename`) with one `MoveRenameFile` on the Drive folder plus a subtree path rewrite in `PutFolders` so the old Drive folder is not left behind.
 
-- [ ] **B2.8 (`H8`, `M1`–`M6`, `IR-M7`, `IR-L10`) Drive client hardening, settings timer bounds, and echo map sweeping (`go/gdrive/`, `go/settings/`, `go/syncengine/`):**
+- [ ] **B2.8 (`H8`, `M1`–`M6`, `IR-M7`, `IR-L10`) Drive client hardening and echo map sweeping (`go/gdrive/`, `go/syncengine/`):**
   - `go/gdrive/`: pre-generate folder ID via `generateFileID` in `createFolder`; validate `splitFolderPath` (no `.`/`..`, no whitespace stripping) and non-empty `fileID` / `syncRootFolder`; fix `MoveRenameFile` when `oldParentID == ""`; implement full jitter in `backoffDelay` and clamp huge `Retry-After` in `parseRetryAfter`; map every mergeable text extension in `ContentMimeType`.
-  - `go/settings/`: enforce minimum and maximum timer/poll-interval bounds in `NormalizeSettings`.
   - `go/syncengine/`: sweep expired entries from `recentLocalWrites` and `recentDriveWrites` (currently dropped only on lookup).
 
 - [ ] **B2.13 (`IR-L7`) Full Scan performance (`go/syncengine/fullscan.go`, `go/syncstate/cache.go`):**

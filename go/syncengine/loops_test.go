@@ -33,8 +33,8 @@ func liveEngine(t *testing.T) (*Engine, *fakeVault, *fakeDrive) {
 	})
 	t.Cleanup(eng.Close)
 	cfg := settings.DefaultSettings()
-	cfg.ContinuousSyncMode = settings.ContinuousSyncMulti
-	cfg.DrivePollIntervalMs = 20
+	cfg.CollaborationMode = settings.CollaborationMulti
+	cfg.DriveSyncLatencySec = 5
 	if err := eng.Start(context.Background(), cfg, "MyVault", true); err != nil {
 		t.Fatalf("Start: %v", err)
 	}

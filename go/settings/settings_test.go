@@ -33,33 +33,40 @@ func TestNormalizeSettings(t *testing.T) {
 			in:   PluginSettings{},
 			check: func(t *testing.T, got PluginSettings) {
 				def := DefaultSettings()
-				def.OpenLockTimeoutMs = 0
-				def.QuitFlushTimeoutMs = 0
+				def.OpenLockTimeoutSec = 0
+				def.QuitFlushTimeoutSec = 0
 				if !reflect.DeepEqual(got, def) {
 					t.Fatalf("got %+v, want %+v", got, def)
 				}
 			},
 		},
 		{
-			name: "clamps concurrency, log horizon, continuous mode, poll interval, and maxWait >= debounce",
+			name: "clamps concurrency, log horizon, collaboration mode, timers below min, and full scan below min",
 			in: PluginSettings{
-				ContinuousSyncMode:  "bogus",
-				LocalDebounceMs:     5000,
-				LocalMaxWaitMs:      1000,
-				DrivePollIntervalMs: 0,
+				CollaborationMode:   "bogus",
+				IdleSyncDelaySec:    1,
+				LocalEditLatencySec: 0,
+				DriveSyncLatencySec: 2,
+				FullScanIntervalMin: 1,
 				MaxPendingRequests:  99,
 				LogMinSeverity:      "BOGUS",
 				LogHorizon:          5,
 			},
 			check: func(t *testing.T, got PluginSettings) {
-				if got.ContinuousSyncMode != ContinuousSyncSingle {
-					t.Errorf("ContinuousSyncMode = %q, want %q", got.ContinuousSyncMode, ContinuousSyncSingle)
+				if got.CollaborationMode != CollaborationSingle {
+					t.Errorf("CollaborationMode = %q, want %q", got.CollaborationMode, CollaborationSingle)
 				}
-				if got.LocalMaxWaitMs != 5000 {
-					t.Errorf("LocalMaxWaitMs = %d, want 5000", got.LocalMaxWaitMs)
+				if got.IdleSyncDelaySec != MinIdleSyncDelaySec {
+					t.Errorf("IdleSyncDelaySec = %d, want %d", got.IdleSyncDelaySec, MinIdleSyncDelaySec)
 				}
-				if got.DrivePollIntervalMs != DefaultSettings().DrivePollIntervalMs {
-					t.Errorf("DrivePollIntervalMs = %d, want %d", got.DrivePollIntervalMs, DefaultSettings().DrivePollIntervalMs)
+				if got.LocalEditLatencySec != DefaultSettings().LocalEditLatencySec {
+					t.Errorf("LocalEditLatencySec = %d, want %d", got.LocalEditLatencySec, DefaultSettings().LocalEditLatencySec)
+				}
+				if got.DriveSyncLatencySec != MinDriveSyncLatencySec {
+					t.Errorf("DriveSyncLatencySec = %d, want %d", got.DriveSyncLatencySec, MinDriveSyncLatencySec)
+				}
+				if got.FullScanIntervalMin != MinFullScanIntervalMin {
+					t.Errorf("FullScanIntervalMin = %d, want %d", got.FullScanIntervalMin, MinFullScanIntervalMin)
 				}
 				if got.MaxPendingRequests != MaxPendingRequestsLimit {
 					t.Errorf("MaxPendingRequests = %d, want %d", got.MaxPendingRequests, MaxPendingRequestsLimit)
@@ -73,17 +80,49 @@ func TestNormalizeSettings(t *testing.T) {
 			},
 		},
 		{
-			name: "preserves multi continuous mode and positive poll interval",
+			name: "clamps timers and full scan above max and preserves multi collaboration mode",
 			in: PluginSettings{
-				ContinuousSyncMode:  ContinuousSyncMulti,
-				DrivePollIntervalMs: 15000,
+				CollaborationMode:   CollaborationMulti,
+				IdleSyncDelaySec:    MaxIdleSyncDelaySec + 10,
+				LocalEditLatencySec: MaxLocalEditLatencySec + 10,
+				DriveSyncLatencySec: MaxDriveSyncLatencySec + 10,
+				FullScanIntervalMin: MaxFullScanIntervalMin + 10,
 			},
 			check: func(t *testing.T, got PluginSettings) {
-				if got.ContinuousSyncMode != ContinuousSyncMulti {
-					t.Errorf("ContinuousSyncMode = %q, want %q", got.ContinuousSyncMode, ContinuousSyncMulti)
+				if got.CollaborationMode != CollaborationMulti {
+					t.Errorf("CollaborationMode = %q, want %q", got.CollaborationMode, CollaborationMulti)
 				}
-				if got.DrivePollIntervalMs != 15000 {
-					t.Errorf("DrivePollIntervalMs = %d, want 15000", got.DrivePollIntervalMs)
+				if got.IdleSyncDelaySec != MaxIdleSyncDelaySec {
+					t.Errorf("IdleSyncDelaySec = %d, want %d", got.IdleSyncDelaySec, MaxIdleSyncDelaySec)
+				}
+				if got.LocalEditLatencySec != MaxLocalEditLatencySec {
+					t.Errorf("LocalEditLatencySec = %d, want %d", got.LocalEditLatencySec, MaxLocalEditLatencySec)
+				}
+				if got.DriveSyncLatencySec != MaxDriveSyncLatencySec {
+					t.Errorf("DriveSyncLatencySec = %d, want %d", got.DriveSyncLatencySec, MaxDriveSyncLatencySec)
+				}
+				if got.FullScanIntervalMin != MaxFullScanIntervalMin {
+					t.Errorf("FullScanIntervalMin = %d, want %d", got.FullScanIntervalMin, MaxFullScanIntervalMin)
+				}
+			},
+		},
+		{
+			name: "preserves independent IdleSyncDelaySec and LocalEditLatencySec within bounds",
+			in: PluginSettings{
+				CollaborationMode:   CollaborationMulti,
+				IdleSyncDelaySec:    10,
+				LocalEditLatencySec: 45,
+				DriveSyncLatencySec: 15,
+			},
+			check: func(t *testing.T, got PluginSettings) {
+				if got.IdleSyncDelaySec != 10 {
+					t.Errorf("IdleSyncDelaySec = %d, want 10", got.IdleSyncDelaySec)
+				}
+				if got.LocalEditLatencySec != 45 {
+					t.Errorf("LocalEditLatencySec = %d, want 45", got.LocalEditLatencySec)
+				}
+				if got.DriveSyncLatencySec != 15 {
+					t.Errorf("DriveSyncLatencySec = %d, want 15", got.DriveSyncLatencySec)
 				}
 			},
 		},
@@ -137,18 +176,18 @@ func TestNormalizeOpenLockTimeout(t *testing.T) {
 		in   int
 		want int
 	}{
-		{"default kept", 5000, 5000},
+		{"default kept", 5, 5},
 		{"zero means off and stays zero", 0, 0},
-		{"negative gets the default", -1, DefaultSettings().OpenLockTimeoutMs},
-		{"maximum kept", MaxOpenLockTimeoutMs, MaxOpenLockTimeoutMs},
-		{"above the maximum is clamped", MaxOpenLockTimeoutMs + 1, MaxOpenLockTimeoutMs},
+		{"negative gets the default", -1, DefaultSettings().OpenLockTimeoutSec},
+		{"maximum kept", MaxOpenLockTimeoutSec, MaxOpenLockTimeoutSec},
+		{"above the maximum is clamped", MaxOpenLockTimeoutSec + 1, MaxOpenLockTimeoutSec},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := DefaultSettings()
-			cfg.OpenLockTimeoutMs = tc.in
-			if got := NormalizeSettings(cfg).OpenLockTimeoutMs; got != tc.want {
-				t.Fatalf("OpenLockTimeoutMs %d normalizes to %d, want %d", tc.in, got, tc.want)
+			cfg.OpenLockTimeoutSec = tc.in
+			if got := NormalizeSettings(cfg).OpenLockTimeoutSec; got != tc.want {
+				t.Fatalf("OpenLockTimeoutSec %d normalizes to %d, want %d", tc.in, got, tc.want)
 			}
 		})
 	}
@@ -160,18 +199,18 @@ func TestNormalizeQuitFlushTimeout(t *testing.T) {
 		in   int
 		want int
 	}{
-		{"default kept", 5000, 5000},
+		{"default kept", 5, 5},
 		{"zero means off and stays zero", 0, 0},
-		{"negative gets the default", -1, DefaultSettings().QuitFlushTimeoutMs},
-		{"maximum kept", MaxQuitFlushTimeoutMs, MaxQuitFlushTimeoutMs},
-		{"above the maximum is clamped", MaxQuitFlushTimeoutMs + 1, MaxQuitFlushTimeoutMs},
+		{"negative gets the default", -1, DefaultSettings().QuitFlushTimeoutSec},
+		{"maximum kept", MaxQuitFlushTimeoutSec, MaxQuitFlushTimeoutSec},
+		{"above the maximum is clamped", MaxQuitFlushTimeoutSec + 1, MaxQuitFlushTimeoutSec},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := DefaultSettings()
-			cfg.QuitFlushTimeoutMs = tc.in
-			if got := NormalizeSettings(cfg).QuitFlushTimeoutMs; got != tc.want {
-				t.Fatalf("QuitFlushTimeoutMs %d normalizes to %d, want %d", tc.in, got, tc.want)
+			cfg.QuitFlushTimeoutSec = tc.in
+			if got := NormalizeSettings(cfg).QuitFlushTimeoutSec; got != tc.want {
+				t.Fatalf("QuitFlushTimeoutSec %d normalizes to %d, want %d", tc.in, got, tc.want)
 			}
 		})
 	}

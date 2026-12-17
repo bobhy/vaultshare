@@ -71,7 +71,7 @@ Port `TokenManager` from test-gdoc unchanged in behavior:
 - `requestUrl` cannot be aborted: context cancellation abandons the wait only; the response is discarded when it arrives.
 - Retry policy (`RetryOptions`): up to 6 attempts, 0.5 s base doubling to 30 s max, full jitter, on network errors, `429`, `5xx`, and
   `403` with reason `rateLimitExceeded` / `userRateLimitExceeded`. Never retry other `4xx`.
-- Offline handling: repeated network errors surface as `ErrOffline`; engine re-queues the task (not a conflict) and waits for the next `drivePollIntervalMs` tick (in Multiple active clients mode) or the next event / `online` trigger (in Single active client mode) until a request succeeds.
+- Offline handling: repeated network errors surface as `ErrOffline`; engine re-queues the task (not a conflict) and waits for the next `driveSyncLatencySec` tick (in Multiple active clients mode) or the next event / `online` trigger (in Single active client mode) until a request succeeds.
 
 ## 5. Drive v3 Client Operations (`go/gdrive/client.go`)
 

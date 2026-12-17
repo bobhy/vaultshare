@@ -501,7 +501,7 @@ func (e *Engine) executeTask(ctx context.Context, task *SyncTask) error {
 		return nil
 	default:
 		if task.EarlyLock {
-			if limit := time.Duration(e.getSettings().OpenLockTimeoutMs) * time.Millisecond; limit > 0 {
+			if limit := time.Duration(e.getSettings().OpenLockTimeoutSec) * time.Second; limit > 0 {
 				return e.resolveUnderEarlyLock(ctx, task.Path, e.now().Add(limit))
 			}
 		}

@@ -18,7 +18,7 @@
  * - engine start: {@link reportVisibility}, since a change while the engine
  *   was starting reached no engine.
  * - `window` `online`: call `triggerEventSync({ reason: 'online' })`.
- * - `workspace` `quit`: when `quitFlushTimeoutMs > 0` and the engine is running,
+ * - `workspace` `quit`: when `quitFlushTimeoutSec > 0` (converted to ms) and the engine is running,
  *   save open editors and run a bounded `flushPending({ poll: true, timeoutMs })`
  *   via Obsidian's `Tasks` queue, then capture the last 5 s of standard
  *   `LogEntry` records into vault `localStorage` (`finally`) so the next

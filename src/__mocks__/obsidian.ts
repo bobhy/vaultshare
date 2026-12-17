@@ -238,6 +238,16 @@ export class PluginSettingTab {
 	refreshDomState(): void {
 		// no-op
 	}
+
+	/** Default declarative setting reader stub. */
+	getControlValue(_key: string): unknown {
+		return undefined;
+	}
+
+	/** Default declarative setting writer stub. */
+	setControlValue(_key: string, _value: unknown): void | Promise<void> {
+		// no-op
+	}
 }
 
 /** Minimal `ItemView` stub extending `Component`. */
@@ -374,6 +384,12 @@ export class ButtonComponent {
 	/** Marks button as destructive. */
 	setDestructive(): this {
 		this.buttonEl?.classList.add('mod-warning');
+		return this;
+	}
+
+	/** Removes destructive styling from the button. */
+	removeDestructive(): this {
+		this.buttonEl?.classList.remove('mod-warning');
 		return this;
 	}
 

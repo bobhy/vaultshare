@@ -333,7 +333,7 @@ export class SyncStatusView extends ItemView {
 			`Last: ${snap.highPriLatencyMs.last.toFixed(1)} ms • Max: ${snap.highPriLatencyMs.max.toFixed(1)} ms`,
 		);
 		r.syncModeEl.setText(
-			`Sync mode: ${this.plugin.settings.continuousSyncMode === 'multi' ? 'Multiple active clients' : 'Single active client'}`,
+			`Collaboration mode: ${this.plugin.settings.collaborationMode === 'multi' ? 'Multiple active clients' : 'Single active client'}`,
 		);
 
 		// Startup catch-up: local changes diff plus the first Drive changes drain,

@@ -85,6 +85,7 @@ func TestTSLiteral(t *testing.T) {
 		{"plain string", "hello", "'hello'"},
 		{"escaped quotes and backslash", `a'b\c`, `'a\'b\\c'`},
 		{"escaped control characters", "a\nb\rc\td", `'a\nb\rc\td'`},
+		{"escaped NUL DEL and unicode line separators", "a\x00b\x1fc\x7fd\u2028e\u2029f", `'a\u0000b\u001fc\u007fd\u2028e\u2029f'`},
 		{"string slice", []string{"a", "b'c"}, `['a', 'b\'c']`},
 		{"int", 42, "42"},
 		{"bool", true, "true"},
@@ -107,12 +108,16 @@ func TestEmitTypeTreeAndCodegenSmoke(t *testing.T) {
 		type Child struct {
 			ID string `json:"id"`
 		}
+		type Secret struct {
+			Token string `json:"token"`
+		}
 		type Parent struct {
-			Skip  string            `json:"-"`
-			First Child             `json:"first"`
-			List  []Child           `json:"list,omitempty"`
-			Note  string            `json:"note,omitempty"`
-			Meta  map[string]string `json:"meta,omitempty"`
+			Skip   string            `json:"-"`
+			hidden Secret            `json:"hidden"`
+			First  Child             `json:"first"`
+			List   []Child           `json:"list,omitempty"`
+			Note   string            `json:"note,omitempty"`
+			Meta   map[string]string `json:"meta,omitempty"`
 		}
 		var buf bytes.Buffer
 		emitted := make(map[reflect.Type]bool)
@@ -128,8 +133,8 @@ func TestEmitTypeTreeAndCodegenSmoke(t *testing.T) {
 		if strings.Count(out, "export interface Child") != 1 {
 			t.Fatalf("expected Child emitted once:\n%s", out)
 		}
-		if strings.Contains(out, "Skip") {
-			t.Fatalf("expected json:\"-\" field omitted:\n%s", out)
+		if strings.Contains(out, "Skip") || strings.Contains(out, "hidden") || strings.Contains(out, "Secret") {
+			t.Fatalf("expected json:\"-\" and unexported fields/types omitted:\n%s", out)
 		}
 		if !strings.Contains(out, "\tlist?: Child[];\n") ||
 			!strings.Contains(out, "\tnote?: string;\n") ||
@@ -158,6 +163,19 @@ func TestEmitTypeTreeAndCodegenSmoke(t *testing.T) {
 			"export interface ConflictItem",
 			"export const DEFAULT_SETTINGS: PluginSettings =",
 			"export const SETTINGS_LIMITS =",
+			"maxMiddleResolutions: 2,",
+			"minIdleSyncDelaySec: 5,",
+			"maxIdleSyncDelaySec: 3600,",
+			"minLocalEditLatencySec: 1,",
+			"maxLocalEditLatencySec: 300,",
+			"minDriveSyncLatencySec: 5,",
+			"maxDriveSyncLatencySec: 3600,",
+			"minOpenLockTimeoutSec: 0,",
+			"maxOpenLockTimeoutSec: 60,",
+			"minQuitFlushTimeoutSec: 0,",
+			"maxQuitFlushTimeoutSec: 60,",
+			"minFullScanIntervalMin: 5,",
+			"maxFullScanIntervalMin: 10080,",
 			"export const DRIVE_CHECK =",
 		} {
 			if !strings.Contains(out, want) {

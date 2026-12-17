@@ -444,15 +444,17 @@ func (c *coState) consumeDriveEcho(fileID, md5Hex string) bool {
 	return false
 }
 
+const multiModeMinMaxWait = 5 * time.Minute
+
 // scheduleDebounce records path in dirtyLocal with a trailing idle-flush timer
-// in Single active client mode, or starts/resets a per-path hold-down debounce
-// timer capped by LocalMaxWaitMs in Multiple active clients mode.
+// (IdleSyncDelaySec) in Single active client mode, or starts/resets a per-path
+// hold-down debounce timer (LocalEditLatencySec) with an internal continuous-typing
+// cap in Multiple active clients mode.
 func (c *coState) scheduleDebounce(path, source string) {
 	l := &c.local
 	now := c.now()
-	maxWait := time.Duration(c.h.cfg.LocalMaxWaitMs) * time.Millisecond
 
-	if c.h.cfg.ContinuousSyncMode != settings.ContinuousSyncMulti {
+	if c.h.cfg.CollaborationMode != settings.CollaborationMulti {
 		if ent, ok := l.debounces[path]; ok {
 			ent.timer.Stop()
 			delete(l.debounces, path)
@@ -464,17 +466,19 @@ func (c *coState) scheduleDebounce(path, source string) {
 		d.lastDirtyAt = now
 		d.source = source
 		l.dirtyLocal[path] = d
-		c.armIdleFlushTimer(maxWait)
+		idleDelay := time.Duration(c.h.cfg.IdleSyncDelaySec) * time.Second
+		c.armIdleFlushTimer(idleDelay)
 		return
 	}
 
 	delete(l.dirtyLocal, path)
-	debounce := time.Duration(c.h.cfg.LocalDebounceMs) * time.Millisecond
+	debounce := time.Duration(c.h.cfg.LocalEditLatencySec) * time.Second
+	multiMaxWait := max(multiModeMinMaxWait, 2*debounce)
 	wait := debounce
 	ent, exists := l.debounces[path]
 	if exists {
 		ent.timer.Stop()
-		wait = min(debounce, max(0, maxWait-now.Sub(ent.firstSeen)))
+		wait = min(debounce, max(0, multiMaxWait-now.Sub(ent.firstSeen)))
 	} else {
 		ent = &debounceEntry{firstSeen: now}
 		l.debounces[path] = ent
@@ -483,6 +487,25 @@ func (c *coState) scheduleDebounce(path, source string) {
 	ent.gen, ent.source = l.timerGen, source
 	co, gen := c.co, ent.gen
 	ent.timer = time.AfterFunc(wait, func() { sendTo(co, msgDebounceFired{path: path, gen: gen}) })
+}
+
+func (c *coState) rearmIdleFlushForDirty() {
+	if len(c.local.dirtyLocal) == 0 {
+		return
+	}
+	var latest time.Time
+	for _, ent := range c.local.dirtyLocal {
+		if ent.lastDirtyAt.After(latest) {
+			latest = ent.lastDirtyAt
+		}
+	}
+	idleDelay := time.Duration(c.h.cfg.IdleSyncDelaySec) * time.Second
+	elapsed := c.now().Sub(latest)
+	if elapsed >= idleDelay {
+		c.flushLocalChanges()
+		return
+	}
+	c.armIdleFlushTimer(idleDelay - elapsed)
 }
 
 func (c *coState) armIdleFlushTimer(d time.Duration) {
