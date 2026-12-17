@@ -1,6 +1,6 @@
 # Changelog
 
-## [unreleased]
+## [2.3.0] - 2026-12-16
 
 **DB reset on upgrade** This release of VaultShare does not preserve sync history on upgrade, so you will have to do a full scan of local vault and Google Drive folder when you install the plugin.
 None of your (local or remote) files is affected, but the the first run of the plugin takes a minute or two longer to start up.  Since we have few if any other users, the inconvenience was judged
