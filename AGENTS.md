@@ -53,6 +53,12 @@ standalone copy. See `.agents/README.md` for how to add skills and rules.
 - To try a change in a live Obsidian test vault (deploy, run commands, screenshot, read errors),
   use the `obsidian-dev-loop` skill.
 
+### Model tiering (Antigravity)
+
+- **Use `gemini helium` standalone** (`/model`, `/effort medium` or `low`) for well-scoped, low-ambiguity work: repo/config hygiene, `README.md` and `dev-docs/*.md` sync, isolated lint or unit-test fixes, CSS/UI iteration via `obsidian-dev-loop`, and verification or `mutation-check` loops.
+- **Keep on `Orchestrator (Neon)` or heavy tier** (Neon/Carbon) for cross-cutting invariants: multi-client sync-engine conflict resolution, Drive reconciliation and folder semantics, IndexedDB schema migrations, CodeMirror live-edit and lifecycle races, and OAuth crypto/relay changes.
+- **Parallel work (`/teamwork` / `swarm`)**: use a Neon coordinator with `"gemini helium"` workers in isolated `share` workspaces for independent doc-drift audits or non-overlapping Go, UI, and hygiene tasks.
+
 ## Engineering rules
 
 ### Go / WebAssembly
