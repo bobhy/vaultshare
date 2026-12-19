@@ -1,6 +1,6 @@
 # Changelog
 
-## [unreleased]
+## [2.3.2] - 2026-12-18
 
 ## Changed
 - **Dropped manually configured single/multi client mode, replaced with automatic, adaptive scheme**: which was a big change and will be documented in user doc.
