@@ -13,7 +13,8 @@
 		"lint": "eslint .",
 		"test": "vitest run",
 		"test:live": "vitest run --config vitest.live.config.ts",
-		"test:go": "go test ./go/..."
+		"test:go": "go test ./go/...",
+		"test:go:cov": "mkdir -p build && go test -race -count=1 -coverprofile=build/coverage-go.out ./go/... && go tool cover -func=build/coverage-go.out && go tool cover -html=build/coverage-go.out -o build/coverage-go.html"
 	},
 	"keywords": [],
 	"license": "0-BSD",

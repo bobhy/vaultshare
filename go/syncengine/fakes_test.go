@@ -241,8 +241,13 @@ var otherClientStamp = syncstate.Stamp{Client: "other-client"}
 
 // fakeFeedEntry is one recorded change in the automatic feed. A file that no
 // longer exists when the feed is read is reported as removed.
+// When feedDelay > 0, writtenAt/visibleAt/snapshot capture the state at write
+// time so later writes do not leak into earlier polls.
 type fakeFeedEntry struct {
-	fileID string
+	fileID    string
+	writtenAt time.Time
+	visibleAt time.Time
+	snapshot  *gdrive.DriveFile
 }
 
 // feedTokenPrefix marks page tokens issued by the automatic feed.
@@ -287,6 +292,11 @@ type fakeDrive struct {
 	// feedVisible until ReleaseFeed publishes more (real Drive: about 1–3 s).
 	feedHeld    bool
 	feedVisible int
+	// feedDelay, when positive, holds each runtime feed entry until now >=
+	// writtenAt + feedDelay and serves its write-time snapshot so later writes
+	// cannot leak early into an earlier poll.
+	feedDelay time.Duration
+	feedNow   func() time.Time
 	// mutations counts every content, metadata or trash change, so a harness
 	// can tell when a round of syncing changed nothing.
 	mutations int
@@ -957,6 +967,15 @@ func (d *fakeDrive) ListChanges(_ context.Context, pageToken string) (gdrive.Cha
 	}
 	for _, i := range picks {
 		e := d.feed[i]
+		if d.feedDelay > 0 && !e.writtenAt.IsZero() {
+			if e.snapshot == nil {
+				out = append(out, gdrive.ChangeItem{FileID: e.fileID, Removed: true})
+				continue
+			}
+			f := cloneDriveFile(*e.snapshot)
+			out = append(out, gdrive.ChangeItem{FileID: e.fileID, File: &f})
+			continue
+		}
 		n, ok := d.nodes[e.fileID]
 		if !ok {
 			out = append(out, gdrive.ChangeItem{FileID: e.fileID, Removed: true})
@@ -1000,20 +1019,73 @@ func (d *fakeDrive) purgeLocked(id string) {
 	d.recordLocked(id)
 }
 
+// SetFeedDelay enables per-entry propagation delay on the automatic change feed
+// using now as the clock (defaults to time.Now when nil). Initial items seeded
+// before SetFeedDelay remain immediately visible at t=0.
+func (d *fakeDrive) SetFeedDelay(delay time.Duration, now func() time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.feedDelay = delay
+	d.feedNow = now
+}
+
+func (d *fakeDrive) nowTime() time.Time {
+	if d.feedNow != nil {
+		return d.feedNow()
+	}
+	return time.Now()
+}
+
+// feedEntryWriteTime returns the write timestamp of the feed entry matching
+// (fileID, version, headRev), or zero if it was seeded before feedDelay was enabled.
+func (d *fakeDrive) feedEntryWriteTime(fileID string, version int64, headRev string) time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for i := len(d.feed) - 1; i >= 0; i-- {
+		e := d.feed[i]
+		if e.fileID != fileID || e.snapshot == nil || e.writtenAt.IsZero() {
+			continue
+		}
+		if e.snapshot.Version == version && e.snapshot.HeadRevisionID == headRev {
+			return e.writtenAt
+		}
+	}
+	return time.Time{}
+}
+
 // recordLocked notes a change to id: it counts as a mutation and, with
 // recordFeed, is appended to the feed. Caller holds d.mu.
 func (d *fakeDrive) recordLocked(id string) {
 	d.mutations++
 	if d.recordFeed {
-		d.feed = append(d.feed, fakeFeedEntry{fileID: id})
+		entry := fakeFeedEntry{fileID: id}
+		if d.feedDelay > 0 {
+			writtenAt := d.nowTime()
+			entry.writtenAt = writtenAt
+			entry.visibleAt = writtenAt.Add(d.feedDelay)
+			if n, ok := d.nodes[id]; ok {
+				snap := cloneDriveFile(n.file)
+				entry.snapshot = &snap
+			}
+		}
+		d.feed = append(d.feed, entry)
 	}
 }
 
 func (d *fakeDrive) visibleFeedEndLocked() int {
+	limit := len(d.feed)
 	if d.feedHeld {
-		return min(d.feedVisible, len(d.feed))
+		limit = min(d.feedVisible, len(d.feed))
 	}
-	return len(d.feed)
+	if d.feedDelay > 0 {
+		now := d.nowTime()
+		for i := range limit {
+			if !d.feed[i].visibleAt.IsZero() && d.feed[i].visibleAt.After(now) {
+				return i
+			}
+		}
+	}
+	return limit
 }
 
 // HoldFeed stops delivering new feed entries until ReleaseFeed, modelling the

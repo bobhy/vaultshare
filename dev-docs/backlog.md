@@ -49,6 +49,7 @@ Single living list of open bugs, deferred improvements, and documentation tasks.
 
 - [ ] **B5.4 (`H25`, `IR-M8`, Spec §5) Update `README.md` and synchronize `dev-docs/*.md`:**
   - Replace legacy sample-plugin references in `README.md` with VaultShare V2 commands, `.trash` recommendation, `drive.file` visibility scope, and community-store network/third-party disclosures (Google Drive API, Cloudflare relay seeing refresh tokens on every refresh, Google account requirement), keeping developer material out of user-facing sections.
+  - Note in user docs (`README.md`) that "no synchronization takes place while Obsidian is minimized, even though the Obsidian process is running (on Desktop)" (to be wordsmithed later).
   - Synchronize `dev-docs/functional spec.md`, `sync-engine-design.md`, `drive-api-design.md`, `db-design.md`, and `bridge-ui-design.md` with the final V2 interfaces and behavior (and cross off the `2.1.0`-fixed Wasm unload teardown note).
 
 ---
@@ -92,3 +93,4 @@ Single living list of open bugs, deferred improvements, and documentation tasks.
 - [ ] **`drivecheck` review findings (`go/cmd/drivecheck/REVIEW-2026-12-02.md`, `go/cmd/drivecheck/main.go:23`):** fix the 3 bugs and 6 minor items before relying on another live assumption-check run.
 - [ ] **V1 → V2 coexistence / migration story (`CHANGES.md` Installation note):** decide whether V1 (`vault-share`) needs a point release or one-time migration path rather than relying only on manual disable + mutual-exclusion check.
 - [ ] **Presence >16 open views overflow (`go/syncengine/presence.go`):** Mechanism A caps each client's `vsp_*` value at 16 truncated 6-char view hashes (active view first, fitting the 124-byte `appProperties` limit). If overlap detection beyond 16 simultaneously visible panes is ever needed, spill overflow hashes into a secondary key or fallback sentinel file.
+- [ ] **Real Obsidian 2-vault multi-client smoke test (`tests/live/`):** Optional wall-clock smoke test driving `test1` + `test2` against real Google Drive to verify Obsidian `document.visibilityState` / `isShown()`, Wasm RPCs, and live `appProperties` delivery (deferred; 3-client behavioral & traffic E2E is covered on `synctest` in `go/syncengine/live_e2e_test.go`).
