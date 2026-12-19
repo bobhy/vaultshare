@@ -16,18 +16,18 @@ Implements Mechanism A presence (`appProperties` on the Drive sync root folder) 
 ## Phase 1 — Drive API & SyncState Foundation
 Scope: `go/gdrive/`, `go/syncstate/`, `go/syncengine/ports.go`, `go/syncengine/fakes_test.go`
 
-- [ ] **1.1 `DriveFile` projection & fields (`go/gdrive/`)**:
+- [x] **1.1 `DriveFile` projection & fields (`go/gdrive/`)**:
   - Add `version` to `fileFields` in `go/gdrive/client.go`.
   - Parse `Version int64` (from Drive's stringified integer `version`) and preserve raw `AppProperties map[string]string` on `DriveFile`.
-- [ ] **1.2 Server clock tracking (`go/gdrive/`)**:
+- [x] **1.2 Server clock tracking (`go/gdrive/`)**:
   - Parse the HTTP `Date` response header on Drive API responses to maintain a server-to-local offset (`ServerNow() time.Time`, falling back to `time.Now()` before any response).
-- [ ] **1.3 `PatchAppProperties` (`go/gdrive/`, `go/syncengine/ports.go`)**:
+- [x] **1.3 `PatchAppProperties` (`go/gdrive/`, `go/syncengine/ports.go`)**:
   - Add `PatchAppProperties(ctx context.Context, fileID string, props map[string]*string) (gdrive.DriveFile, error)` to `DrivePort` and `*gdrive.Client`.
   - Serialize `nil` values as JSON `null` (selective key deletion without clobbering sibling keys); enforce the 124 UTF-8 byte `key+value` guard pre-flight.
-- [ ] **1.4 36-bit `ViewHash` & in-memory lookup (`go/syncstate/`)**:
+- [x] **1.4 36-bit `ViewHash` & in-memory lookup (`go/syncstate/`)**:
   - Add `ViewHash(driveFileID string) string` (6-char base64url truncated SHA-256 of `driveFileID`).
   - Maintain an in-memory `viewHashToPath map[string]string` index inside `syncstate.Cache` (updated alongside `PutFile` / `DeleteFile` / `MigrateFilePath` / `LoadAll` — no IndexedDB schema bump).
-- [ ] **1.5 Test doubles & unit tests**:
+- [x] **1.5 Test doubles & unit tests**:
   - Update `fakeDrive` (`go/syncengine/fakes_test.go`) to model V7 semantics: `AppProperties` merge/`null` delete, monotonic `Version`, 124-byte/30-key limits (`403`), and feed entries on metadata patches.
   - Add `go/gdrive/` `httptest` tests for `PatchAppProperties`, `Version` parsing, `Date` header `ServerNow()`, and `go/syncstate/` tests for `ViewHash` lookup.
 

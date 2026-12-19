@@ -104,7 +104,7 @@ it, stamps, sync-root presence, and folder `version` arrive with the metadata th
   `fields=nextPageToken,newStartPageToken,changes(fileId,removed,file(<standard projection>))`. `ListChanges` returns **one page**
   per call (`ChangePage.NextPageToken` while more follow), so the engine applies each page as it arrives; the last page carries
   `newStartPageToken`, which the engine persists only after the whole drain's tasks finish (see sync-engine-design.md).
-- **Server clock offset**: `gdrive.Client` parses the HTTP `Date` response header on Drive API responses to maintain a server-to-local clock offset (`ServerNow()`), keeping presence TTL evaluations immune to device clock skew (falling back to local `time.Now()` before the first response).
+- **Server clock offset**: `gdrive.Client` parses the HTTP `Date` response header on Drive API responses to maintain a server-to-local clock offset (`ServerClockOffset()` / `ServerNow()`), keeping presence TTL evaluations immune to device clock skew (falling back to local `time.Now()` before the first response).
 - **Stamps & sync-root presence**: `appProperties` written in the same request as the change they describe, never in a follow-up call.
   A property is removed by sending it as `null`.
   - File stamps (`vsw`/`vsb`, `vst`/`vstb`) live on synced files; per-client presence leases (`vsp_<8-char-client>` → `<unix-sec>:<6-char-hashes>`) live on the sync root folder (`sync-engine-design.md` §2). Max 124 UTF-8 bytes per `key+value`, max 30 private keys per file/folder (Drive returns `403` `propertyLengthLimitExceeded` / `propertyCountLimitExceeded`).

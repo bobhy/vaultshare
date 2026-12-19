@@ -93,6 +93,7 @@ type DrivePort interface {
 	TrashFile(ctx context.Context, fileID string, stamp syncstate.Stamp) error
 	UntrashFile(ctx context.Context, fileID string) (DriveFile, error) // clears the trash stamp; may stay trashed if a parent folder is
 	PatchAppProperties(ctx context.Context, fileID string, props map[string]*string) (DriveFile, error) // metadata-only PATCH; nil deletes one key
+	ServerClockOffset() time.Duration                                                                   // server-minus-local offset from HTTP Date headers
 	AccountID(ctx context.Context) (string, error)                     // about.get user.permissionId
 	EnsureFolderPath(ctx context.Context, rootID, relDir string) (folderID string, created []FolderRecord, err error)
 	GetStartPageToken(ctx context.Context) (string, error)
@@ -176,12 +177,12 @@ type EventSink interface {
 - Capture `GetStartPageToken()` **before** the initial Full Scan starts (or when auto-completing an empty-both-sides session).
 - **Poll triggers**, in addition to the adaptive presence timer. All coalesce into one pending `changes.list` poll in the coordinator, with `minPollSpacing` (5 s) so a burst of triggers costs one call:
   - `TriggerEventSync(reason, path?)` from `file-open`, `active-leaf-change`, `layout-change` (tab close), desktop window `focus`, and `online` (flushes all `dirtyLocal` / debounced edits to `PriorityHigh` and requests a coalesced `changes.list` poll).
-  - Window or app becoming visible (`SetVisible(true, longAbsence)`: wakes idle-expired `dirtyLocal` and failed retries; when `longAbsence` is true, also runs `StartupLocalDiff` when `session.State == "done"` and closes the drain gate before polling) and `SetUserActive(true)` waking from idle.
+  - Window or app becoming visible (`SetVisible(true, longAbsence)`: flushes buffered local edits and wakes failed retries; when `longAbsence` is true, also runs `StartupLocalDiff` when `session.State == "done"` and closes the drain gate before polling) and `SetUserActive(true)` waking from idle.
   - Start, login, **Resume sync** (the drain gate, §7), and `FlushPending(poll=true)`.
 - **Presence-driven polling schedule** (replaces manual `"single"` / `"multi"` mode; see **Presence Protocol & Adaptive Cadence** below):
   - When **Inactive** (`hidden` or idle `>= T_idle`): periodic timer polling is **off** (event-driven polls and `SetVisible(true)` / `SetUserActive(true)` still poll immediately).
   - When **Active**: timer interval adapts across **Alone** (`60 s`, or `30 s` while dirty), **Peer** (`30 s`), and **Overlap** (`10 s`). The 1-minute global-status heartbeat pauses while hidden and never resets the poll timer.
-- **Periodic Full Scan timer** (decoupled from polls so Single active client mode is never starved):
+- **Periodic Full Scan timer** (decoupled from polls so inactive/adaptive polling never starves it):
   - When `session.State == "done"` and the window is visible, the coordinator arms a dedicated `scanTimer` for `max(0, FullScanIntervalMin - (now - session.LastCompletedAtMs))`. No Full Scan runs on startup unless already overdue (or required by initial sync); no 10-minute cross-session `autoScanRetrySpacing`.
 - Processes `ChangePage` entries:
   1. Check `foldersByID[change.FileID]` **before** inspecting `change.File` (permanently deleted folders with `removed: true` omit `file`).
@@ -322,7 +323,7 @@ Decomposed into two distinct views so discrepancies are obvious during debugging
     - If `!ForcePrompt` and (local is empty OR Drive root does not exist OR Drive root is empty): silently auto-confirms `Policy = "merge"`. If **both** local and Drive are empty, ensures Drive root, captures `GetStartPageToken()`, sets `session.State = "done"` and `LastCompletedAtMs = now`, and skips Full Scan. If one side has files, ensures Drive root, captures `GetStartPageToken()`, sets `session.State = "running"`, and starts initial Full Scan.
     - Otherwise (`ForcePrompt == true` or both sides populated): keeps `awaitingInitialSync = true` and emits `GlobalStatusEvent.AwaitingInitialSync = true` so TS opens the Initial Sync modal immediately (running a bounded progressive `ListChildren` check up to a cap for `"Empty"` / `"Populated"` UI status).
   - **`session.State == "running"`** (interrupted initial sync): skips `StartupLocalDiff`, resumes the persisted `Policy` and `NextFolderID` cursor automatically without re-prompting, drains behind the closed gate, and completes the initial Full Scan.
-  - **`session.State == "done"`** (consistent existing DB): normal startup catch-up (`StartupLocalDiff` + closed-gate drain), skipping Full Scan unless the dedicated periodic Full Scan timer (`FullScanIntervalMin` since `LastCompletedAtMs`) is due. The duration of the startup catch-up (local diff plus first drain) is on the Sync status page (`SyncStatusSnapshot.StartupCatchUp`). `ReturnToForeground(ctx, longAbsence)` re-runs `StartupLocalDiff` (when `session.State == "done"`) and closes the drain gate before polling when returning after a long absence, and flushes any `dirtyLocal` entries whose wall-clock idle age reached `IdleSyncDelaySec` plus wakes failed retries. The only thing that ever holds the user is the open-file lock, and only for one file at a time.
+  - **`session.State == "done"`** (consistent existing DB): normal startup catch-up (`StartupLocalDiff` + closed-gate drain), skipping Full Scan unless the dedicated periodic Full Scan timer (`FullScanIntervalMin` since `LastCompletedAtMs`) is due. The duration of the startup catch-up (local diff plus first drain) is on the Sync status page (`SyncStatusSnapshot.StartupCatchUp`). `ReturnToForeground(ctx, longAbsence)` re-runs `StartupLocalDiff` (when `session.State == "done"`) and closes the drain gate before polling when returning after a long absence, and flushes buffered local edits plus wakes failed retries. The only thing that ever holds the user is the open-file lock, and only for one file at a time.
 - **Queue deduplication & per-path execution lock**:
   - `queued map[string]*Task` indexes items currently waiting in either lane (`High` or `Bulk`).
   - `inFlight map[string]bool` tracks paths currently executing in a worker; tasks are removed from `queued` upon worker pickup.
@@ -535,7 +536,7 @@ and which wait for the user is decided per entry in §8; the rules below are the
 - `SessionResolutions`: counters reset at plugin load (`Merged`, `KeptNewer`, `KeptOlder`, `KeptLocal`, `KeptDrive`, `Pushed`, `Pulled`, `Trashed`,
   `Renamed`, `ManualFlagged`).
 - `Conflicts`: `{Markers int, Versions int, Missing int, Total int}` (from `Cache.conflictPaths`).
-- `AwaitingInitialSync bool`, `PendingInitialDeletes *InitialDeleteGuard` (in `GlobalStatusEvent`; `SyncStatusView` reads `collaborationMode` from `PluginSettings` directly).
+- `AwaitingInitialSync bool`, `PendingInitialDeletes *InitialDeleteGuard` (in `GlobalStatusEvent`); `Presence` (`PresenceStatus` — decomposed local judgement + Drive presence table, see §2).
 - **Global indicator push (`EventSink.EmitGlobalStatus`)**: Emits `GlobalStatusEvent{Paused, NeedsLogin, AwaitingInitialSync, PendingInitialDeletes, ConflictsTotal, PendingWork, CatchingUp}` immediately on any status transition **plus a 1-minute heartbeat** so the global indicator cannot go stale.
 - **Sync Status pull (`Engine.GetStatusSnapshot`)**: No Go-side 1 Hz ticker. While the Sync Status window is open, it polls `SyncStatusSnapshot` O(1) from Go memory every 2 s (and on `globalStatus` events) without a Refresh button; zero snapshot traffic occurs when closed.
 - **Logging stream**: Go retains an in-memory ring buffer for hydration on open and pushes `EmitLog` only while a Logging view is subscribed.
@@ -553,7 +554,7 @@ and which wait for the user is decided per entry in §8; the rules below are the
 - Interactive lane, gate, initial sync, continuous modes, and start (`interactive_test.go`, `gate_test.go`, `drivefeed_test.go`, `cadence_test.go`, `loops_test.go`, `initialsync_test.go`):
   `PriorityInteractive` preempts `PriorityHigh`, active file first; **everything** (except the startup system job) waits while the drain
   gate is closed or `awaitingInitialSync` is true; `pendingRemote` is filled per page and by Full Scan, and cleared on a task's success; `start` returns before the
-  first `changes.list` call; Single active client mode (`dirtyLocal`, `IdleSyncDelaySec` trailing idle timer, no periodic poll timer, mobile `SetVisible(true)` wall-clock idle flush + retry wake) vs. Multiple active clients mode (per-path debounce + fixed `DriveSyncLatencySec` timer); a failing path doesn't hold back the token and is persisted in
+  first `changes.list` call; presence-driven adaptive cadence (`Inactive` / `Alone` / `Peer` / `Overlap`, `T_quiet` / `T_stream` / `T_one_and_done` publish timers, `T_renew` / `T_view_debounce` / `T_lease` / `T_prune`, mobile `SetVisible(true)` buffered-edit flush + retry wake); a failing path doesn't hold back the token and is persisted in
   `meta["retryPaths"]` before the token commits; initial sync session detection (auto-merge when empty, empty-both-sides skips Full Scan, `ForcePrompt` always prompts, `preferDrive` / `preferLocal` with `postStartLocal` protection, `>20` `DeleteUnmatched` mass-deletion guard pause/confirm, and `State = "done"` only after initial tasks drain); periodic Full Scan respects `FullScanIntervalMin` from `LastCompletedAtMs` without running on routine startups; 1-minute heartbeat pauses while hidden and catches
   up on `SetVisible(true)` (`cadence_test.go`); `TriggerEventSync` drains the `eventCh` barrier, flushes all `dirtyLocal`/debounces, and requests a coalesced poll; `ReturnToForeground(ctx, true)` closes the gate + runs `StartupLocalDiff` (`loops_test.go`).
 - N-version resolution: duplicate Drive files folded by `Merge`, skipped by `Keep Drive` to fall through to `Manual resolution`.
