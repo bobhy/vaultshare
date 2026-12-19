@@ -1,5 +1,14 @@
 # Changelog
 
+## [unreleased]
+
+## Changed
+- **Dropped manually configured single/multi client mode, replaced with automatic, adaptive scheme**: which was a big change and will be documented in user doc.
+
+## Added
+- **E2E test cases for single client (startup/shutdown)**: Go-only.
+- **E2E test scenarios for 3 clients**: Go-only.
+
 ## [2.3.1] - 2026-12-16
 
 **Re-login and fresh sync history on upgrade** VaultShare now identifies each vault with a random per-vault ID instead of its vault name, so upgrading requires signing in to Google Drive again and running initial sync (no local or Drive files are affected).
