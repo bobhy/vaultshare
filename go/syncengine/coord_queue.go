@@ -535,10 +535,17 @@ func (c *coState) jobDone(task *SyncTask, taskErr error) jobDoneResult {
 	c.queue.FinishTask(task)
 	c.lease.release(task.lease)
 	if taskErr == nil {
+		visibleTouched := false
 		for _, p := range task.lockPaths() {
+			if c.openPaths[p] {
+				visibleTouched = true
+			}
 			if _, again := c.queue.queued[p]; !again {
 				delete(c.pendingRemote, p)
 			}
+		}
+		if visibleTouched {
+			c.onVisibleFileSynced()
 		}
 	}
 	retryChanged := c.noteOutcome(task, taskErr)

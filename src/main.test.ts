@@ -9,7 +9,7 @@ import type { App, PluginManifest, WorkspaceLeaf } from 'obsidian';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LEGACY_VAULT_SHARE_PLUGIN_ID } from './auth/oauth';
 import VaultSharePlugin from './main';
-import { getRecordedNotices, makeVaultApp, resetRecordedNotices } from './test-helpers';
+import { getRecordedNotices, makeTextFileView, makeTFile, makeVaultApp, resetRecordedNotices } from './test-helpers';
 import { VIEW_TYPE_LOG_VIEW } from './ui/log-view';
 import { VIEW_TYPE_RECONCILE } from './ui/reconcile-view';
 import { VIEW_TYPE_SYNC_STATUS } from './ui/sync-status-view';
@@ -194,6 +194,69 @@ describe('VaultSharePlugin lifecycle', () => {
 		expect(document.body.querySelectorAll('.vaultshare-initial-sync-modal')).toHaveLength(1);
 		plugin.onunload();
 		expect(document.body.querySelectorAll('.vaultshare-initial-sync-modal')).toHaveLength(0);
+	});
+
+	it('forwards file-open, active-leaf-change, and layout-change to setOpenPaths with visible-only active-first ordering', async () => {
+		const workspaceHandlers = new Map<string, Array<() => void>>();
+		const views = [
+			makeTextFileView({ path: 'visible-b.md', shown: true }),
+			makeTextFileView({ path: 'hidden-tab.md', shown: false }),
+			makeTextFileView({ path: 'visible-a.md', shown: true }),
+		];
+		let activePath = 'visible-b.md';
+		const setOpenPaths = vi.fn(() => Promise.resolve());
+
+		const workspace = {
+			getLeavesOfType: vi.fn(() => []),
+			iterateAllLeaves: vi.fn((cb: (leaf: { view: unknown }) => void) => {
+				for (const view of views) {
+					cb({ view });
+				}
+			}),
+			getActiveFile: vi.fn(() => (activePath ? makeTFile(activePath) : null)),
+			on: vi.fn((name: string, cb: () => void) => {
+				const list = workspaceHandlers.get(name) ?? [];
+				list.push(cb);
+				workspaceHandlers.set(name, list);
+				return {};
+			}),
+		};
+		const vault = {
+			configDir: 'test-config',
+			getName: () => 'TestVault',
+			adapter: { exists: vi.fn(() => Promise.resolve(false)), read: vi.fn(() => Promise.resolve('[]')) },
+			on: vi.fn(() => ({})),
+		};
+		const app = { workspace, vault } as unknown as App;
+		const plugin = new VaultSharePlugin(app, { id: 'vaultshare', version: '0.1.0' } as PluginManifest);
+		Object.assign(plugin, {
+			wasmBridge: { setOpenPaths },
+			registerEvent: vi.fn(),
+		});
+
+		(plugin as unknown as { registerVaultWatchers: () => void }).registerVaultWatchers();
+
+		const emit = async (name: string): Promise<void> => {
+			for (const cb of workspaceHandlers.get(name) ?? []) {
+				cb();
+			}
+			for (let i = 0; i < 4; i++) {
+				await Promise.resolve();
+			}
+		};
+
+		await emit('file-open');
+		expect(setOpenPaths).toHaveBeenLastCalledWith(['visible-b.md', 'visible-a.md'], 'visible-b.md');
+
+		activePath = 'visible-a.md';
+		await emit('active-leaf-change');
+		expect(setOpenPaths).toHaveBeenLastCalledWith(['visible-a.md', 'visible-b.md'], 'visible-a.md');
+
+		views.splice(2, 1);
+		activePath = 'visible-b.md';
+		await emit('layout-change');
+		expect(setOpenPaths).toHaveBeenLastCalledWith(['visible-b.md'], 'visible-b.md');
+		expect(setOpenPaths).toHaveBeenCalledTimes(3);
 	});
 });
 

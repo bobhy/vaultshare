@@ -608,6 +608,22 @@ func (c *coState) onVisiblePathsChanged() {
 	}
 }
 
+// onVisibleFileSynced re-evaluates peer overlap and schedules a debounced
+// presence publish if a newly synced/replaced/removed visible file changed
+// the local view-hash list (without pushing back an already-armed debounce
+// or emitting any write when hashes are unchanged).
+func (c *coState) onVisibleFileSynced() {
+	p := &c.presence
+	hashesStr := strings.Join(c.localVisibleHashes(), "")
+	if hashesStr == p.lastWrittenHashes {
+		return
+	}
+	c.onPeerStateChanged()
+	if c.localActive() && c.presenceCanWrite() && p.viewDebounceTimer == nil {
+		c.armViewDebounceTimer()
+	}
+}
+
 func (c *coState) onPeerStateChanged() {
 	_, _, earliestExpiry := c.computePeerTier()
 	c.armLeaseExpiryTimer(earliestExpiry)
@@ -785,6 +801,10 @@ func (c *coState) presenceJobDone(job *presenceJob, version int64, appProps map[
 			p.stopRenew()
 		}
 		c.onPeerStateChanged()
+	} else if job.active && c.localActive() && c.presenceCanWrite() {
+		// Re-arm renewal on transient non-offline failures (e.g. 5xx/429/403
+		// key-cap) so the client does not stay silently absent from Drive.
+		c.armRenewTimer()
 	}
 	if !p.pendingClear {
 		p.releaseIdleWaiters()

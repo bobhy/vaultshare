@@ -415,4 +415,24 @@ describe('registerSyncTriggers', () => {
 		await vi.advanceTimersByTimeAsync(USER_IDLE_TIMEOUT_MS + DESKTOP_BLUR_FLUSH_DELAY_MS);
 		expect(calls).toEqual([]);
 	});
+
+	it('on quit bounds a hung setUserActive(false) by quitFlushTimeoutMs and logs timeout', async () => {
+		const { plugin, fire } = makeFakePlugin();
+		const { engine } = fakeEngine();
+		engine.setUserActive = () => new Promise<void>(() => undefined);
+		registerSyncTriggers(plugin, () => engine, () => 2500);
+
+		const added: Promise<unknown>[] = [];
+		await fire('quit', {
+			add: (cb: () => Promise<unknown>) => {
+				added.push(cb());
+			},
+		});
+		expect(added).toHaveLength(1);
+		await vi.advanceTimersByTimeAsync(2500);
+		await Promise.all(added);
+
+		const saved = plugin.app.loadLocalStorage(PREV_QUIT_LOGS_KEY) as LogEntry[];
+		expect(saved.map((e) => e.message)).toContain('Quit flush timed out');
+	});
 });

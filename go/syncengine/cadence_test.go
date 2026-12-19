@@ -64,6 +64,12 @@ func virtualEngine(t *testing.T, cfg settings.PluginSettings, prep func(drive *f
 	if prep != nil {
 		prep(drive)
 	}
+	eng, vault, sink := virtualEngineOnDrive(t, drive, cfg)
+	return eng, drive, vault, sink
+}
+
+func virtualEngineOnDrive(t *testing.T, drive *fakeDrive, cfg settings.PluginSettings) (*Engine, *fakeVault, *fakeSink) {
+	t.Helper()
 	vault, sink := newFakeVault(), &fakeSink{}
 	eng := NewEngine(EngineDeps{
 		Vault:       vault,
@@ -79,7 +85,7 @@ func virtualEngine(t *testing.T, cfg settings.PluginSettings, prep func(drive *f
 		t.Fatalf("Start: %v", err)
 	}
 	synctest.Wait()
-	return eng, drive, vault, sink
+	return eng, vault, sink
 }
 
 // seedPeerPresence writes a fresh peer key onto drive.rootID and feeds it to
@@ -538,6 +544,251 @@ func TestHeartbeatPausesWhileHidden(t *testing.T) {
 		if eng.holds().loginPending || eng.syncBlocked() {
 			t.Fatalf("SetVisible(true) did not confirm pending account check (loginPending=%v, blocked=%v)",
 				eng.holds().loginPending, eng.syncBlocked())
+		}
+	})
+}
+
+func TestCadenceDynamicEscalationAndDeescalation(t *testing.T) {
+	t.Run("mid-edit quiet escalation from Alone to Overlap", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := context.Background()
+			eng, drive, vault, _ := virtualEngine(t, settings.DefaultSettings(), nil)
+			df := drive.SeedFile(drive.rootID, "note.md", "v0", time.Now().UnixMilli(), "")
+			if err := eng.cache.PutFile(ctx, syncstate.FileRecord{
+				Path:       "note.md",
+				LastSynced: &syncstate.SyncedBaseline{DriveFileID: df.ID, LastSyncedRevisionID: df.HeadRevisionID},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			eng.SetOpenPaths([]string{"note.md"}, "note.md")
+			localEdit(t, eng, vault, "note.md", "v1-edit", "modify")
+
+			// At +20s in Alone mode (quiet=60s), note.md must still be buffered.
+			time.Sleep(20 * time.Second)
+			synctest.Wait()
+			if driveHasFile(drive, "note.md", "v1-edit") {
+				t.Fatal("note.md uploaded before quiet pause while Alone")
+			}
+
+			// Peer opens note.md -> Overlap quiet=10s already elapsed (20s > 10s), flushes immediately.
+			seedPeerPresence(t, eng, drive, "vsp_ovpeer", time.Now(), syncstate.ViewHash(df.ID))
+			if !driveHasFile(drive, "note.md", "v1-edit") {
+				t.Fatal("note.md did not flush immediately on Alone -> Overlap escalation")
+			}
+		})
+	})
+
+	t.Run("mid-stream escalation from Alone to Peer", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := context.Background()
+			eng, drive, vault, _ := virtualEngine(t, settings.DefaultSettings(), nil)
+			df := drive.SeedFile(drive.rootID, "stream.md", "v0", time.Now().UnixMilli(), "")
+			if err := eng.cache.PutFile(ctx, syncstate.FileRecord{
+				Path:       "stream.md",
+				LastSynced: &syncstate.SyncedBaseline{DriveFileID: df.ID, LastSyncedRevisionID: df.HeadRevisionID},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			eng.SetOpenPaths([]string{"stream.md"}, "stream.md")
+
+			// Continuous typing every 12s up to +36s while Alone (stream=300s).
+			localEdit(t, eng, vault, "stream.md", "s0", "modify")
+			for i := 1; i <= 3; i++ {
+				time.Sleep(12 * time.Second)
+				synctest.Wait()
+				if driveHasFile(drive, "stream.md", fmt.Sprintf("s%d", i-1)) {
+					t.Fatalf("stream.md flushed prematurely at +%ds while Alone", i*12)
+				}
+				localEdit(t, eng, vault, "stream.md", fmt.Sprintf("s%d", i), "modify")
+			}
+
+			// Peer joins -> Peer stream cap=30s already exceeded (36s > 30s), flushes immediately.
+			seedPeerPresence(t, eng, drive, "vsp_stpeer", time.Now())
+			if !driveHasFile(drive, "stream.md", "s3") {
+				t.Fatal("stream.md did not flush immediately on Alone -> Peer stream escalation")
+			}
+		})
+	})
+
+	t.Run("mid-interval poll acceleration and explicit peer-clear deceleration", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := context.Background()
+			var mu sync.Mutex
+			var polls []time.Duration
+			start := time.Now()
+			eng, drive, _, _ := virtualEngine(t, settings.DefaultSettings(), func(d *fakeDrive) {
+				d.beforeListChanges = func(string) error {
+					mu.Lock()
+					polls = append(polls, time.Since(start))
+					mu.Unlock()
+					return nil
+				}
+			})
+			start = time.Now()
+			mu.Lock()
+			polls = nil
+			mu.Unlock()
+
+			df := drive.SeedFile(drive.rootID, "shared.md", "v0", time.Now().UnixMilli(), "")
+			if err := eng.cache.PutFile(ctx, syncstate.FileRecord{
+				Path:       "shared.md",
+				LastSynced: &syncstate.SyncedBaseline{DriveFileID: df.ID, LastSyncedRevisionID: df.HeadRevisionID},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			// SetOpenPaths triggers a poll at +5s, then next Alone poll would be +65s.
+			eng.SetOpenPaths([]string{"shared.md"}, "shared.md")
+			time.Sleep(15 * time.Second)
+			synctest.Wait()
+
+			mu.Lock()
+			beforeOverlap := len(polls)
+			mu.Unlock()
+			if beforeOverlap != 1 {
+				t.Fatalf("expected 1 triggered poll at +5s before overlap, got %d (%v)", beforeOverlap, polls)
+			}
+
+			// At +15s, peer overlaps shared.md (10s poll already due since +5s) -> immediate poll + another by +26s.
+			seedPeerPresence(t, eng, drive, "vsp_accpeer", time.Now(), syncstate.ViewHash(df.ID))
+			mu.Lock()
+			atOverlap := len(polls)
+			mu.Unlock()
+			if atOverlap <= beforeOverlap {
+				t.Fatalf("expected immediate poll on Alone -> Overlap acceleration, got %v", polls)
+			}
+			time.Sleep(11 * time.Second)
+			synctest.Wait()
+			mu.Lock()
+			afterSecondOverlapPoll := len(polls)
+			mu.Unlock()
+			if afterSecondOverlapPoll <= atOverlap {
+				t.Fatalf("expected recurring 10s overlap poll, got %v", polls)
+			}
+
+			// Peer explicitly clears its presence key on Drive; next overlap poll observes it and drops to Alone.
+			if _, err := drive.PatchAppProperties(ctx, drive.rootID, map[string]*string{"vsp_accpeer": nil}); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(12 * time.Second)
+			synctest.Wait()
+			if snap := eng.GetStatusSnapshot().Presence; snap.PeerMode != settings.PeerModeAlone || snap.PollIntervalSec != 60 {
+				t.Fatalf("expected immediate drop to Alone (60s) on peer clear, got %+v", snap)
+			}
+
+			mu.Lock()
+			afterDropCount := len(polls)
+			lastPoll := polls[len(polls)-1]
+			mu.Unlock()
+			// Wait until 55s after the last poll -> 0 additional polls (relaxed back to 60s).
+			waitQuiet := lastPoll + 55*time.Second - time.Since(start)
+			if waitQuiet > 0 {
+				time.Sleep(waitQuiet)
+				synctest.Wait()
+			}
+			mu.Lock()
+			duringRelax := len(polls)
+			mu.Unlock()
+			if duringRelax != afterDropCount {
+				t.Fatalf("expected 0 polls within 55s after relaxing to Alone, got %v", polls[afterDropCount:])
+			}
+			// By +65s after lastPoll, the 60s Alone poll must fire.
+			time.Sleep(10 * time.Second)
+			synctest.Wait()
+			mu.Lock()
+			afterRelaxPoll := len(polls)
+			mu.Unlock()
+			if afterRelaxPoll <= afterDropCount {
+				t.Fatalf("expected Alone 60s poll to fire by +65s, got %v", polls)
+			}
+		})
+	})
+}
+
+func TestTwoLiveEnginesPresenceAndAdaptiveSync(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		drive := newFakeDrive()
+		drive.recordFeed = true
+		cfg := settings.DefaultSettings()
+
+		engA, vaultA, _ := virtualEngineOnDrive(t, drive, cfg)
+		engB, vaultB, _ := virtualEngineOnDrive(t, drive, cfg)
+
+		// A creates shared.md and flushes it; advance 65s so B discovers both A's presence and shared.md via changes.list.
+		localEdit(t, engA, vaultA, "shared.md", "v0", "create")
+		engA.FlushLocalChanges()
+		time.Sleep(65 * time.Second)
+		synctest.Wait()
+
+		if got, ok := vaultB.GetText("shared.md"); !ok || got != "v0" {
+			t.Fatalf("B did not receive shared.md v0 (ok=%v, %q)", ok, got)
+		}
+		for label, eng := range map[string]*Engine{"A": engA, "B": engB} {
+			snap := eng.GetStatusSnapshot().Presence
+			if snap.PeerMode != settings.PeerModePeer || snap.PollIntervalSec != 30 || snap.QuietDelaySec != 15 || snap.StreamCapSec != 30 {
+				t.Fatalf("%s expected Peer (30/15/30), got %+v", label, snap)
+			}
+		}
+
+		// Both open shared.md -> after view debounce + peer poll, both enter Overlap and decode each other's view.
+		engA.SetOpenPaths([]string{"shared.md"}, "shared.md")
+		engB.SetOpenPaths([]string{"shared.md"}, "shared.md")
+		time.Sleep(tViewDebounce + pollPeer + 2*time.Second)
+		synctest.Wait()
+
+		keyA := presenceKey(engA.cache.ClientID().ID)
+		keyB := presenceKey(engB.cache.ClientID().ID)
+		for _, pair := range []struct {
+			label   string
+			eng     *Engine
+			peerKey string
+		}{
+			{"A", engA, keyB},
+			{"B", engB, keyA},
+		} {
+			snap := pair.eng.GetStatusSnapshot().Presence
+			if snap.PeerMode != settings.PeerModeOverlap || snap.PollIntervalSec != 10 || snap.QuietDelaySec != 10 || snap.StreamCapSec != 15 {
+				t.Fatalf("%s expected Overlap (10/10/15), got %+v", pair.label, snap)
+			}
+			found := false
+			for _, ent := range snap.Entries {
+				if ent.ClientKey == pair.peerKey {
+					found = true
+					if len(ent.Views) != 1 || ent.Views[0] != "shared.md" {
+						t.Fatalf("%s decoded peer %s views = %v, want [shared.md]", pair.label, pair.peerKey, ent.Views)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("%s missing peer %s in %+v", pair.label, pair.peerKey, snap.Entries)
+			}
+		}
+
+		// Continuous typing on A every 6s (never pausing 10s, NO manual flush).
+		// Overlap stream cap (15s) + overlap poll (<=10s) delivers v2/v3 to B within 30s.
+		localEdit(t, engA, vaultA, "shared.md", "v1", "modify")
+		time.Sleep(6 * time.Second)
+		localEdit(t, engA, vaultA, "shared.md", "v2", "modify")
+		time.Sleep(6 * time.Second)
+		localEdit(t, engA, vaultA, "shared.md", "v3", "modify")
+		time.Sleep(18 * time.Second)
+		synctest.Wait()
+
+		if got, ok := vaultB.GetText("shared.md"); !ok || (got != "v2" && got != "v3") {
+			t.Fatalf("B did not receive streamed Overlap edit within 30s (ok=%v, %q)", ok, got)
+		}
+
+		// Hide A -> clears vsp_A on Drive; within one overlap poll (+margin), B drops to Alone (60s).
+		engA.SetVisible(false)
+		synctest.Wait()
+		meta, _, _ := drive.GetFileMeta(ctx, drive.rootID)
+		if _, present := meta.AppProperties[keyA]; present {
+			t.Fatalf("A presence key %s still present after SetVisible(false)", keyA)
+		}
+		time.Sleep(pollOverlap + 2*time.Second)
+		synctest.Wait()
+		if snapB := engB.GetStatusSnapshot().Presence; snapB.PeerMode != settings.PeerModeAlone || snapB.PollIntervalSec != 60 {
+			t.Fatalf("B did not drop to Alone (60s) after A went hidden, got %+v", snapB)
 		}
 	})
 }

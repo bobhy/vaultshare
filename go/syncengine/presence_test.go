@@ -457,3 +457,450 @@ func TestMultiDevicePresenceDiscoveryOverlapAndClobberRace(t *testing.T) {
 		})
 	})
 }
+
+func TestPresenceNewVisibleFilePublishesOnUpload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		var patches atomic.Int32
+		eng, drive, vault, _ := virtualEngine(t, settings.DefaultSettings(), func(d *fakeDrive) {
+			d.beforePatchAppProps = func(string, map[string]*string) error {
+				patches.Add(1)
+				return nil
+			}
+		})
+		myKey := presenceKey(eng.cache.ClientID().ID)
+		if patches.Load() != 1 {
+			t.Fatalf("startup PATCH count = %d, want 1", patches.Load())
+		}
+		meta, _, _ := drive.GetFileMeta(ctx, drive.rootID)
+		if !strings.HasSuffix(meta.AppProperties[myKey], ":") {
+			t.Fatalf("startup presence should have empty views, got %q", meta.AppProperties[myKey])
+		}
+
+		// Open unsynced local file and create it; initial PATCH has no DriveFileID yet.
+		eng.SetOpenPaths([]string{"new.md"}, "new.md")
+		localEdit(t, eng, vault, "new.md", "draft", "create")
+		eng.FlushLocalChanges()
+		synctest.Wait()
+
+		df := drive.fileNamed(t, "new.md")
+		if df.ID == "" {
+			t.Fatal("expected new.md uploaded to Drive")
+		}
+
+		// Should publish ViewHash(df.ID) after T_view_debounce (10s), well before T_renew (2m).
+		time.Sleep(tViewDebounce + time.Second)
+		synctest.Wait()
+		if patches.Load() != 2 {
+			t.Fatalf("expected presence PATCH after upload of visible new file, got count=%d", patches.Load())
+		}
+		meta, _, _ = drive.GetFileMeta(ctx, drive.rootID)
+		wantSuffix := ":" + syncstate.ViewHash(df.ID)
+		if got := meta.AppProperties[myKey]; !strings.HasSuffix(got, wantSuffix) {
+			t.Fatalf("root[%s] = %q, want suffix %q", myKey, got, wantSuffix)
+		}
+
+		// Subsequent content edit keeps the same DriveFileID -> zero extra presence PATCHes.
+		localEdit(t, eng, vault, "new.md", "draft v2", "modify")
+		eng.FlushLocalChanges()
+		time.Sleep(15 * time.Second)
+		synctest.Wait()
+		if patches.Load() != 2 {
+			t.Fatalf("content modify of synced visible file triggered redundant presence PATCH (count=%d)", patches.Load())
+		}
+	})
+}
+
+func TestPresenceViewChangeResetsRenewTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		var patches atomic.Int32
+		eng, drive, _, _ := virtualEngine(t, settings.DefaultSettings(), func(d *fakeDrive) {
+			d.beforePatchAppProps = func(string, map[string]*string) error {
+				patches.Add(1)
+				return nil
+			}
+		})
+		df := drive.SeedFile(drive.rootID, "a.md", "a", time.Now().UnixMilli(), "")
+		if err := eng.cache.PutFile(ctx, syncstate.FileRecord{
+			Path:       "a.md",
+			LastSynced: &syncstate.SyncedBaseline{DriveFileID: df.ID, LastSyncedRevisionID: df.HeadRevisionID},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// At t=+90s, switch to a.md -> view PATCH fires at t=+101s.
+		time.Sleep(90 * time.Second)
+		eng.SetOpenPaths([]string{"a.md"}, "a.md")
+		time.Sleep(tViewDebounce + time.Second)
+		synctest.Wait()
+		if patches.Load() != 2 {
+			t.Fatalf("expected view-change PATCH #2 at t=+101s, got %d", patches.Load())
+		}
+
+		// At t=+131s (past original t=0+2m=120s), renewal must NOT have fired.
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		if patches.Load() != 2 {
+			t.Fatalf("T_renew was not reset by view-change PATCH (count=%d at t=+131s)", patches.Load())
+		}
+
+		// Past t=+101s+2m=221s (advance +95s -> t=+226s), renewal PATCH #3 fires.
+		time.Sleep(95 * time.Second)
+		synctest.Wait()
+		if patches.Load() != 3 {
+			t.Fatalf("expected renewal PATCH #3 after reset T_renew, got %d", patches.Load())
+		}
+	})
+}
+
+func TestPresenceRenameAndRemoteFileChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		var patches atomic.Int32
+		eng, drive, vault, _ := virtualEngine(t, settings.DefaultSettings(), func(d *fakeDrive) {
+			d.beforePatchAppProps = func(string, map[string]*string) error {
+				patches.Add(1)
+				return nil
+			}
+		})
+		df := drive.SeedFile(drive.rootID, "old.md", "body", time.Now().UnixMilli(), "")
+		if _, err := vault.WriteText(ctx, "old.md", "body"); err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.cache.PutFile(ctx, syncstate.FileRecord{
+			Path:       "old.md",
+			LastSynced: &syncstate.SyncedBaseline{DriveFileID: df.ID, LastSyncedRevisionID: df.HeadRevisionID},
+			DriveVersions: []syncstate.DriveVersionState{{
+				FileID:         df.ID,
+				Name:           "old.md",
+				ParentID:       drive.rootID,
+				HeadRevisionID: df.HeadRevisionID,
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		eng.SetOpenPaths([]string{"old.md"}, "old.md")
+		time.Sleep(tViewDebounce + time.Second)
+		synctest.Wait()
+		if patches.Load() != 2 {
+			t.Fatalf("expected PATCH #2 publishing old.md, got %d", patches.Load())
+		}
+
+		// Local rename preserves DriveFileID -> 0 extra presence PATCHes, snapshot decodes to renamed.md.
+		if err := vault.Rename(ctx, "old.md", "renamed.md"); err != nil {
+			t.Fatal(err)
+		}
+		if err := eng.OnVaultEvent(ctx, settings.VaultEventPayload{
+			Kind:    "rename",
+			OldPath: "old.md",
+			Path:    "renamed.md",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		eng.SetOpenPaths([]string{"renamed.md"}, "renamed.md")
+		time.Sleep(15 * time.Second)
+		synctest.Wait()
+		if patches.Load() != 2 {
+			t.Fatalf("rename preserving DriveFileID emitted redundant presence PATCH (count=%d)", patches.Load())
+		}
+		myKey := presenceKey(eng.cache.ClientID().ID)
+		assertSelfView := func(want string) {
+			t.Helper()
+			snap := eng.GetStatusSnapshot().Presence
+			for _, ent := range snap.Entries {
+				if ent.ClientKey == myKey {
+					if !slices.Equal(ent.Views, []string{want}) {
+						t.Fatalf("self views = %v, want [%s]", ent.Views, want)
+					}
+					return
+				}
+			}
+			t.Fatalf("self entry %s missing from snapshot: %+v", myKey, snap.Entries)
+		}
+		assertSelfView("renamed.md")
+
+		// Remote content change keeps DriveFileID -> pulls content, 0 extra presence PATCHes.
+		if _, err := drive.UpdateFile(ctx, df.ID, "text/markdown", time.Now().Add(time.Second).UnixMilli(), []byte("remote update"), syncstate.Stamp{Client: "peer-other", Base: df.HeadRevisionID}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(minPollSpacing)
+		eng.TriggerEventSync(ctx, "focus", "")
+		time.Sleep(15 * time.Second)
+		synctest.Wait()
+		if got, ok := vault.GetText("renamed.md"); !ok || got != "remote update" {
+			t.Fatalf("vault renamed.md = (%v, %q), want remote update", ok, got)
+		}
+		if patches.Load() != 2 {
+			t.Fatalf("remote content edit emitted redundant presence PATCH (count=%d)", patches.Load())
+		}
+		assertSelfView("renamed.md")
+	})
+}
+
+func TestPresenceInFlightPatchThenInactiveClear(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		var patchNum atomic.Int32
+		startedCh := make(chan struct{})
+		blockCh := make(chan struct{})
+		t.Cleanup(func() {
+			select {
+			case <-blockCh:
+			default:
+				close(blockCh)
+			}
+		})
+
+		eng, drive, _, _ := virtualEngine(t, settings.DefaultSettings(), func(d *fakeDrive) {
+			d.beforePatchAppProps = func(string, map[string]*string) error {
+				if patchNum.Add(1) == 2 {
+					close(startedCh)
+					<-blockCh
+				}
+				return nil
+			}
+		})
+		myKey := presenceKey(eng.cache.ClientID().ID)
+		df := drive.SeedFile(drive.rootID, "a.md", "a", time.Now().UnixMilli(), "")
+		if err := eng.cache.PutFile(ctx, syncstate.FileRecord{
+			Path:       "a.md",
+			LastSynced: &syncstate.SyncedBaseline{DriveFileID: df.ID, LastSyncedRevisionID: df.HeadRevisionID},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		eng.SetOpenPaths([]string{"a.md"}, "a.md")
+		time.Sleep(tViewDebounce + time.Second)
+		synctest.Wait()
+		<-startedCh
+
+		// Go inactive while active PATCH #2 is blocked in flight.
+		eng.SetUserActive(false)
+		flushDone := make(chan struct{})
+		go func() {
+			eng.FlushPending(ctx, false)
+			close(flushDone)
+		}()
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-flushDone:
+			t.Fatal("FlushPending returned before in-flight PATCH and subsequent clear completed")
+		default:
+		}
+
+		// Unblock PATCH #2 -> pendingClear PATCH #3 must run and FlushPending completes.
+		close(blockCh)
+		synctest.Wait()
+		select {
+		case <-flushDone:
+		default:
+			t.Fatal("FlushPending did not complete after unblocking in-flight PATCH")
+		}
+		if patchNum.Load() != 3 {
+			t.Fatalf("expected 3 PATCHes (start, view, clear), got %d", patchNum.Load())
+		}
+		meta, _, _ := drive.GetFileMeta(ctx, drive.rootID)
+		if _, present := meta.AppProperties[myKey]; present {
+			t.Fatalf("own presence key %s still present after clear", myKey)
+		}
+	})
+}
+
+func TestPresenceVisibleHashCapAndActiveFirst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		eng, drive, _, _ := virtualEngine(t, settings.DefaultSettings(), nil)
+		myKey := presenceKey(eng.cache.ClientID().ID)
+
+		ids := make([]string, 19)
+		paths := make([]string, 0, 20)
+		paths = append(paths, "unsynced1.md")
+		for i := 1; i <= 18; i++ {
+			name := fmt.Sprintf("f%02d.md", i)
+			df := drive.SeedFile(drive.rootID, name, "body", time.Now().UnixMilli(), "")
+			ids[i] = df.ID
+			if err := eng.cache.PutFile(ctx, syncstate.FileRecord{
+				Path:       name,
+				LastSynced: &syncstate.SyncedBaseline{DriveFileID: df.ID, LastSyncedRevisionID: df.HeadRevisionID},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			paths = append(paths, name)
+		}
+		paths = append(paths, "unsynced2.md")
+
+		eng.SetOpenPaths(paths, "f18.md")
+		time.Sleep(tViewDebounce + time.Second)
+		synctest.Wait()
+
+		meta, _, _ := drive.GetFileMeta(ctx, drive.rootID)
+		_, hashes, ok := parsePresenceValue(meta.AppProperties[myKey])
+		if !ok {
+			t.Fatalf("parsePresenceValue(%q) failed", meta.AppProperties[myKey])
+		}
+		if len(hashes) != presenceMaxViews {
+			t.Fatalf("len(hashes) = %d, want %d", len(hashes), presenceMaxViews)
+		}
+		if hashes[0] != syncstate.ViewHash(ids[18]) {
+			t.Fatalf("hashes[0] = %q, want active f18 hash %q", hashes[0], syncstate.ViewHash(ids[18]))
+		}
+		for i := 1; i <= 15; i++ {
+			want := syncstate.ViewHash(ids[i])
+			if hashes[i] != want {
+				t.Fatalf("hashes[%d] = %q, want f%02d hash %q", i, hashes[i], i, want)
+			}
+		}
+		for _, dropped := range []string{syncstate.ViewHash(ids[16]), syncstate.ViewHash(ids[17])} {
+			if slices.Contains(hashes, dropped) {
+				t.Fatalf("expected dropped hash %q absent from %v", dropped, hashes)
+			}
+		}
+	})
+}
+
+func TestPresenceTransientPatchErrorRetriesOnRenew(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "500 backend error",
+			err:  &gdrive.APIError{StatusCode: 500, Message: "backend error"},
+		},
+		{
+			name: "403 propertyCountLimitExceeded",
+			err:  &gdrive.APIError{StatusCode: 403, Message: "propertyCountLimitExceeded: limit reached"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				var fail atomic.Bool
+				fail.Store(true)
+				var patches atomic.Int32
+				eng, drive, _, _ := virtualEngine(t, settings.DefaultSettings(), func(d *fakeDrive) {
+					d.beforePatchAppProps = func(string, map[string]*string) error {
+						patches.Add(1)
+						if fail.Load() {
+							return tc.err
+						}
+						return nil
+					}
+				})
+				myKey := presenceKey(eng.cache.ClientID().ID)
+				afterStart := patches.Load()
+				if afterStart < 1 {
+					t.Fatalf("expected at least 1 startup PATCH attempt, got %d", afterStart)
+				}
+				if snap := eng.GetStatusSnapshot().Presence; !snap.LocalActive || snap.SelfPresentOnDrive {
+					t.Fatalf("expected LocalActive=true and SelfPresentOnDrive=false after failed PATCH, got %+v", snap)
+				}
+
+				fail.Store(false)
+				time.Sleep(tRenew + time.Second)
+				synctest.Wait()
+				if patches.Load() != afterStart+1 {
+					t.Fatalf("expected renewal retry PATCH after transient error, got %d (want %d)", patches.Load(), afterStart+1)
+				}
+				meta, _, _ := drive.GetFileMeta(ctx, drive.rootID)
+				if _, ok := meta.AppProperties[myKey]; !ok {
+					t.Fatalf("expected %s present on Drive after retry", myKey)
+				}
+				if snap := eng.GetStatusSnapshot().Presence; !snap.SelfPresentOnDrive {
+					t.Fatalf("expected SelfPresentOnDrive=true after retry, got %+v", snap)
+				}
+			})
+		})
+	}
+}
+
+func TestPresenceClobberLoopCapAndWindowReset(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		var patches atomic.Int32
+		eng, drive, _, _ := virtualEngine(t, settings.DefaultSettings(), func(d *fakeDrive) {
+			d.beforePatchAppProps = func(string, map[string]*string) error {
+				patches.Add(1)
+				return nil
+			}
+		})
+		keyA := presenceKey(eng.cache.ClientID().ID)
+		patches.Store(0)
+
+		pruneAndObserve := func() {
+			t.Helper()
+			clobbered, err := drive.PatchAppProperties(ctx, drive.rootID, map[string]*string{keyA: nil})
+			if err != nil {
+				t.Fatalf("simulate peer prune: %v", err)
+			}
+			// Do not count the simulated peer prune itself as an engine PATCH.
+			patches.Add(-1)
+			eng.observeSyncRootPresence(clobbered.Version, clobbered.AppProperties)
+			time.Sleep(3 * time.Second)
+			synctest.Wait()
+		}
+
+		for range 7 {
+			pruneAndObserve()
+		}
+		if got := patches.Load(); got != presenceMaxClobbers {
+			t.Fatalf("clobber recovery count within window = %d, want cap %d", got, presenceMaxClobbers)
+		}
+
+		// Advance past T_renew (which also clears clobberWindow): renewal restores keyA
+		// and subsequent clobber detection resumes normally.
+		time.Sleep(tRenew + time.Second)
+		synctest.Wait()
+		meta, _, _ := drive.GetFileMeta(ctx, drive.rootID)
+		if _, present := meta.AppProperties[keyA]; !present {
+			t.Fatalf("expected %s restored by T_renew after clobber loop cap", keyA)
+		}
+		beforeReset := patches.Load()
+		pruneAndObserve()
+		if got := patches.Load(); got != beforeReset+1 {
+			t.Fatalf("expected recovery PATCH after clobber window reset (%d -> %d)", beforeReset, got)
+		}
+		meta, _, _ = drive.GetFileMeta(ctx, drive.rootID)
+		if _, present := meta.AppProperties[keyA]; !present {
+			t.Fatalf("expected %s restored after clobber window reset", keyA)
+		}
+	})
+}
+
+func TestPresenceRootFeedEntryIsolation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		eng, drive, _, _ := virtualEngine(t, settings.DefaultSettings(), nil)
+		tokBefore := eng.cache.ChangeToken().StartPageToken
+
+		peerVal := encodePresenceValue(time.Now().Unix(), nil)
+		updated, err := drive.PatchAppProperties(ctx, drive.rootID, map[string]*string{"vsp_other123": &peerVal})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Direct applyChangePage check: root presence entry produces no file work or externalWork.
+		deferred := make(map[string]gdrive.ChangeItem)
+		affected, missing, ext := eng.applyChangePage(ctx, gdrive.ChangePage{
+			Changes: []gdrive.ChangeItem{{FileID: drive.rootID, File: &updated}},
+		}, deferred)
+		if ext || len(affected) != 0 || len(missing) != 0 || len(deferred) != 0 {
+			t.Fatalf("root presence entry leaked work: ext=%v affected=%v missing=%v deferred=%v", ext, affected, missing, deferred)
+		}
+
+		// Full poll advances ChangeToken cleanly and reflects Peer mode.
+		if err := eng.pollDriveChangesOnce(ctx); err != nil {
+			t.Fatalf("pollDriveChangesOnce: %v", err)
+		}
+		if tokAfter := eng.cache.ChangeToken().StartPageToken; tokAfter == tokBefore {
+			t.Fatalf("expected ChangeToken to advance past %q", tokBefore)
+		}
+		if snap := eng.GetStatusSnapshot().Presence; snap.PeerMode != settings.PeerModePeer {
+			t.Fatalf("PeerMode = %q, want %q", snap.PeerMode, settings.PeerModePeer)
+		}
+	})
+}
