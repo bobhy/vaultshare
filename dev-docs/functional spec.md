@@ -1,5 +1,32 @@
 # VaultShare functionality
 Describes the intended user capabilities and architectural overview of the VaultShare plugin.
+## Principals and goals
+- Use Google Drive as durable backup for local vault as well as rendezvous for multi-device synchronization.
+- Latency of publishing a local change
+  - generally, minimize it, but sensitive to context
+  - for a change deemed to be merely one in an ongoing stream of changes, balance liklihood that another device is active and interested in seeing the change against the extra overhead of publishing an intermediate change.
+  - for a change deemed to be one-and-done, publish it promptly (to maximize benefit of durable backup), but still be sensitive to network traffic and API quotas.
+- Latency of receiving a remote change
+  - same as "latency of local ignorance" - means time from a change made at one device becoming known to other active devices. 
+  - minimize latency for files the local device is viewing
+  - second priority is non-viewed files in vault
+  - use information about other device current activity to fine tune rate of checking for remote changes
+  - pragmatics: Considering that we're likely using `changes.list` to poll Drive for changes
+    - latency for viewed vs non-viewed files expected to be equal
+	- information about other device activity is expected to be used to adjust polling rate of `changes.list`.
+- minimality of effort
+  - minimize network messages and API usage to meet goals outlined above
+  - as a secondary priority, minimize local file IO
+- minimality of change differences
+  - minimize number and size of file changes in user data files to meet the goals outlined above.  Files used to track internal operations not subject to this constraint.
+- degree of concurrency between active devices
+  - an inactive client 
+    - while it remains inactive - doesn't need to know about any changes made
+	- when it first becomes active - needs to know about changes affecting the immediately viewed files (e,g, restoring previously opened tabs).  Sadly, the viewed file can be dependent on other files, so it needs to know about *all* changes pretty quickly.
+  - a currently active client
+    - there is a minimum to the interaction latency between clients that we need to support
+	- suggested minimum is 10 seconds.  This is chosen to allow a human to read or write whole thoughts in a change.  We do not need to support character-by-character interaction like a chat window does.
+
 
 ## User Scenarios
 ### Coexistance with vault-share plugin
@@ -32,10 +59,14 @@ After selecting an option, the initial Full Scan proceeds in the background and 
 
 When the user opens an untouched file during initial sync, the plugin prioritizes synchronizing that file with Drive immediately so the user does not work on stale data.
  
-### Collaboration mode
-From the user's perspective, synchronization is always active while the plugin is enabled, operating in one of two configurable modes:
-- **Single active client** (default) — minimizes background network and battery overhead assuming files are edited on one client at a time. Periodic Drive polling is disabled; Drive is checked on event-driven triggers and periodic Full Scans, while local edits wait in memory for an event-driven flush or trailing idle timer (`idleSyncDelaySec`, default 300 s).
-- **Multiple active clients** — debounces local edits briefly (`localEditLatencySec`, default 30 s) and polls Google Drive on a fixed interval (`driveSyncLatencySec`, default 30 s) assuming another client may edit files concurrently.
+### Adaptive multi-device synchronization
+From the user's perspective, synchronization is always active while the plugin is enabled, adapting automatically without a manual mode switch:
+- Each active device advertises lightweight presence (a server-adjusted timestamp and its currently visible open views) in hidden `appProperties` on the Google Drive sync root folder, clearing it when inactive (`hidden`, `quit`, or after 5 minutes without user input; on desktop, window `blur` flushes dirty edits after 10 seconds without marking a visible window inactive).
+- Based on what it sees from other devices, an active device automatically adjusts its publish and Drive-poll cadence across three states:
+  - **Alone** (no other active device): slows `changes.list` polling (`60 s`, or `30 s` while local edits are waiting) and holds ongoing typing in a visible note longer (`60 s` quiet pause, `300 s` continuous-typing cap) to save battery and revisions.
+  - **Peer** (≥ 1 other active device, no overlapping visible view): polls every `30 s` and shortens visible-note hold-downs (`15 s` quiet pause, `30 s` continuous-typing cap).
+  - **Overlap** (≥ 1 other active device is viewing a file also visible here): polls every `10 s` and publishes visible-note edits every `10 s` quiet pause (`15 s` continuous-typing cap).
+- In all active states, a local change to a file that is *not* open in a visible view (a one-and-done edit) publishes promptly (`2 s` coalesce), and leaving a tab, blurring desktop Obsidian (`10 s`), hiding, or quitting flushes all buffered edits immediately.
 
 Regardless of continuous sync mode, the user can count on seeing the most current version of a file when first opening it, and receiving all changed files from Drive whenever Drive is checked.  
 
@@ -159,11 +190,11 @@ ie, on Google Drive, files must be under the sync root folder.
 Also ignore it if it's a change event caused by a recently run resolution task, 
 or if that file already has a task in the queue (because the task will do whatever resolution is necessary given the state of things when it runs).
 
-Plugin lifecycle events (`startup`, `visible`, `online`, `quit`, and desktop `focus`) and file/view events (`file-open`, `active-leaf-change`, and closing an active tab on `layout-change`) flush all buffered local edits and check Drive via `changes.list`. On `hidden` and desktop `blur`, VaultShare flushes all buffered local edits and completes whatever network I/O is necessary to sync local changes to Drive (best effort), without running a `changes.list` check.
+Plugin lifecycle events (`startup`, `visible`, `online`, `quit`, and desktop `focus`) and file/view events (`file-open`, `active-leaf-change`, and closing an active tab on `layout-change`) flush all buffered local edits and check Drive via `changes.list`. On `hidden` and `quit`, VaultShare flushes all buffered local edits, clears this device's Drive presence entry, and completes whatever network I/O is necessary (best effort); on desktop `blur` (`10 s` settle), VaultShare flushes local edits without clearing presence while the window remains visible; after `5 min` without user input, an idle window clears its presence entry and stops polling.
 
-Local `delete` and `rename` events sync immediately in both modes (after brief delete/create rename correlation). Local `modify` and `create` events depend on the collaboration mode:
-- In **Single active client** mode, local edits are buffered in memory (counted in the **Sync** indicator) and flushed together on any event-driven trigger or after a trailing idle-flush period (`idleSyncDelaySec`, also checked by wall-clock age when a mobile app returns from background).
-- In **Multiple active clients** mode, local edits use a per-path trailing hold-down (`localEditLatencySec`) with an internal continuous-typing cap (`max(5 min, 2 × localEditLatency)`) so bursts of small edits do not flood Drive.
+Local `delete` and `rename` events sync immediately (after brief delete/create rename correlation). Local `modify` and `create` events depend on whether the file is currently visible:
+- **Non-visible file (one-and-done edit)**: coalesces briefly (`2 s`) and enqueues at `PriorityHigh` in all active states.
+- **Visible file (ongoing stream until quiet pause)**: stays buffered in memory (counted in the **Sync** indicator) until the peer-scaled quiet pause (`60 s` alone / `15 s` peer / `10 s` overlap) or continuous-typing cap (`300 s` alone / `30 s` peer / `15 s` overlap) elapses, or until any event-driven trigger (`file-open`, tab leave, `focus`, `blur + 10 s`, `hidden`, `quit`, `online`, **Sync** click) flushes all buffered dirty edits together.
 
 State transitions must be crash-safe (advancing `startPageToken` only after Drive changes are recorded/processed, and flushing debounced edits
 on `visibilitychange` as a best effort) because Obsidian does not reliably await async cleanup on exit or mobile backgrounding.
@@ -233,13 +264,8 @@ When resolving a conflict, VaultShare tries the enabled merge rule (for text fil
 
 Alternative fallback setting appropriate for a secondary "slave" client: **Merge text files** enabled + **Keep Drive** fallback.
 
-### Setting: Collaboration
-- **Collaboration mode** (`collaborationMode`):
-  - **Single active client** (default): Disables periodic Drive polling; uploads local edits on event-driven triggers or trailing idle timeout (**Idle sync delay (seconds)**, `idleSyncDelaySec`, default `300` s).
-  - **Multiple active clients**: Enables local edit debouncing (**Local edit latency (seconds)**, `localEditLatencySec`, default `30` s) and fixed-interval Drive `changes.list` polling (**Drive sync latency (seconds)**, `driveSyncLatencySec`, default `30` s).
-
 ### Settings: Synchronization
-Configurable synchronization limits and periodic audit timing in Settings:
+Manual collaboration mode and fixed polling/edit-latency settings have been replaced by automatic presence-driven cadence (legacy keys in saved settings are ignored on upgrade). Configurable synchronization limits and periodic audit timing in Settings:
 - **Drive file open limit (seconds)** (`openLockTimeoutSec`, default `5` s; `0` means never wait): the longest a newly opened file stays locked while a pending Drive version is fetched.
 - **Quit flush timeout (seconds)** (`quitFlushTimeoutSec`, default `5` s; `0` skips flushing on quit): max time Obsidian waits on quit to flush and poll Drive.
 - **Full scan audit interval (minutes)** (`fullScanIntervalMin`, default `1440` min / 24 h): dedicated periodic Full Scan interval measured from the last completed Full Scan (no startup Full Scan unless overdue).
@@ -297,7 +323,9 @@ Might have Pause/Resume button.
 
 ### Side window: Sync Status
 
-Shows current state and statistics for all sync operations and includes controls for managing them, updating live while open.
+Shows current state and statistics for all sync operations and includes controls for managing them, updating live while open. Surfaces multi-device presence decomposed into:
+- **(a) Local judgement**: whether this device considers itself active or inactive, its peer mode (**Alone** / **Peer** / **Overlap**), current effective `changes.list` poll interval and publish cadence, and locally tracked visible views.
+- **(b) Presence table from Drive**: every `vsp_*` entry last observed on the sync root folder (including this device's own Drive entry, which can lag behind or show absent/expired even while the local client is active), with server-adjusted age, freshness, and decoded view paths (or raw hash).
 
 ### Updating an open file, file locking
 A sync event or Full Scan may need to update a file while the user has it open.  When that happens, the open file view will display an overlay with text "Synchronizing..." that prevents user changes to the file.  
@@ -371,5 +399,5 @@ and logs a message naming the file and what was changed outside VaultShare. File
    "Synced — safe to switch" confirmation instead of auto-minimizing).
 3. ~~Multiple devices: automatic or manual resolution for each conflict~~: decided 2026-12-01, see the **Handling** column of
    `sync-engine-design.md` §8.
-4. ~~Multiple devices: undocumented Drive behaviors V1–V6~~: all six confirmed by live test on 2026-12-02 (`sync-engine-design.md` §0).
+4. ~~Multiple devices: undocumented Drive behaviors V1–V6~~: all six confirmed by live test on 2026-12-02, and **V7** (folder `appProperties` presence leases, concurrent `PATCH` merge, atomic prune+insert at the 30-key cap, and feed latency) confirmed by live test on 2026-12-18 (`sync-engine-design.md` §0).
    Three-way merge works as designed without Keep Forever revisions.

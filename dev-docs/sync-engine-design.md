@@ -17,7 +17,8 @@ polling), detects them (stamps) and repairs them (merge). Everything below serve
 | `changes.list` + page token | Chronological feed of every change visible to the user; tokens don't expire; `removed` means deleted or access lost. | The only remote-change notification. One call covers the whole vault and returns an empty page when idle. A persisted token lets a client catch up after any time offline. |
 | `headRevisionId` | New ID for each content upload of a binary-content file (any uploaded file: `.md`, PNG, MP4). Not changed by metadata edits (inferred). | Identity of a content version. Baselines, echo detection and merge bases compare revision IDs, never timestamps. |
 | `md5Checksum` / `sha256Checksum` | Server-computed content hashes. | Detect identical content without downloading; recover from a crash between upload and local commit; never upload bytes equal to the head. |
-| `appProperties` | Private to the app; 30 per file; 124 bytes per key + value; writable in the same `files.update` / `files.create` as content or `trashed`. | **Stamps** (§7): which client wrote the head, and from which base revision; which client trashed a file, and which revision it had seen. Absent stamp = external application. |
+| `appProperties` | Private to the app; 30 per file; 124 bytes per key + value; writable in the same `files.update` / `files.create` as content or `trashed`. | **Stamps** (§7) on files (writer/base/trash); **Presence leases** (§2) on the sync root folder (`vsp_<8-char-client>`). Absent stamp = external application. |
+| `version` | Monotonically incremented stringified integer on every content or metadata edit. | Distinguishes stale pre-write sync-root feed snapshots from newer peer clobbers on presence keys. |
 | Revisions (`revisions.get?alt=media`) | Old revisions are kept 30 days after newer content, or until 100 newer unkept revisions; `keepForever` on at most 200 per file. | Merge base for three-way merge, so no local copy of every base is stored. A pruned base degrades to two-way (§8, C12). |
 | `trashed` / `explicitlyTrashed` | Trash is recoverable for 30 days. A file inside a trashed folder reports `trashed` with `explicitlyTrashed=false`. | A trash is a trusted, visible deletion signal (unlike a `404`). `explicitlyTrashed` tells a file trash from an inherited folder trash. |
 | `files.generateIds` | A retried create with a pre-generated ID returns `409` instead of a second file. | Idempotent creates: one client never produces its own duplicates. |
@@ -32,7 +33,7 @@ cannot host); any documented bound on how long a change takes to appear in the f
 ### Assumptions Verified by Live Test
 
 Each is undocumented or documented ambiguously, so each was checked against real Drive by `go/cmd/drivecheck` (build tag `livedrive`;
-run it again with `go run -tags livedrive ./go/cmd/drivecheck -token-file <file>`). All six held on **2026-12-02**, one run on a
+run it again with `go run -tags livedrive ./go/cmd/drivecheck -token-file <file>`). V1–V6 held on **2026-12-02**, and V7 held on **2026-12-18**, on a
 dedicated test account.
 
 - **V1 Revision download**: the manage-revisions guide says only revisions marked Keep Forever can be downloaded
@@ -50,6 +51,12 @@ dedicated test account.
 - **V6 Trashed entries**: a trash appears in the feed as a normal entry with `file.trashed=true`, not as `removed`. **Held**, with
   `explicitlyTrashed=true` for a direct trash. A file inside a trashed folder gets its own entry with `explicitlyTrashed=false`, about
   6 s after the folder's. A permanent delete appears as `removed=true`.
+- **V7 Folder `appProperties` presence mechanics**: confirmed on **2026-12-18** on a dedicated test account:
+  - Folder `appProperties` `PATCH` arrives in `changes.list` in 0.2–2.6 s (including 1 s poll interval), bumping `version` and `modifiedTime`.
+  - Sequential and 6-way concurrent distinct-key `PATCH`es merged cleanly (0 errors, 8/8 keys survived).
+  - Selective `null` deletion removed only the target key and appeared in the feed in 207 ms.
+  - No-op `PATCH` (writing an identical value) still bumped `version` and `modifiedTime` and emitted a feed entry (~2.5 s) → clients must suppress redundant writes.
+  - Limits confirmed on folders: 124 UTF-8 bytes per `key+value` (125 B ASCII and 126 B multi-byte UTF-8 rejected with `403 propertyLengthLimitExceeded`), 30 private keys per app (31st rejected with `403 propertyCountLimitExceeded`), and atomic prune+insert (`{"k01": nil, "k31": "1"}`) at the 30-key cap succeeded with `200 OK`.
 
 ## 1. Pure-Go Packages & Port Interfaces (Zero `syscall/js`)
 
@@ -85,6 +92,7 @@ type DrivePort interface {
 	MoveRenameFile(ctx context.Context, fileID, newParentID, newName string) (DriveFile, error)
 	TrashFile(ctx context.Context, fileID string, stamp syncstate.Stamp) error
 	UntrashFile(ctx context.Context, fileID string) (DriveFile, error) // clears the trash stamp; may stay trashed if a parent folder is
+	PatchAppProperties(ctx context.Context, fileID string, props map[string]*string) (DriveFile, error) // metadata-only PATCH; nil deletes one key
 	AccountID(ctx context.Context) (string, error)                     // about.get user.permissionId
 	EnsureFolderPath(ctx context.Context, rootID, relDir string) (folderID string, created []FolderRecord, err error)
 	GetStartPageToken(ctx context.Context) (string, error)
@@ -129,9 +137,9 @@ type EventSink interface {
 
 ### Local Vault Events (`src/main.ts` → Go)
 - **`TriggerEventSync(ctx, reason, path)`** (`file-open`, `active-leaf-change`, `layout-change` tab close, desktop `focus`, `online`): drains `eventCh`, flushes all `dirtyLocal`/debounced paths to `PriorityHigh`, and requests a coalesced `changes.list` poll (§2), relying on the feed + `pendingRemote` to pull any Drive change at `PriorityInteractive` (with 1b early locking for the active file, §7). On `reason == "open"` during `session.State == "running"`, immediately enqueues an untouched (`LastSynced == nil` and not `postStartLocal`) `path` at `PriorityInteractive` (with `EarlyLock` for `"merge"` / `"preferDrive"`, never for `"preferLocal"`). (`OnVaultEvent` covers filesystem mutations `"create"|"modify"|"delete"|"rename"` only.) `OpenPathsTracker` (`src/ui/open-paths.ts`) pushes `SetOpenPaths` after each open/layout change.
-- **`SetOpenPaths(paths, active)`**: the files currently open in workspace views and the active one, pushed by TypeScript
+- **`SetOpenPaths(paths, active)`**: the files currently **visible** in workspace views (ordered active-first, excluding hidden background tabs) and the active file, pushed by TypeScript
   (`src/ui/open-paths.ts`) at engine start, on `layout-change`, and on `file-open`. The coordinator keeps the list as `openPaths`
-  and promotes any entry also in `pendingRemote` to `PriorityInteractive`.
+  (and `visiblePaths` for presence hashing) and promotes any entry also in `pendingRemote` to `PriorityInteractive`.
 - **`OnLocalRename(oldPath, newPath)`** (`vault.on('rename')`): authoritative in-Obsidian rename (for `TFolder`, walks all tracked descendant paths
   in `Cache`). Suppresses follow-up echo, mirrors via `DrivePort.MoveRenameFile` + `Cache.MigrateFilePath` (preserving `LastSyncedRevisionID`),
   then, when the old path had an edit pending (a `dirtyLocal` entry, hold-down, or queued task, which the rename cancels or orphans; recorded at ingestion
@@ -142,9 +150,9 @@ type EventSink interface {
   1. Check `recentLocalWrites` / `LastSynced` checksum+mtime to ignore self-echoes.
   2. For `Create`, check `pendingDeletes` first (size + hash match → symmetric rename correlation).
   3. If `session.State == "running"`, record `path` in `postStartLocal` (alongside its `mtimeMs >= StartedAtMs`) so `"preferDrive"` never overwrites or deletes edits/creates made by the user after policy selection.
-  4. Schedule upload according to `PluginSettings.CollaborationMode`:
-     - **`"single"` (Single active client, default)**: Skip `LocalEditLatencySec`. Record `path` in the coordinator's in-memory `dirtyLocal` map (`{firstDirtyAt, lastDirtyAt}`, included in `pendingWork()`) and reset a single trailing idle-flush timer (`IdleSyncDelaySec`, default `300` s). All `dirtyLocal` entries flush to `PriorityHigh` together (O(K) over the in-memory map, never scanning the DB or vault) on any event-driven trigger (`TriggerEventSync` or `FlushPending`). On mobile `SetVisible(true)`, any `dirtyLocal` entry whose wall-clock age (`now - lastDirtyAt >= IdleSyncDelaySec`) elapsed while backgrounded is flushed immediately (because mobile WebViews freeze `setTimeout` in background), and offline/suspension-failed `retries` wake immediately. Live `UpdateSettings` reducing `IdleSyncDelaySec` also flushes or rearms `dirtyLocal` immediately.
-     - **`"multi"` (Multiple active clients)**: Start/reset per-path trailing hold-down debounce timer (`LocalEditLatencySec`, default `30` s) with internal continuous-typing cap `max(5 min, 2 * LocalEditLatencySec)` → enqueue at `PriorityHigh` (also flushed early on any `TriggerEventSync` or `FlushPending`).
+  4. Schedule upload according to the **Presence Protocol & Adaptive Cadence** below:
+     - **Non-visible file (one-and-done edit)**: coalesce briefly (`T_one_and_done = 2 s`) and enqueue at `PriorityHigh` across all active states.
+     - **Visible file (ongoing stream)**: record `path` in the coordinator's in-memory `dirtyLocal` map (`{firstDirtyAt, lastDirtyAt}`, included in `pendingWork()`), and run peer-scaled trailing quiet (`T_quiet`) and continuous-typing cap (`T_stream`) timers. All `dirtyLocal` entries flush to `PriorityHigh` together (O(K) over the in-memory map, never scanning the DB or vault) on timer expiry or any event-driven trigger (`TriggerEventSync` or `FlushPending`). On mobile `SetVisible(true)`, any `dirtyLocal` entry whose wall-clock age reached `T_quiet` or `T_stream` while backgrounded flushes immediately, and failed `retries` wake immediately.
 - **`OnLocalDelete(path)`**:
   1. If `TFolder`, expands to all tracked descendant paths in `Cache`.
   2. Held in `pendingDeletes` (1–2 s) alongside cached `{size, md5, sha256}` from `Cache`.
@@ -166,14 +174,13 @@ type EventSink interface {
 
 ### Google Drive Poller (`changes.list`)
 - Capture `GetStartPageToken()` **before** the initial Full Scan starts (or when auto-completing an empty-both-sides session).
-- **Poll triggers**, in addition to the timer (in `"multi"` mode). All coalesce into one pending `changes.list` poll in the coordinator, with `minPollSpacing` (5 s) so a burst of triggers costs one call:
+- **Poll triggers**, in addition to the adaptive presence timer. All coalesce into one pending `changes.list` poll in the coordinator, with `minPollSpacing` (5 s) so a burst of triggers costs one call:
   - `TriggerEventSync(reason, path?)` from `file-open`, `active-leaf-change`, `layout-change` (tab close), desktop window `focus`, and `online` (flushes all `dirtyLocal` / debounced edits to `PriorityHigh` and requests a coalesced `changes.list` poll).
-  - Window or app becoming visible (`SetVisible(true, longAbsence)`: wakes idle-expired `dirtyLocal` and failed retries; when `longAbsence` is true, also runs `StartupLocalDiff` when `session.State == "done"` and closes the drain gate before polling).
+  - Window or app becoming visible (`SetVisible(true, longAbsence)`: wakes idle-expired `dirtyLocal` and failed retries; when `longAbsence` is true, also runs `StartupLocalDiff` when `session.State == "done"` and closes the drain gate before polling) and `SetUserActive(true)` waking from idle.
   - Start, login, **Resume sync** (the drain gate, §7), and `FlushPending(poll=true)`.
-- **Mode-driven polling schedule**:
-  - **`"single"` (Single active client, default)**: Periodic Drive polling timer is **disabled** (`armPollTimer` is a no-op). Drive is checked strictly on event-driven triggers above plus the periodic Full Scan timer.
-  - **`"multi"` (Multiple active clients)**: Fixed polling timer at `PluginSettings.DriveSyncLatencySec` (default `30` s). No timer polls run while the window is hidden (`SetVisible(false)`); `SetVisible(true, ...)` polls immediately and re-arms the timer. The 1-minute heartbeat pauses while hidden and never resets the poll timer.
-  - Adaptive polling (`drivePollActiveMs` / `drivePollIdleMs`, `fastPollInterval`, `activityWindow`, `pollStep`, and `msgActivity`) is removed.
+- **Presence-driven polling schedule** (replaces manual `"single"` / `"multi"` mode; see **Presence Protocol & Adaptive Cadence** below):
+  - When **Inactive** (`hidden` or idle `>= T_idle`): periodic timer polling is **off** (event-driven polls and `SetVisible(true)` / `SetUserActive(true)` still poll immediately).
+  - When **Active**: timer interval adapts across **Alone** (`60 s`, or `30 s` while dirty), **Peer** (`30 s`), and **Overlap** (`10 s`). The 1-minute global-status heartbeat pauses while hidden and never resets the poll timer.
 - **Periodic Full Scan timer** (decoupled from polls so Single active client mode is never starved):
   - When `session.State == "done"` and the window is visible, the coordinator arms a dedicated `scanTimer` for `max(0, FullScanIntervalMin - (now - session.LastCompletedAtMs))`. No Full Scan runs on startup unless already overdue (or required by initial sync); no 10-minute cross-session `autoScanRetrySpacing`.
 - Processes `ChangePage` entries:
@@ -213,6 +220,95 @@ type EventSink interface {
   commit, the head carries this client's writer stamp and its MD5 equals the local file's: the task re-baselines without transfer.
 - A Drive rename is mirrored locally only when nothing is at the new local path; otherwise both paths are resolved (§8, C9), so a
   rename never overwrites a local file. A feed entry that carries a rename and a newer head also queues the new path for the pull.
+
+### Presence Protocol & Adaptive Cadence
+
+Active devices advertise presence in `appProperties` on the Drive sync root folder (Mechanism A, confirmed by live test V7) and clear it (`null`) on `hidden`, `quit`, or user idle (`T_idle`). No separate `inactive` tombstone is written.
+
+#### Wire format (`appProperties` on the sync root folder)
+- **Key (12 B)**: `vsp_<8-char-client>` (first 8 characters of this device's client UUID; up to ~25 concurrent devices within Drive's 30-key limit).
+- **Value (<= 107 B, keeping `key + value <= 119 B <= 124 B`)**: `<unix-sec>:<h1><h2>...`
+  - `<unix-sec>`: server-adjusted Unix seconds (`gdrive.Client.ServerNow()`, derived from HTTP `Date` headers to avoid device clock skew).
+  - `<h1><h2>...`: concatenated 6-char base64url (36-bit) truncated SHA-256 hashes of each visible open view's `driveFileID`, ordered active-first, capped at 16 views (`16 * 6 = 96 B`). `// Future direction:` add explicit overflow handling (e.g., trailing `+` marker or Mechanism C folder) if >16 simultaneous visible views ever matter in practice.
+  - Reverse lookup (`36-bit hash -> path`) is maintained purely in memory inside `syncstate.Cache` (no IndexedDB schema bump).
+- **Suppress redundant writes**: Per V7 #5, even an identical `PATCH` emits a `changes.list` entry. Only `PATCH` when entering/leaving `Active`, when the hashed visible-view list changes (debounced `T_view_debounce`), or on `T_renew` expiry.
+
+#### Timeouts & invariants
+
+| Constant | Value | Role / invariant |
+| :--- | :--- | :--- |
+| `T_min` | `10 s` | Minimum interaction latency floor for view-change presence writes, overlap polling, and overlap stream publishing |
+| `T_one_and_done` | `2 s` | Coalesce window for non-visible file edits |
+| `T_blur_flush` | `10 s` | Desktop `blur` settle delay before flushing dirty local edits (does not mark a visible window `Inactive`) |
+| `T_view_debounce` | `10 s` | Min spacing between `Active` presence `PATCH`es on visible-view switches (`== T_min`) |
+| `T_renew` | `2 min` | Coarse lease renewal while `Active` (reset whenever a view-change `PATCH` runs) |
+| `T_idle` | `5 min` | Zero pointer/key/wheel/touch input in Obsidian → `Active → Inactive` (`> T_renew`) |
+| `T_lease` | `5 min` | Peer expiry TTL (`2.5 × T_renew` → tolerates 1 missed renewal + jitter) |
+| `T_prune` | `10 min` | Guard-banded GC threshold (`2 × T_lease`) before peers `nil`-delete an expired key |
+
+#### Peer-tier cadence
+
+| State | `changes.list` poll | Visible edit quiet pause (`T_quiet`) | Visible continuous-typing cap (`T_stream`) | Non-visible edit |
+| :--- | :--- | :--- | :--- | :--- |
+| **Inactive** (`hidden` / `quit` / `T_idle`) | **Off** (poll ASAP on wake) | Flushed on blur/hidden/quit | N/A | Flushed |
+| **Active: Alone** (0 live peers) | `60 s` (`30 s` while dirty) | `60 s` | `300 s` | `2 s` |
+| **Active: Peer** (>= 1 live peer, no view match) | `30 s` | `15 s` | `30 s` | `2 s` |
+| **Active: Overlap** (>= 1 live peer shares a visible view) | `10 s` | `10 s` | `15 s` | `2 s` |
+
+#### State transition diagram
+
+```text
+                                 ┌─────────────────────────────────────────┐
+                                 │                INACTIVE                 │
+                                 │  - own vsp_<id> cleared (nil) on entry  │
+                                 │  - changes.list polling: OFF            │
+                                 │  - lease renewal: OFF                   │
+                                 └───────────────────┬─────────────────────┘
+                                                     │
+                startup (visible)                    │  hidden (immediate)
+                visible / focus                      │  quit (immediate, bounded flush)
+                any user input while idle            │  T_idle (5m no input while visible)
+                  ──► PATCH own vsp_<id> ASAP        │    ──► flush dirty edits
+                  ──► changes.list poll ASAP         │    ──► PATCH {"vsp_<id>": nil}
+                                                     ▼
+   ┌───────────────────────────────────────────────────────────────────────────────────┐
+   │                                      ACTIVE                                       │
+   │  Shared invariants across all Active sub-states:                                  │
+   │   • Renew own vsp_<id> every T_renew (2m), opportunistically pruning peers > 10m  │
+   │   • Visible-view change → debounced PATCH (T_view_debounce = 10s); resets T_renew │
+   │   • Clobber detected (root entry version > myLastPatchVer, own key absent)        │
+   │       → re-PATCH own vsp_<id> after short jitter (1–2s)                           │
+   │   • Any non-visible file edit → flush all dirty after T_one_and_done (2s)         │
+   │   • Tab leave / desktop blur+10s → flush all dirty (stays ACTIVE)                 │
+   │                                                                                   │
+   │   ┌──────────────────┐  peer seen (age <= 5m)  ┌──────────────────────────────┐   │
+   │   │  ACTIVE: ALONE   │ ──────────────────────► │        ACTIVE: PEER          │   │
+   │   │  poll: 60s (30s  │                         │  poll: 30s                   │   │
+   │   │        if dirty) │ ◄────────────────────── │  quiet: 15s / stream: 30s    │   │
+   │   │  quiet: 60s      │  all peers nil or > 5m  └──────────────┬───────────────┘   │
+   │   │  stream: 300s    │                                        │                   │
+   │   └────────┬─────────┘                         view hash      │  no view hash     │
+   │            │                                   matches a      │  matches (peer    │
+   │            │  peer seen with                   live peer      │  or local changed)│
+   │            │  matching view hash                              ▼                   │
+   │            │  (or vice versa on                ┌──────────────────────────────┐   │
+   │            └─────────────────────────────────► │       ACTIVE: OVERLAP        │   │
+   │               last overlapping peer leaves     │  poll: 10s                   │   │
+   │               and 0 peers remain)              │  quiet: 10s / stream: 15s    │   │
+   │                                                └──────────────────────────────┘   │
+   └───────────────────────────────────────────────────────────────────────────────────┘
+```
+
+*(Presence writes and timer polling are suppressed while `Paused`, `NeedsLogin`, `awaitingInitialSync`, or `Offline`; resuming/logging in/coming online re-enters `Active` with an immediate presence write + poll.)*
+
+#### Prune race & clobber recovery
+- **Guard band (`T_lease = 5 min` vs `T_prune = 10 min`)**: Peers stop treating a key as active at `age > 5 min`, but only `nil`-prune it in their next scheduled `PATCH` once `age > 10 min` (unless total keys `>= 25`, in which case the oldest key `> 5 min` may be pruned to stay under the 30-key cap). Per V7 #6c, prune + insert runs atomically in one `PATCH`.
+- **Monotonic `version` clobber check**: Every sync-root `PatchAppProperties` records `myLastPatchVersion = resp.Version`. When `drivefeed` observes a sync-root entry (`ch.FileID == rootID`), it ignores stale pre-write snapshots (`ch.File.Version <= myLastPatchVersion`). If `ch.File.Version > myLastPatchVersion` while locally `Active` and our `vsp_<id>` key is absent (clobbered by a peer's concurrent prune), the engine schedules a jittered `1–2 s` re-`PATCH` (loop-capped).
+
+#### Sync Status telemetry (`SyncStatusSnapshot.Presence`)
+Decomposed into two distinct views so discrepancies are obvious during debugging and use:
+1. **Local judgement**: `localActive` (`bool`), `peerMode` (`"alone" | "peer" | "overlap"`), `pollIntervalSec`, `quietDelaySec`, `streamCapSec`, and `visiblePaths`.
+2. **Raw Drive presence table**: every `vsp_*` key last observed on the sync root folder (`clientKey`, `isSelf`, `updatedAtSec`, `ageSec`, `fresh`, `views` decoded to vault paths or raw 6-char hashes), plus `rootVersion` and `selfPresentOnDrive` (which can show absent/expired even while `localActive` is true).
 
 ## 3. Two-Lane Priority Queue, Worker Pool & Lifecycle
 

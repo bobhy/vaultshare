@@ -41,12 +41,18 @@ func content(label string, i int) []byte {
 	return fmt.Appendf(nil, "# %s\n\nrevision %d written at %s\n", label, i, time.Now().UTC().Format(time.RFC3339Nano))
 }
 
-// waitFeed polls the change feed from token until match accepts an entry or the
-// timeout passes. It returns the matching entry, the token to continue from and
-// how long the wait took.
+// waitFeed polls the change feed from token until match accepts an entry or
+// feedTimeout passes. It returns the matching entry, the token to continue from
+// and how long the wait took.
 func waitFeed(ctx context.Context, a *api, token string, match func(change) bool) (*change, string, time.Duration, error) {
+	return waitFeedTimeout(ctx, a, token, feedTimeout, match)
+}
+
+// waitFeedTimeout polls the change feed from token until match accepts an entry
+// or timeout passes.
+func waitFeedTimeout(ctx context.Context, a *api, token string, timeout time.Duration, match func(change) bool) (*change, string, time.Duration, error) {
 	start := time.Now()
-	deadline := start.Add(feedTimeout)
+	deadline := start.Add(timeout)
 	for {
 		entries, next, err := a.listChanges(ctx, token)
 		if err != nil {
@@ -604,5 +610,251 @@ func checkV6(ctx context.Context, e *env, r *result) error {
 		r.note("design C11 assumes an entry for files inside a trashed folder; none was seen")
 	}
 	_ = cg
+	return nil
+}
+
+// checkV7 verifies Mechanism A constraints on folder appProperties:
+// changes.list delivery and latency, modifiedTime/version side effects,
+// sequential and concurrent per-key PATCH merge, selective null deletion,
+// no-op PATCH feed behavior, 124 UTF-8 byte limit, 30-key cap, and atomic
+// prune-and-insert at the 30-key cap.
+func checkV7(ctx context.Context, e *env, r *result) error {
+	// Sub-check 1: Folder appProperties PATCH + changes.list delivery + modifiedTime/version.
+	folder, err := e.a.createFolder(ctx, e.root, "v7-presence")
+	if err != nil {
+		return err
+	}
+	origMod := folder.ModifiedTime
+	origVer := folder.Version
+
+	token, err := e.a.startPageToken(ctx)
+	if err != nil {
+		return err
+	}
+	f1, err := e.a.patchMeta(ctx, folder.ID, map[string]any{
+		"appProperties": map[string]any{"vsp_c1": "v:1700000001"},
+	}, nil)
+	if err != nil {
+		return err
+	}
+	modNote := "unchanged"
+	if f1.ModifiedTime != origMod {
+		modNote = fmt.Sprintf("changed (%s -> %s)", origMod, f1.ModifiedTime)
+	}
+	verNote := "unchanged"
+	if f1.Version != origVer {
+		verNote = fmt.Sprintf("changed (%s -> %s)", origVer, f1.Version)
+	}
+	r.note("1. initial PATCH metadata: modifiedTime %s, version %s", modNote, verNote)
+
+	c1, token, wait1, err := waitFeedTimeout(ctx, e.a, token, 30*time.Second, func(c change) bool {
+		return c.FileID == folder.ID && c.File != nil && c.File.AppProperties["vsp_c1"] == "v:1700000001"
+	})
+	if err != nil {
+		return err
+	}
+	if c1 == nil {
+		r.note("1. initial PATCH feed entry: not seen within 30s")
+	} else {
+		r.note("1. initial PATCH feed entry: arrived in %s (removed=%v, trashed=%v)",
+			wait1.Round(time.Millisecond), c1.Removed, c1.File.Trashed)
+	}
+	r.decide(f1.AppProperties["vsp_c1"] == "v:1700000001" && c1 != nil && !c1.Removed && !c1.File.Trashed)
+
+	// Sub-check 2: Sequential per-key PATCH merge + feed.
+	f2, err := e.a.patchMeta(ctx, folder.ID, map[string]any{
+		"appProperties": map[string]any{"vsp_c2": "e:1700000002"},
+	}, nil)
+	if err != nil {
+		return err
+	}
+	c2, token, wait2, err := waitFeedTimeout(ctx, e.a, token, 30*time.Second, func(c change) bool {
+		return c.FileID == folder.ID && c.File != nil &&
+			c.File.AppProperties["vsp_c1"] == "v:1700000001" &&
+			c.File.AppProperties["vsp_c2"] == "e:1700000002"
+	})
+	if err != nil {
+		return err
+	}
+	if c2 == nil {
+		r.note("2. sequential merge feed entry: not seen within 30s (response c1=%q, c2=%q)",
+			f2.AppProperties["vsp_c1"], f2.AppProperties["vsp_c2"])
+	} else {
+		r.note("2. sequential merge: c1 and c2 merged, feed arrived in %s", wait2.Round(time.Millisecond))
+	}
+	r.decide(f2.AppProperties["vsp_c1"] == "v:1700000001" &&
+		f2.AppProperties["vsp_c2"] == "e:1700000002" &&
+		c2 != nil)
+
+	// Sub-check 3: Concurrent multi-client PATCHes on 6 distinct keys.
+	const peerCount = 6
+	startCh := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make([]error, peerCount)
+	for i := range peerCount {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startCh
+			key := fmt.Sprintf("vsp_p%d", idx)
+			val := fmt.Sprintf("v:%d", 1700000010+idx)
+			_, errs[idx] = e.a.patchMeta(ctx, folder.ID, map[string]any{
+				"appProperties": map[string]any{key: val},
+			}, nil)
+		}(i)
+	}
+	close(startCh)
+	wg.Wait()
+
+	errCount := 0
+	for i, perr := range errs {
+		if perr != nil {
+			errCount++
+			r.note("3. concurrent PATCH peer %d failed: %v", i, perr)
+		}
+	}
+	f3, err := e.a.getFile(ctx, folder.ID)
+	if err != nil {
+		return err
+	}
+	expected := map[string]string{
+		"vsp_c1": "v:1700000001",
+		"vsp_c2": "e:1700000002",
+	}
+	for i := range peerCount {
+		expected[fmt.Sprintf("vsp_p%d", i)] = fmt.Sprintf("v:%d", 1700000010+i)
+	}
+	missingKeys := make([]string, 0)
+	for k, want := range expected {
+		if f3.AppProperties[k] != want {
+			missingKeys = append(missingKeys, k)
+		}
+	}
+	r.note("3. concurrent 6-client PATCHes: %d errors, %d/%d keys survived (missing: %v)",
+		errCount, len(expected)-len(missingKeys), len(expected), missingKeys)
+	r.decide(errCount == 0 && len(missingKeys) == 0)
+
+	// Sub-check 4: Selective null deletion + feed.
+	token, err = e.a.startPageToken(ctx)
+	if err != nil {
+		return err
+	}
+	f4, err := e.a.patchMeta(ctx, folder.ID, map[string]any{
+		"appProperties": map[string]any{"vsp_c1": nil},
+	}, nil)
+	if err != nil {
+		return err
+	}
+	_, hasC1 := f4.AppProperties["vsp_c1"]
+	c4, _, wait4, err := waitFeedTimeout(ctx, e.a, token, 30*time.Second, func(c change) bool {
+		if c.FileID != folder.ID || c.File == nil {
+			return false
+		}
+		_, stillHasC1 := c.File.AppProperties["vsp_c1"]
+		return !stillHasC1 && c.File.AppProperties["vsp_c2"] == "e:1700000002"
+	})
+	if err != nil {
+		return err
+	}
+	if c4 == nil {
+		r.note("4. null delete feed entry: not seen within 30s (response hasC1=%v, c2=%q)",
+			hasC1, f4.AppProperties["vsp_c2"])
+	} else {
+		r.note("4. null delete: vsp_c1 removed while vsp_c2 kept; feed arrived in %s", wait4.Round(time.Millisecond))
+	}
+	r.decide(!hasC1 && f4.AppProperties["vsp_c2"] == "e:1700000002" && c4 != nil)
+
+	// Sub-check 5: Same-value / no-op PATCH (informational only).
+	token, err = e.a.startPageToken(ctx)
+	if err != nil {
+		return err
+	}
+	beforeVer := f4.Version
+	beforeMod := f4.ModifiedTime
+	f5, err := e.a.patchMeta(ctx, folder.ID, map[string]any{
+		"appProperties": map[string]any{"vsp_c2": "e:1700000002"},
+	}, nil)
+	if err != nil {
+		return err
+	}
+	c5, _, wait5, err := waitFeedTimeout(ctx, e.a, token, 10*time.Second, func(c change) bool {
+		return c.FileID == folder.ID
+	})
+	if err != nil {
+		return err
+	}
+	r.note("5. no-op PATCH (informational): version %s->%s, modifiedTime %s->%s, feed entry=%v (%s)",
+		beforeVer, f5.Version, beforeMod, f5.ModifiedTime, c5 != nil, wait5.Round(time.Millisecond))
+
+	// Sub-check 6: 124-byte UTF-8 limit, 30-key limit, and atomic prune-and-insert at cap.
+	limFolder, err := e.a.createFolder(ctx, e.root, "v7-limits")
+	if err != nil {
+		return err
+	}
+	expectAPIError := func(err error) (bool, string) {
+		if err == nil {
+			return false, "unexpected 200 OK"
+		}
+		var ae *apiError
+		if errors.As(err, &ae) {
+			return true, fmt.Sprintf("HTTP %d (%s)", ae.status, strings.Join(strings.Fields(ae.body), " "))
+		}
+		return false, fmt.Sprintf("non-API error: %v", err)
+	}
+
+	// 6a. Byte limits: k124 (4B) + 120B = 124B; k125 (4B) + 121B = 125B; ku (2B) + 40*"✓" (120B) = 122B; ku2 (3B) + 41*"✓" (123B) = 126B.
+	_, err124 := e.a.patchMeta(ctx, limFolder.ID, map[string]any{
+		"appProperties": map[string]any{"k124": strings.Repeat("a", 120)},
+	}, nil)
+	_, err125Raw := e.a.patchMeta(ctx, limFolder.ID, map[string]any{
+		"appProperties": map[string]any{"k125": strings.Repeat("a", 121)},
+	}, nil)
+	ok125Fail, detail125 := expectAPIError(err125Raw)
+
+	_, errU122 := e.a.patchMeta(ctx, limFolder.ID, map[string]any{
+		"appProperties": map[string]any{"ku": strings.Repeat("✓", 40)},
+	}, nil)
+	_, errU126Raw := e.a.patchMeta(ctx, limFolder.ID, map[string]any{
+		"appProperties": map[string]any{"ku2": strings.Repeat("✓", 41)},
+	}, nil)
+	okU126Fail, detailU126 := expectAPIError(errU126Raw)
+
+	r.note("6a. byte limits: 124B ASCII err=%v, 125B ASCII=%s; 122B UTF-8 err=%v, 126B UTF-8=%s",
+		err124, detail125, errU122, detailU126)
+
+	// Clear test keys before key-count limit tests.
+	if _, err := e.a.patchMeta(ctx, limFolder.ID, map[string]any{
+		"appProperties": map[string]any{"k124": nil, "ku": nil},
+	}, nil); err != nil {
+		return err
+	}
+
+	// 6b. Key count limit (30 keys max).
+	thirty := make(map[string]any, 30)
+	for i := 1; i <= 30; i++ {
+		thirty[fmt.Sprintf("k%02d", i)] = "1"
+	}
+	f30, err30 := e.a.patchMeta(ctx, limFolder.ID, map[string]any{"appProperties": thirty}, nil)
+	_, err31Raw := e.a.patchMeta(ctx, limFolder.ID, map[string]any{
+		"appProperties": map[string]any{"k31": "1"},
+	}, nil)
+	ok31Fail, detail31 := expectAPIError(err31Raw)
+
+	// 6c. Atomic prune-and-insert at cap: {"k01": nil, "k31": "1"} (informational).
+	fPrune, errPrune := e.a.patchMeta(ctx, limFolder.ID, map[string]any{
+		"appProperties": map[string]any{"k01": nil, "k31": "1"},
+	}, nil)
+	if errPrune == nil {
+		_, hasK01 := fPrune.AppProperties["k01"]
+		r.note("6b/c. key cap: 30 keys len=%d (err=%v); 31st=%s; atomic prune+insert=200 OK (len=%d, hasK01=%v, k31=%q)",
+			len(f30.AppProperties), err30, detail31, len(fPrune.AppProperties), hasK01, fPrune.AppProperties["k31"])
+	} else {
+		_, detailPrune := expectAPIError(errPrune)
+		r.note("6b/c. key cap: 30 keys len=%d (err=%v); 31st=%s; atomic prune+insert=%s",
+			len(f30.AppProperties), err30, detail31, detailPrune)
+	}
+
+	r.decide(err124 == nil && ok125Fail && errU122 == nil && okU126Fail &&
+		err30 == nil && len(f30.AppProperties) == 30 && ok31Fail)
 	return nil
 }

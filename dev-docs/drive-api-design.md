@@ -71,14 +71,14 @@ Port `TokenManager` from test-gdoc unchanged in behavior:
 - `requestUrl` cannot be aborted: context cancellation abandons the wait only; the response is discarded when it arrives.
 - Retry policy (`RetryOptions`): up to 6 attempts, 0.5 s base doubling to 30 s max, full jitter, on network errors, `429`, `5xx`, and
   `403` with reason `rateLimitExceeded` / `userRateLimitExceeded`. Never retry other `4xx`.
-- Offline handling: repeated network errors surface as `ErrOffline`; engine re-queues the task (not a conflict) and waits for the next `driveSyncLatencySec` tick (in Multiple active clients mode) or the next event / `online` trigger (in Single active client mode) until a request succeeds.
+- Offline handling: repeated network errors surface as `ErrOffline`; engine re-queues the task (not a conflict) and waits for the next active poll tick or the next event / `online` trigger until a request succeeds.
 
 ## 5. Drive v3 Client Operations (`go/gdrive/client.go`)
 
 All requests use explicit `fields` projections. Standard file projection:
-`id,name,mimeType,parents,trashed,explicitlyTrashed,modifiedTime,size,md5Checksum,sha256Checksum,headRevisionId,appProperties`.
-The projection includes `explicitlyTrashed,appProperties`. Because `changes.list`, `files.list` and `files.get` all use
-it, stamps arrive with the metadata the engine already fetches, at no extra request.
+`id,name,mimeType,parents,trashed,explicitlyTrashed,modifiedTime,size,md5Checksum,sha256Checksum,headRevisionId,version,appProperties`.
+The projection includes `explicitlyTrashed,version,appProperties`. Because `changes.list`, `files.list` and `files.get` all use
+it, stamps, sync-root presence, and folder `version` arrive with the metadata the engine already fetches, at no extra request.
 
 | `DrivePort` method | Drive call(s) | Notes |
 | :--- | :--- | :--- |
@@ -95,6 +95,7 @@ it, stamps arrive with the metadata the engine already fetches, at no extra requ
 | `MoveRenameFile` | `files.update?addParents=&removeParents=` + `name` | `parents` is not writable in the body. |
 | `TrashFile` | `files.update` body `{"trashed": true}` | Recoverable; other clients see `trashed` via `changes.list`. Same body carries the trash stamp. |
 | `UntrashFile` | `files.update` body `{"trashed": false}` | Same body clears the trash stamp. Google's documented restore. Behavior for a file trashed only via a trashed parent is undocumented, so callers check the returned `trashed` and location. |
+| `PatchAppProperties` | `files.update` body `{"appProperties": {...}}` | Metadata-only `PATCH` accepting `map[string]*string` (`nil` serializes as JSON `null` to delete one key without clobbering siblings). Returns refreshed `DriveFile` (with updated `Version` and raw `AppProperties`). |
 | `AccountID` | `about.get?fields=user(permissionId)` | `fields` is required; allowed with `drive.file`. Detects a login with a different account. |
 | `GetStartPageToken` | `changes.getStartPageToken` | |
 | `ListChanges` | `changes.list` (see below) | |
@@ -103,8 +104,10 @@ it, stamps arrive with the metadata the engine already fetches, at no extra requ
   `fields=nextPageToken,newStartPageToken,changes(fileId,removed,file(<standard projection>))`. `ListChanges` returns **one page**
   per call (`ChangePage.NextPageToken` while more follow), so the engine applies each page as it arrives; the last page carries
   `newStartPageToken`, which the engine persists only after the whole drain's tasks finish (see sync-engine-design.md).
-- **Stamps**: `appProperties` written in the same request as the change they describe, never in a follow-up call.
+- **Server clock offset**: `gdrive.Client` parses the HTTP `Date` response header on Drive API responses to maintain a server-to-local clock offset (`ServerNow()`), keeping presence TTL evaluations immune to device clock skew (falling back to local `time.Now()` before the first response).
+- **Stamps & sync-root presence**: `appProperties` written in the same request as the change they describe, never in a follow-up call.
   A property is removed by sending it as `null`.
+  - File stamps (`vsw`/`vsb`, `vst`/`vstb`) live on synced files; per-client presence leases (`vsp_<8-char-client>` → `<unix-sec>:<6-char-hashes>`) live on the sync root folder (`sync-engine-design.md` §2). Max 124 UTF-8 bytes per `key+value`, max 30 private keys per file/folder (Drive returns `403` `propertyLengthLimitExceeded` / `propertyCountLimitExceeded`).
 
   | Operation | Argument | `appProperties` sent |
   | :--- | :--- | :--- |
@@ -119,9 +122,8 @@ it, stamps arrive with the metadata the engine already fetches, at no extra requ
     content and stamp belong to one update.
   - Each key + value must fit in 124 bytes (UTF-8). `Client` is a UUID (36 bytes); the client rejects a longer value
     before sending, instead of letting Drive fail the upload.
-  - `DriveFile` exposes the parsed stamps as `Write *syncstate.Stamp` and `Trash *syncstate.Stamp` (`nil` when the keys are absent)
-    and `ExplicitlyTrashed`. Unknown `appProperties`
-    keys are ignored. `gdrive` only carries stamps; `syncengine` interprets them.
+  - `DriveFile` exposes parsed stamps (`Write *syncstate.Stamp`, `Trash *syncstate.Stamp`), raw `AppProperties map[string]string` (so `syncengine` can read sync-root `vsp_*` presence keys), `Version int64` (parsed from Drive's stringified integer `version`), and `ExplicitlyTrashed`. Unknown `appProperties`
+    keys are ignored. `gdrive` only carries metadata; `syncengine` interprets stamps and presence.
 - **No conditional write**: `files.update` accepts no `If-Match` or other precondition, so the client offers no
   compare-and-set. `UpdateFile` and `TrashFile` always apply; detecting an overwrite is the engine's job.
 - **`keepRevisionForever`**: not sent, and not needed. Live test V1 (`sync-engine-design.md` §0, 2026-12-02) downloaded a revision
@@ -159,7 +161,8 @@ it, stamps arrive with the metadata the engine already fetches, at no extra requ
 - `explicitlyTrashed`: true when the file itself was trashed, false when it only inherits `trashed` from a parent folder.
 - `changes.list`: entries are chronological and page tokens do not expire. Google documents no bound on how long a write takes to appear,
   and does not say a file appears only once per page.
-- Not relied upon: `version` (not confirmed to change on metadata-only edits) and ordering by `modifiedTime`.
+- `version`: monotonic stringified integer incremented by Drive on every content or metadata edit (verified in live test V7); used to detect whether a sync-root feed entry predates or postdates a local presence `PATCH`.
+- Not relied upon: ordering by `modifiedTime`.
 
 ## 7. Testing (`go test ./go/gdrive/...`)
 

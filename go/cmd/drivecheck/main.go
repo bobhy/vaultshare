@@ -1,6 +1,6 @@
 //go:build livedrive
 
-// Command drivecheck runs the live Google Drive checks V1–V6 that the multi-client
+// Command drivecheck runs the live Google Drive checks V1–V7 that the multi-client
 // sync design depends on (dev-docs/sync-engine-design.md §0, "Assumptions to Verify
 // by Live Test") and prints one verdict per assumption.
 //
@@ -93,6 +93,7 @@ var checks = []check{
 	{"V4", "The change feed skips nothing under concurrent writes", checkV4},
 	{"V5", "An interrupted resumable update leaves the head unchanged", checkV5},
 	{"V6", "A trash appears in the feed as file.trashed=true, not removed", checkV6},
+	{"V7", "Folder appProperties support presence heartbeats, feed delivery, merge, and limits", checkV7},
 }
 
 // memorySecrets satisfies gdrive.SecretPort for a token taken from the environment

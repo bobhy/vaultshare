@@ -23,12 +23,14 @@ Note: `manifest.json` has `minAppVersion: "1.13.0"` and `isDesktopOnly: false` (
        `bridge.setVisible(true, longAbsence)` (wakes idle-expired `dirtyLocal` and failed retries; requests a poll). Right after `bridge.start`, call `reportVisibility` once because the engine assumes
        visible and a hide during startup reached no engine.
      - On desktop `blur`: start a 10 s settle timer that calls `saveOpenEditors` + `bridge.flushPending({ poll: false })`, cancelled if `focus`,
-       `visible`, or unload occurs first.
+       `visible`, or unload occurs first (Option B: flushes dirty edits without clearing presence while the window remains visible).
+     - On `quit`: save open editors and run bounded `flushPending({ poll: true, timeoutMs })`, clearing this device's Drive presence entry (`nil`) within `quitFlushTimeoutSec`.
+     - Passive user-activity listeners (`pointerdown`, `keydown`, `wheel`, `touchstart`, `pointermove`, throttled 5–10 s in JS) drive `bridge.setUserActive(false)` after `5 min` without input and `bridge.setUserActive(true)` immediately on input.
      - On `file-open`, `active-leaf-change`, or `layout-change` (when leaving/closing an active file): save dirty editors for the previous file (`saveFileEditors`), push `setOpenPaths(...)`, and call a single RPC `bridge.triggerEventSync({ reason: 'open', path })` (on `file-open`) or `bridge.triggerEventSync({ reason: 'focus' })` (on `active-leaf-change` / `layout-change`).
    - Also register `window` `online` and desktop `window` `focus` (`src/sync-triggers.ts`), calling `bridge.triggerEventSync({ reason: 'online' | 'focus' })`.
      All use `this.registerDomEvent` / `this.registerEvent`, and do nothing until the engine has started (a trigger never starts Wasm).
    - Call `bridge.setOpenPaths(...)` once after `bridge.start`, on every `workspace.on('layout-change')`, and on `workspace.on('file-open')`
-     (`src/ui/open-paths.ts`; see the RPC table).
+     (`src/ui/open-paths.ts`, filtering to currently visible leaves via `view.containerEl.isShown()`, active first; see the RPC table).
 3. `onunload()`:
    - Call `bridge.unload()` (`__vaultshare.shutdown()`), closing IDB, canceling Go goroutines, releasing `js.Func` callbacks, deleting globals.
 
@@ -48,14 +50,15 @@ Runtime validators in `src/wasm/validators.ts` narrow parsed JSON without `any`.
 | `onVaultEvent` | `VaultEventPayload` → `{}` | `kind`: `"create"\|"modify"\|"delete"\|"rename"` (filesystem mutations only). |
 | `triggerEventSync` | `{reason, path?}` → `{}` | `reason`: `"open"\|"focus"\|"online"`. Drains `eventCh`, flushes all `dirtyLocal`/debounced paths to `PriorityHigh`, and requests a coalesced `changes.list` poll (`minPollSpacing = 5 s`), returning at once. Optional `path` on `"open"` prioritizes an untouched file at `PriorityInteractive` during `session.State == "running"` (with `EarlyLock` for `"merge"` / `"preferDrive"`). |
 | `flushPending` | `{poll, timeoutMs?}` → `{drained: bool, driveCheck: string}` | Drains `eventCh`, flushes all `dirtyLocal`/debounces/held deletes, and blocks until `PriorityHigh` drains (bounded by `timeoutMs` when set). `poll: false` is used on `hidden` and desktop `blur` (`driveCheck: ""`). `poll: true` is **Sync changes** (command, **Sync** indicator, Sync status page, `quit`): requests a `changes.list` poll first and waits for it (or returns `driveCheck: "deferred"` behind a running Full Scan, flushing local work only). TS saves open editors first; when paused, signed out, or `awaitingInitialSync`, a notice explains why; otherwise one notice on failed check, undrained work, or deferred check, none on success. Go: `Engine.FlushPending`. |
-| `setVisible` | `{visible, longAbsence?}` → `{}` | Window visibility: while hidden no timer polls run; `true` calls `ReturnToForeground(ctx, longAbsence)` (flushes idle-expired `dirtyLocal` + wakes retries, polls immediately, and when `longAbsence` is true and `session.State == "done"`, also runs `StartupLocalDiff` and closes the drain gate). Go: `Engine.SetVisible` / `Engine.ReturnToForeground`. |
+| `setVisible` | `{visible, longAbsence?}` → `{}` | Window visibility: while hidden no timer polls run and own Drive presence is cleared; `true` calls `ReturnToForeground(ctx, longAbsence)` (flushes idle-expired `dirtyLocal` + wakes retries, writes presence + polls immediately, and when `longAbsence` is true and `session.State == "done"`, also runs `StartupLocalDiff` and closes the drain gate). Go: `Engine.SetVisible` / `Engine.ReturnToForeground`. |
+| `setUserActive` | `{active}` → `{}` | User input activity (`true` immediately on pointer/key/wheel/touch input after idle; `false` after `5 min` without input). `false` clears Drive presence and stops timer polling; `true` writes presence and polls immediately. Go: `Engine.SetUserActive`. |
 | `getInitialSyncSummary` | `{}` → `InitialSyncSummary` | Returns qualitative local status (`"empty"\|"populated"`) and progressive Drive status (`"scanning"\|"notCreated"\|"empty"\|"populated"`), starting/polling the bounded BFS Drive probe up to its cap. |
 | `confirmInitialSync` | `{policy, deleteUnmatched}` → `GlobalStatusEvent` | Persists `SessionMeta` (`"merge"\|"preferDrive"\|"preferLocal"`, `DeleteUnmatched`, `StartedAtMs`), ensures sync root, captures `GetStartPageToken()`, clears `awaitingInitialSync`, and starts initial Full Scan (or finishes immediately if both sides are empty under `"merge"`). |
 | `resolveInitialDeleteGuard` | `{confirmDelete}` → `GlobalStatusEvent` | Resolves `pendingInitialDeletes` (`>20` unmatched files): `true` sets `DeleteUnmatchedConfirmed` and resumes trashing them; `false` clears `DeleteUnmatched` and resumes syncing them normally. |
 | `pause` / `resume` | `{}` → `GlobalStatusEvent` | Persists `engineState.Paused`; pauses/resumes workers and Full Scan. |
 | `startFullScan` | `{}` → `{}` | Manually triggers Full Scan walker (`PriorityBulk`). |
 | `getStatusSnapshot` | `{}` → `SyncStatusSnapshot` | O(1) read from Go memory; polled by `SyncStatusView` only while open. |
-| `setOpenPaths` | `{paths, active}` → `{}` | Replaces Go's `openPaths` set in one call (never one call per path): all currently shown view paths and the active file (`src/ui/open-paths.ts`). |
+| `setOpenPaths` | `{paths, active}` → `{}` | Replaces Go's `openPaths` set in one call (never one call per path): currently visible view paths (`view.containerEl.isShown()`, active first) and the active file (`src/ui/open-paths.ts`). |
 | `getLogs` / `setLogStream` | `{minSeverity}` / `{enabled}` | Hydrates ring buffer on `LogView` open; toggles live `logEntry` pushes. |
 | `listConflicts` | `{}` → `ConflictItem[]` | Lists all flagged `markers`, `versions`, and `missing` files. `mergeable` (set by Go: a text file in a `versions` or `missing` conflict, with a live Drive copy and at least two live versions in all) says whether to offer `merge`. |
 | `getConflictContent` | `{path, source, fileId?}` → `{text?, binary?, mime, size}` | Lazy preview for non-modal `ReconcileView`. |
@@ -130,7 +133,9 @@ All three workspace views (**Sync status**, **Sync log**, and **Reconcile confli
 - **Initial-sync mass-deletion guard banner**: When `pendingInitialDeletes` is present (`>20` unmatched files awaiting confirmation), displays the count `N` and side (`local` / `Drive`) with **Move N files to trash** and **Keep files instead** (`resolveInitialDeleteGuard`).
 - **Live updates**: Subscribes to `globalStatus` events and polls `bridge.getStatusSnapshot()` every 2 s via `registerInterval` (stops in
   `onClose()`), updating values and progress in place without a **Refresh** button or DOM rebuilds.
-- **Displays**: Collaboration mode (`Single active client` / `Multiple active clients`), Full Scan status + progress bar + `files/s`; High & Bulk queue counts + In-flight count; High-pri latency (`EWMA`, `Last`, `Max` tooltip); session resolution counters; conflict counts by kind (`Markers`, `Versions`, `Missing`).
+- **Displays**: Full Scan status + progress bar + `files/s`; High & Bulk queue counts + In-flight count; High-pri latency (`EWMA`, `Last`, `Max` tooltip); session resolution counters; conflict counts by kind (`Markers`, `Versions`, `Missing`); plus a decomposed **Presence** card:
+  - **(a) Local judgement**: local active state, peer mode (`Alone` / `Peer` / `Overlap`), effective `changes.list` poll interval and publish cadence (`T_quiet` / `T_stream`), and locally tracked visible views.
+  - **(b) Presence table (Drive)**: every `vsp_*` entry last observed on the sync root folder (marking `(this device)`, showing whether this device is absent or expired on Drive even while locally active, server-adjusted age, freshness, and decoded view paths or raw 6-char hashes).
 
 ### `LogView` (`src/ui/log-view.ts`)
 - Ported from `../vault-share` log UI + severity filter (`DEBUG` / `INFO` / `WARNING` / `ERROR`), **Clear**, and synced **Pause / Resume**.
@@ -162,12 +167,8 @@ Path A (`minAppVersion: "1.13.0"`): implement `getSettingDefinitions()` only (no
   - **Merge text files** toggle: controls whether `'merge'` is first in `syncResolution` (no separate `disableTextMerge` field).
   - **Non-text conflict handling** dropdown: `None (manual only)`, `Keep newest`, `Keep oldest`, `Keep local`, or `Keep Drive` (single fallback rule in `syncResolution` before `'manual'`, used for non-text files or when text merge is disabled).
   - **Manual resolution** read-only row (`Always enabled` badge) reminding the user unresolved conflicts always go to **Reconcile conflicts**.
-- **Collaboration**:
-  - **Collaboration mode** dropdown (`collaborationMode`: `'single'` **Single active client** [default] vs. `'multi'` **Multiple active clients**).
-  - **Idle sync delay (seconds)** (`idleSyncDelaySec`, default `300`, min `5`, max `3600`; visible in Single mode only).
-  - **Local edit latency (seconds)** (`localEditLatencySec`, default `30`, min `1`, max `300`; visible in Multiple mode only; Multi mode uses an internal continuous-typing cap `max(5m, 2*localEditLatency)`).
-  - **Drive sync latency (seconds)** (`driveSyncLatencySec`, default `30`, min `5`, max `3600`; visible in Multiple mode only).
 - **Synchronization**:
+  *(Manual **Collaboration mode** and fixed latency fields were replaced by automatic presence-driven cadence; legacy keys in `data.json` are ignored.)*
   - `openLockTimeoutSec` (**Drive file open limit (seconds)**; default `5`, `0` = never make the user wait, max `60`): the
     longest the **Synchronizing...** overlay holds a newly opened file while a known Drive change is fetched.
   - `quitFlushTimeoutSec` (**Quit flush timeout (seconds)**; default `5`, `0` = skip flushing on quit, max `60`): max time `workspace.on('quit', tasks)`
@@ -175,7 +176,7 @@ Path A (`minAppVersion: "1.13.0"`): implement `getSettingDefinitions()` only (no
     last 5 s of `LogEntry` records (plus any timeout/error entry) into vault `localStorage` (`vaultshare:prevQuitLogs`); on the next
     `start()`, the engine replays them into the fresh log, writes `Welcome to VaultShare v<version>`, and continues initializing.
   - `fullScanIntervalMin` (**Full scan audit interval (minutes)**; default `1440`, min `5`, max `10080`; periodic Full Scan timer, no 10-minute cross-session retry spacing).
-  - Bounds come from `SETTINGS_LIMITS`. Declarative definitions only: `minAppVersion` is 1.13.0, so there is no `display()` fallback; `setControlValue` validates/clamps inputs, saves live via `saveSettings()` (`bridge.updateSettings(settings)`), and calls `refreshDomState()` when `collaborationMode` changes.
+  - Bounds come from `SETTINGS_LIMITS`. Declarative definitions only: `minAppVersion` is 1.13.0, so there is no `display()` fallback; `setControlValue` validates/clamps inputs and saves live via `saveSettings()` (`bridge.updateSettings(settings)`).
 - **Logging**: `logMinSeverity` dropdown, `logHorizon` number (`SETTINGS_LIMITS`).
 - **Initial synchronization**: **Reset and initialize history from file comparison** two-click destructive button labeled **Reset** (`clearAllState()`, sets `ForcePrompt: true` and opens the Initial Sync modal; also exposed via the **Reset sync history and run initial sync** command). **Pause**, **Resume**, and **Scan now** live on **Sync status** rather than Settings.
 - **Sync status view**: also shows the startup catch-up (local diff plus first drain): its last and longest duration, or that it is
