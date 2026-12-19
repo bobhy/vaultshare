@@ -467,19 +467,38 @@ func (d *fakeDrive) FindSyncRoot(_ context.Context, _ string) (gdrive.SyncRootID
 	if d.syncRootAbsent {
 		return gdrive.SyncRootIDs{}, false, nil
 	}
+	if _, ok := d.nodes[d.rootID]; !ok {
+		return gdrive.SyncRootIDs{}, false, nil
+	}
 	return gdrive.SyncRootIDs{
 		VaultShareFolderID: d.vaultShareID,
 		RootFolderID:       d.rootID,
 	}, true, nil
 }
 
-func (d *fakeDrive) EnsureSyncRoot(_ context.Context, _ string) (gdrive.SyncRootIDs, error) {
+func (d *fakeDrive) EnsureSyncRoot(_ context.Context, rootName string) (gdrive.SyncRootIDs, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.ensureSyncRootErr != nil {
 		return gdrive.SyncRootIDs{}, d.ensureSyncRootErr
 	}
 	d.syncRootAbsent = false
+	if _, ok := d.nodes[d.vaultShareID]; !ok {
+		d.nodes[d.vaultShareID] = &fakeDriveNode{
+			file: gdrive.DriveFile{ID: d.vaultShareID, Name: "VaultShare", MimeType: gdrive.FolderMimeType, Version: 1},
+		}
+	}
+	if _, ok := d.nodes[d.rootID]; !ok {
+		if rootName == "" {
+			rootName = "MyVault"
+		}
+		newID := d.genID("vault-root")
+		d.rootID = newID
+		d.nodes[newID] = &fakeDriveNode{
+			file: gdrive.DriveFile{ID: newID, Name: rootName, MimeType: gdrive.FolderMimeType, Parents: []string{d.vaultShareID}, Version: 1},
+		}
+		d.recordLocked(newID)
+	}
 	return gdrive.SyncRootIDs{
 		VaultShareFolderID: d.vaultShareID,
 		RootFolderID:       d.rootID,
@@ -1027,6 +1046,49 @@ func (d *fakeDrive) SetFeedDelay(delay time.Duration, now func() time.Time) {
 	defer d.mu.Unlock()
 	d.feedDelay = delay
 	d.feedNow = now
+}
+
+// SetFailDownload makes DownloadFile fail for fileID ("" clears the fault).
+func (d *fakeDrive) SetFailDownload(fileID string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.failDownloadID = fileID
+}
+
+// SetAccount sets the simulated Google Drive permission ID and optional error.
+func (d *fakeDrive) SetAccount(accountID string, err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.accountID = accountID
+	d.accountErr = err
+}
+
+// SetFeedPageSize sets the maximum number of entries returned per ListChanges page.
+func (d *fakeDrive) SetFeedPageSize(n int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.feedPageSize = n
+}
+
+// SetBeforeListChanges installs or clears the hook called before each ListChanges.
+func (d *fakeDrive) SetBeforeListChanges(fn func(pageToken string) error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.beforeListChanges = fn
+}
+
+// SetOnListChildren installs or clears the hook called on each ListChildren.
+func (d *fakeDrive) SetOnListChildren(fn func(folderID string)) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.onListChildren = fn
+}
+
+// SetOnDownloadFile installs or clears the hook called on each DownloadFile.
+func (d *fakeDrive) SetOnDownloadFile(fn func(fileID string)) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.onDownloadFile = fn
 }
 
 func (d *fakeDrive) nowTime() time.Time {

@@ -28,7 +28,7 @@ Choose the lightest execution model that fits the behavior under test:
 | :--- | :--- | :--- |
 | **Single-engine direct** | `startedEngine(t, cfg)` / `newTestEngineWithStore(t, store)` (`helpers_test.go`, `fakes_test.go`) | Deterministic unit/integration tests of `resolvePath`, `OnVaultEvent`, `runFullScan`, `applyFileChange`, manual resolution, holds, and fault injection (`faultyStore`) without background loops. |
 | **Virtual-clock loops** | `virtualEngine(t, cfg, prep)` inside `synctest.Test` (`cadence_test.go`) | Live coordinator/worker/poller loop behavior: presence-driven adaptive polling & publish cadence (`Inactive`/`Alone`/`Peer`/`Overlap`, `T_quiet`/`T_stream`/`T_one_and_done`/`T_renew`), periodic Full Scan timer, startup job cancellation. |
-| **Live multi-client E2E** | `newLiveHarness(t, opts)` inside `synctest.Test` (`live_harness_test.go`, `live_e2e_test.go`) | Three live engines sharing one `fakeDrive` with deterministic per-test-case randomized feed latency (1.5–3.0 s snapshots), per-client Drive traffic recording, lower-bound "impossibly fast" invariant checks, and full state-machine arc coverage. |
+| **Live multi-client E2E** | `newLiveHarness(t, opts)` inside `synctest.Test` (`live_harness_test.go`, `live_e2e_test.go`, `live_single_e2e_test.go`) | Live engines sharing `fakeDrive` with deterministic per-test-case randomized feed latency (1.5–3.0 s snapshots), per-client Drive traffic recording, lower-bound "impossibly fast" invariant checks, 3-client state-machine arc coverage, and single-vault fault/lifecycle E2E scenarios. |
 | **Multi-device harness** | `newHarness(t, "A", "B")` (`harness_test.go`) | Multi-client convergence, race windows (`dev.BeforeNextUpdate` / `dev.BeforeNextCreate`), conflict catalogue (`conflicts_test.go`), lost-write detection, and held-feed delivery. |
 
 ### Shared Files
@@ -54,7 +54,7 @@ Keep new tests in the matching topic file rather than creating numbered/review f
 - `deletion_safety_test.go`, `trust_trash_test.go`, `drive_scope_test.go` — deletion confirmation, mass-deletion guard, trashed sync root, folder scope
 - `drivefeed_test.go` — `changes.list` paging, batch token commit guards, restored/unsynced candidates
 - `stamps_test.go` — client IDs, write/trash stamps, lost-write detection, no-op upload skip
-- `cadence_test.go`, `live_harness_test.go`, `live_e2e_test.go`, `fullscan_test.go`, `initialsync_test.go` — presence-driven adaptive polling & publish cadence, 3-client virtual-clock E2E scenarios with feed latency and traffic invariants, periodic Full Scan timer & cycling, initial-sync session detection & policies
+- `cadence_test.go`, `live_harness_test.go`, `live_e2e_test.go`, `live_single_e2e_test.go`, `fullscan_test.go`, `initialsync_test.go` — presence-driven adaptive polling & publish cadence, 3-client and single-vault virtual-clock E2E scenarios with feed latency and traffic invariants, periodic Full Scan timer & cycling, initial-sync session detection & policies
 - `queue_test.go`, `gate_test.go`, `openlock_test.go`, `interactive_test.go`, `pending_test.go` — work queue lanes, drain gate, open-file lock, interactive priority, pending-work indicator
 - `login_account_test.go`, `rename_edit_test.go`, `lineendings_test.go`, `loops_test.go` — account switching/startup jobs, rename+edit races, CRLF handling, live loop smoke tests
 

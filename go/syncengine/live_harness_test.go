@@ -348,6 +348,8 @@ type liveClient struct {
 	drive   *recordingDrive
 	auth    *fakeAuth
 	sink    *fakeSink
+	store   syncstate.Store
+	cfg     settings.PluginSettings
 	selfKey string
 }
 
@@ -361,6 +363,7 @@ type liveHarness struct {
 	clients     []*liveClient
 	exemptMu    sync.Mutex
 	exemptPolls map[string][]time.Duration
+	restarts    map[string][]time.Duration
 }
 
 // newLiveHarness must be called inside synctest.Test so all timers, Drive feed
@@ -394,6 +397,7 @@ func newLiveHarness(t *testing.T, opts liveHarnessOpts) *liveHarness {
 		drive:       d,
 		log:         &trafficLog{start: now},
 		exemptPolls: make(map[string][]time.Duration),
+		restarts:    make(map[string][]time.Duration),
 	}
 
 	cfg := settings.DefaultSettings()
@@ -537,14 +541,22 @@ func (h *liveHarness) addClient(
 			vault.SetFile(relPath, string(data), nowMs)
 			md5Sum := md5.Sum(data)
 			shaSum := sha256.Sum256(data)
+			md5Hex := hex.EncodeToString(md5Sum[:])
+			shaHex := hex.EncodeToString(shaSum[:])
 			rec := syncstate.FileRecord{
 				Path:     relPath,
 				MimeType: df.MimeType,
+				Local: &syncstate.LocalFileState{
+					Size:    int64(len(data)),
+					MtimeMs: nowMs,
+					MD5:     md5Hex,
+					SHA256:  shaHex,
+				},
 				LastSynced: &syncstate.SyncedBaseline{
 					DriveFileID:          df.ID,
 					LastSyncedRevisionID: df.HeadRevisionID,
-					MD5:                  hex.EncodeToString(md5Sum[:]),
-					SHA256:               hex.EncodeToString(shaSum[:]),
+					MD5:                  md5Hex,
+					SHA256:               shaHex,
 					Size:                 int64(len(data)),
 					LocalMtimeMs:         nowMs,
 					DriveModifiedTime:    df.ModifiedTime,
@@ -588,6 +600,8 @@ func (h *liveHarness) addClient(
 		drive:   recDrive,
 		auth:    auth,
 		sink:    sink,
+		store:   store,
+		cfg:     cfg,
 		selfKey: presenceKey(eng.cache.ClientID().ID),
 	}
 	h.MarkGatePollExempt(c)
@@ -732,6 +746,60 @@ func (h *liveHarness) CutNetwork(c *liveClient) {
 func (h *liveHarness) RestoreNetwork(c *liveClient) {
 	c.drive.offline.Store(false)
 	synctest.Wait()
+}
+
+// Restart closes c's current Engine and boots a fresh Engine backed by the
+// same vault, drive, auth, sink, and store (simulating an Obsidian restart).
+func (h *liveHarness) Restart(c *liveClient, visible bool) {
+	h.t.Helper()
+	c.eng.Close()
+	newEng := NewEngine(EngineDeps{
+		Vault:       c.vault,
+		Drive:       c.drive,
+		Auth:        c.auth,
+		Store:       c.store,
+		Sink:        c.sink,
+		Now:         time.Now,
+		WorkerCount: 1,
+	})
+	h.t.Cleanup(newEng.Close)
+	c.eng = newEng
+	h.MarkSessionReset(c)
+	h.MarkGatePollExempt(c)
+	if err := newEng.Start(h.ctx, c.cfg, harnessVaultName, true); err != nil {
+		h.t.Fatalf("%s: Restart Start: %v", c.name, err)
+	}
+	c.selfKey = presenceKey(newEng.cache.ClientID().ID)
+	newEng.SetVisible(visible)
+	synctest.Wait()
+}
+
+// ReturnToForeground marks c visible and, on longAbsence, runs StartupLocalDiff
+// and closes the drain gate before polling.
+func (h *liveHarness) ReturnToForeground(c *liveClient, longAbsence bool) {
+	if longAbsence {
+		h.MarkGatePollExempt(c)
+	}
+	c.eng.ReturnToForeground(h.ctx, longAbsence)
+	synctest.Wait()
+}
+
+// SetRefreshToken updates c's OAuth token (exempting the gate-opening poll and
+// presence reset when an account change resets sync scope).
+func (h *liveHarness) SetRefreshToken(c *liveClient, token string) error {
+	h.MarkGatePollExempt(c)
+	h.MarkSessionReset(c)
+	err := c.eng.SetRefreshToken(h.ctx, token)
+	synctest.Wait()
+	return err
+}
+
+// MarkSessionReset records a process restart or scope reset boundary so
+// checkTrafficInvariants resets per-session spacing trackers for c.
+func (h *liveHarness) MarkSessionReset(c *liveClient) {
+	h.exemptMu.Lock()
+	defer h.exemptMu.Unlock()
+	h.restarts[c.name] = append(h.restarts[c.name], h.Now())
 }
 
 // MarkGatePollExempt records the current time so a legitimate gate-opening poll
@@ -888,8 +956,9 @@ func (h *liveHarness) AssertTrafficInvariants() {
 	}
 	h.exemptMu.Lock()
 	exempt := maps.Clone(h.exemptPolls)
+	restarts := maps.Clone(h.restarts)
 	h.exemptMu.Unlock()
-	for _, problem := range checkTrafficInvariants(h.log.snapshot(), h.feedDelay, selfKeys, exempt) {
+	for _, problem := range checkTrafficInvariantsWithResets(h.log.snapshot(), h.feedDelay, selfKeys, exempt, restarts) {
 		h.t.Error(problem)
 	}
 }
@@ -909,6 +978,16 @@ func checkTrafficInvariants(
 	selfKeys map[string]string,
 	exemptPolls map[string][]time.Duration,
 ) []string {
+	return checkTrafficInvariantsWithResets(calls, feedDelay, selfKeys, exemptPolls, nil)
+}
+
+func checkTrafficInvariantsWithResets(
+	calls []driveCall,
+	feedDelay time.Duration,
+	selfKeys map[string]string,
+	exemptPolls map[string][]time.Duration,
+	restarts map[string][]time.Duration,
+) []string {
 	var problems []string
 	lastPoll := make(map[string]driveCall)
 	hasLastPoll := make(map[string]bool)
@@ -921,6 +1000,14 @@ func checkTrafficInvariants(
 	lastActivePatch := make(map[string]patchRec)
 	hasLastActivePatch := make(map[string]bool)
 	sawClobber := make(map[string]bool)
+	hasResetBetween := func(client string, prev, curr time.Duration) bool {
+		for _, r := range restarts[client] {
+			if r >= prev && r <= curr {
+				return true
+			}
+		}
+		return false
+	}
 
 	isExemptPoll := func(client string, at time.Duration) bool {
 		for _, ex := range exemptPolls[client] {
@@ -962,7 +1049,7 @@ func checkTrafficInvariants(
 			if hasLastPoll[call.Client] {
 				pc := lastPoll[call.Client]
 				isContinuation := pc.NextPageToken != "" && call.PageToken == pc.NextPageToken
-				if !isContinuation && !isExemptPoll(call.Client, call.At) {
+				if !hasResetBetween(call.Client, pc.At, call.At) && !isContinuation && !isExemptPoll(call.Client, call.At) {
 					gap := call.At - pc.At
 					if gap < minPollSpacing {
 						problems = append(problems, fmt.Sprintf(
@@ -1000,28 +1087,32 @@ func checkTrafficInvariants(
 			hashStr := strings.Join(hashes, "")
 			if hasLastActivePatch[call.Client] {
 				prev := lastActivePatch[call.Client]
-				gap := call.At - prev.at
-				if sawClobber[call.Client] {
-					if gap < clobberJitterLo {
-						problems = append(problems, fmt.Sprintf(
-							"impossibly fast clobber re-PATCH by %s: gap=%v (< clobberJitterLo=%v) at t=%v",
-							call.Client, gap, clobberJitterLo, call.At,
-						))
-					}
+				if hasResetBetween(call.Client, prev.at, call.At) {
 					delete(sawClobber, call.Client)
-				} else if hashStr != prev.hashes {
-					if gap < tViewDebounce {
-						problems = append(problems, fmt.Sprintf(
-							"impossibly fast view-change PATCH by %s: gap=%v (< tViewDebounce=%v) between t=%v and t=%v",
-							call.Client, gap, tViewDebounce, prev.at, call.At,
-						))
-					}
 				} else {
-					if gap < tRenew-time.Second {
-						problems = append(problems, fmt.Sprintf(
-							"redundant no-op presence PATCH by %s: gap=%v (< tRenew-1s=%v) between t=%v and t=%v",
-							call.Client, gap, tRenew-time.Second, prev.at, call.At,
-						))
+					gap := call.At - prev.at
+					if sawClobber[call.Client] {
+						if gap < clobberJitterLo {
+							problems = append(problems, fmt.Sprintf(
+								"impossibly fast clobber re-PATCH by %s: gap=%v (< clobberJitterLo=%v) at t=%v",
+								call.Client, gap, clobberJitterLo, call.At,
+							))
+						}
+						delete(sawClobber, call.Client)
+					} else if hashStr != prev.hashes {
+						if gap < tViewDebounce {
+							problems = append(problems, fmt.Sprintf(
+								"impossibly fast view-change PATCH by %s: gap=%v (< tViewDebounce=%v) between t=%v and t=%v",
+								call.Client, gap, tViewDebounce, prev.at, call.At,
+							))
+						}
+					} else {
+						if gap < tRenew-time.Second {
+							problems = append(problems, fmt.Sprintf(
+								"redundant no-op presence PATCH by %s: gap=%v (< tRenew-1s=%v) between t=%v and t=%v",
+								call.Client, gap, tRenew-time.Second, prev.at, call.At,
+							))
+						}
 					}
 				}
 			}
