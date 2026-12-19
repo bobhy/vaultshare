@@ -31,6 +31,9 @@ type fakeFileEntry struct {
 	mtimeMs int64
 }
 
+// TODO(rename/folder-lifecycle backlog): track explicit folders so Stat reports
+// exists=true, IsFolder=true for existing (including empty) directories,
+// matching jsVaultPort.Stat and avoiding spurious trashDriveFolderIfEmpty runs.
 type fakeVault struct {
 	mu           sync.Mutex
 	cfgDir       string
@@ -38,6 +41,7 @@ type fakeVault struct {
 	trashed      map[string]fakeFileEntry
 	nowMs        int64
 	onWriteBytes func(relPath string, mtimeMs int64)
+	onRename     func(oldPath, newPath string, mtimeMs int64)
 	// onReadBytes, when set, is called (without the lock) for every ReadBytes.
 	onReadBytes func(relPath string)
 	// clockMs, when set, stamps writes instead of nowMs, so a harness can keep
@@ -148,23 +152,41 @@ func (v *fakeVault) WriteBytes(_ context.Context, relPath string, data []byte) (
 	return LocalStat{Path: p, Size: int64(len(data)), MTimeMs: mtime}, nil
 }
 
-func (v *fakeVault) Rename(_ context.Context, oldPath, newPath string) error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	op := normalizeRelPath(oldPath)
-	np := normalizeRelPath(newPath)
+func (v *fakeVault) renameLocked(oldPath, newPath string) (op, np string, mtimeMs int64, err error) {
+	op = normalizeRelPath(oldPath)
+	np = normalizeRelPath(newPath)
 	e, ok := v.files[op]
 	if !ok {
-		return fmt.Errorf("vault file not found: %s", op)
+		return "", "", 0, fmt.Errorf("vault file not found: %s", op)
 	}
 	if op != np {
 		if _, exists := v.files[np]; exists {
-			return fmt.Errorf("vault destination already exists: %s", np)
+			return "", "", 0, fmt.Errorf("vault destination already exists: %s", np)
 		}
 	}
 	delete(v.files, op)
 	v.files[np] = e
-	return nil
+	return op, np, e.mtimeMs, nil
+}
+
+// RenameQuiet renames without invoking onRename (for test harnesses that emit
+// their own explicit VaultEventPayload).
+func (v *fakeVault) RenameQuiet(oldPath, newPath string) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	_, _, _, err := v.renameLocked(oldPath, newPath)
+	return err
+}
+
+func (v *fakeVault) Rename(_ context.Context, oldPath, newPath string) error {
+	v.mu.Lock()
+	op, np, mtimeMs, err := v.renameLocked(oldPath, newPath)
+	hook := v.onRename
+	v.mu.Unlock()
+	if err == nil && hook != nil {
+		hook(op, np, mtimeMs)
+	}
+	return err
 }
 
 // Trash mimics Obsidian's .trash folder, which is flat: a trashed file keeps only
@@ -1089,6 +1111,32 @@ func (d *fakeDrive) SetOnDownloadFile(fn func(fileID string)) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.onDownloadFile = fn
+}
+
+// SetBeforeUpdateHook installs or clears the hook called before each UpdateFile.
+func (d *fakeDrive) SetBeforeUpdateHook(fn func(fileID string)) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.beforeUpdateHook = fn
+}
+
+// SeedRootAppProps merges props into the sync root's AppProperties without
+// recording a feed entry (for seeding pre-existing stale peer keys before t=0).
+func (d *fakeDrive) SeedRootAppProps(props map[string]string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n, ok := d.nodes[d.rootID]
+	if !ok {
+		return
+	}
+	merged := maps.Clone(n.file.AppProperties)
+	if merged == nil {
+		merged = make(map[string]string, len(props))
+	}
+	for k, v := range props {
+		merged[k] = v
+	}
+	n.file.AppProperties = merged
 }
 
 func (d *fakeDrive) nowTime() time.Time {

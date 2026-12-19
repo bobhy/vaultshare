@@ -111,7 +111,9 @@ func (e *Engine) manualMerge(ctx context.Context, relPath string, rec syncstate.
 
 // manualKeepLocal uploads the local file as the winner. It targets a Drive file
 // that is live at the path now (preferring preferredID), or creates a new one when
-// none is, and trashes the other live copies at the path.
+// none is, and trashes the other live copies at the path. If the target changes
+// on Drive before upload, it aborts, re-queues the path for sync, skips trashing
+// duplicates, and asks the user to review the conflict again.
 func (e *Engine) manualKeepLocal(ctx context.Context, relPath, preferredID string) error {
 	rootID, err := e.ensureSyncRootID(ctx)
 	if err != nil {
@@ -135,8 +137,12 @@ func (e *Engine) manualKeepLocal(ctx context.Context, relPath, preferredID strin
 	if i := slices.IndexFunc(live, func(f gdrive.DriveFile) bool { return f.ID == preferredID }); i >= 0 {
 		target = live[i]
 	}
-	if _, err := e.pushExistingLocalFile(ctx, relPath, target.ID, "", st, data, shaHex, md5Hex); err != nil {
+	pushed, err := e.pushExistingLocalFile(ctx, relPath, target.ID, target.HeadRevisionID, target.HeadRevisionID, st, data, shaHex, md5Hex)
+	if err != nil {
 		return err
+	}
+	if !pushed {
+		return fmt.Errorf("%s changed on Drive while uploading the local version; review the conflict again", relPath)
 	}
 	e.trashDuplicateDriveFiles(ctx, relPath, live, target.ID)
 	return nil

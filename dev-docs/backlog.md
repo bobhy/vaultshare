@@ -69,6 +69,9 @@ Single living list of open bugs, deferred improvements, and documentation tasks.
   - When `cache.GetFoldersByPath(dir)` is empty in `findDriveFilesAtPath`, resolve non-trashed folder segments on Drive without creating folders (caching discovered `FolderRecord`s).
   - If `CreateFile` returns `gdrive.ErrAlreadyExists`, re-enqueue the path for reconciliation instead of failing the task.
 
+- [ ] **Revisit overall rename & folder-lifecycle handling design (`go/syncengine/localevents.go`, `drivefeed.go`, `coord_local.go`, `fakes_test.go`):**
+  - Re-evaluate and simplify the whole rename and folder model together: in-app file/folder renames, external `Delete`↔`Create` correlation, startup offline rename diff, Drive-side renames/moves, `EditPending` hold-down interaction, wildcard `recentLocalWrites` echo suppression, empty-folder cleanup (`TaskTrashEmptyFolder`), and related `B2.5` / `C8` / `C9` behaviors (including explicit folder tracking in `fakeVault`).
+
 - [ ] **B2.5 (`IR-M4`) Single Drive move on local folder rename (`go/syncengine/`):**
   - Replace per-file moves (`handleLocalFolderRename`) with one `MoveRenameFile` on the Drive folder plus a subtree path rewrite in `PutFolders` so the old Drive folder is not left behind.
 
@@ -93,4 +96,4 @@ Single living list of open bugs, deferred improvements, and documentation tasks.
 - [ ] **`drivecheck` review findings (`go/cmd/drivecheck/REVIEW-2026-12-02.md`, `go/cmd/drivecheck/main.go:23`):** fix the 3 bugs and 6 minor items before relying on another live assumption-check run.
 - [ ] **V1 → V2 coexistence / migration story (`CHANGES.md` Installation note):** decide whether V1 (`vault-share`) needs a point release or one-time migration path rather than relying only on manual disable + mutual-exclusion check.
 - [ ] **Presence >16 open views overflow (`go/syncengine/presence.go`):** Mechanism A caps each client's `vsp_*` value at 16 truncated 6-char view hashes (active view first, fitting the 124-byte `appProperties` limit). If overlap detection beyond 16 simultaneously visible panes is ever needed, spill overflow hashes into a secondary key or fallback sentinel file.
-- [ ] **Real Obsidian 2-vault multi-client smoke test (`tests/live/`):** Optional wall-clock smoke test driving `test1` + `test2` against real Google Drive to verify Obsidian `document.visibilityState` / `isShown()`, Wasm RPCs, and live `appProperties` delivery (deferred; 3-client behavioral & traffic E2E is covered on `synctest` in `go/syncengine/live_e2e_test.go`).
+- [ ] **Real Obsidian 2-vault multi-client smoke test (`tests/live/`):** Optional wall-clock smoke test driving `test1` + `test2` against real Google Drive to verify Obsidian `document.visibilityState` / `isShown()`, Wasm RPCs, and live `appProperties` delivery (deferred; 3-client behavioral & traffic E2E is covered on `synctest` in `go/syncengine/live_e2e_test.go`, `live_single_e2e_test.go`, and `live_multi_e2e_test.go`).

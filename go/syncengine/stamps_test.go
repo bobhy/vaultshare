@@ -274,3 +274,55 @@ func TestLostWriteDetection(t *testing.T) {
 		h.AssertConverged("1-A", "2-B", "3-B")
 	})
 }
+
+// TestManualKeepLocalStampsResolvedDriveHead verifies that manual "Keep local"
+// stamps the upload with the Drive head revision it explicitly overrides, so
+// peers do not misinterpret the resolution as a C3 lost write.
+func TestManualKeepLocalStampsResolvedDriveHead(t *testing.T) {
+	ctx := context.Background()
+	cfg := settings.DefaultSettings()
+	cfg.SyncResolution = []string{settings.ResolutionMerge, settings.ResolutionManual}
+	h := newHarness(t, "A", "B")
+	a, b := h.Device("A"), h.Device("B")
+	if err := a.eng.UpdateSettings(ctx, cfg); err != nil {
+		t.Fatalf("A UpdateSettings: %v", err)
+	}
+	if err := b.eng.UpdateSettings(ctx, cfg); err != nil {
+		t.Fatalf("B UpdateSettings: %v", err)
+	}
+	idA := a.eng.cache.ClientID().ID
+
+	h.Edit(a, "pic.png", "\x89PNG\r\n\x1a\n\x00v0")
+	h.Settle()
+
+	h.Offline(a)
+	h.Edit(a, "pic.png", "\x89PNG\r\n\x1a\n\x00vA")
+	h.Edit(b, "pic.png", "\x89PNG\r\n\x1a\n\x00vB")
+	h.Settle()
+	headB := h.drive.fileNamed(t, "pic.png")
+
+	h.Online(a)
+	h.Settle()
+	conflicts := a.eng.ListConflicts()
+	if len(conflicts) != 1 || conflicts[0].Path != "pic.png" || conflicts[0].Kind != syncstate.ConflictVersions {
+		t.Fatalf("expected ConflictVersions on A for pic.png, got %+v", conflicts)
+	}
+
+	if err := a.eng.ResolveVersionConflict(ctx, settings.ResolveVersionConflictRequest{
+		Path:   "pic.png",
+		Winner: "local",
+	}); err != nil {
+		t.Fatalf("ResolveVersionConflict: %v", err)
+	}
+	resolved := h.drive.fileNamed(t, "pic.png")
+	wantStamp := syncstate.Stamp{Client: idA, Base: headB.HeadRevisionID}
+	if resolved.Write == nil || *resolved.Write != wantStamp {
+		t.Fatalf("manual Keep local stamp = %+v, want %+v", resolved.Write, wantStamp)
+	}
+
+	h.Settle()
+	if c := b.eng.ListConflicts(); len(c) != 0 {
+		t.Fatalf("B reopened conflicts after manual Keep local: %+v", c)
+	}
+	h.AssertConverged("vA")
+}

@@ -334,7 +334,7 @@ func (e *Engine) resolvePathLocked(ctx context.Context, relPath string) error {
 		driveChanged := !driveMatchesBaseline(driveFiles[0], rec.LastSynced)
 		switch {
 		case localChanged && !driveChanged:
-			_, err := e.pushExistingLocalFile(ctx, relPath, driveFiles[0].ID, driveFiles[0].HeadRevisionID, localStat, localData, localSHA, localMD5)
+			_, err := e.pushExistingLocalFile(ctx, relPath, driveFiles[0].ID, driveFiles[0].HeadRevisionID, "", localStat, localData, localSHA, localMD5)
 			return err
 		case !localChanged && driveChanged:
 			err := e.pullDriveFile(ctx, relPath, driveFiles[0], pullOptions{
@@ -526,10 +526,12 @@ func (e *Engine) pushNewLocalFile(
 // pushExistingLocalFile uploads local content into driveFileID. When
 // expectedHeadRev is set and the Drive file has moved on, vanished, or been
 // trashed, it re-enqueues the path instead and reports pushed=false, so callers
-// skip follow-up steps such as trashing duplicates.
+// skip follow-up steps such as trashing duplicates. When stampBase is non-empty,
+// it stamps the upload as overriding that Drive head revision (used by conflict
+// resolution); otherwise it uses the path's synced baseline revision.
 func (e *Engine) pushExistingLocalFile(
 	ctx context.Context,
-	relPath, driveFileID, expectedHeadRev string,
+	relPath, driveFileID, expectedHeadRev, stampBase string,
 	st LocalStat,
 	data []byte,
 	shaHex, md5Hex string,
@@ -553,8 +555,12 @@ func (e *Engine) pushExistingLocalFile(
 	}
 
 	mimeType := gdrive.ContentMimeType(relPath)
+	stamp := e.baselineStamp(relPath)
+	if stampBase != "" {
+		stamp = e.stamp(stampBase)
+	}
 	e.recordDriveEcho(driveFileID, md5Hex)
-	updated, err := e.drive.UpdateFile(ctx, driveFileID, mimeType, st.MTimeMs, data, e.baselineStamp(relPath))
+	updated, err := e.drive.UpdateFile(ctx, driveFileID, mimeType, st.MTimeMs, data, stamp)
 	if err != nil {
 		e.handleIOError(err, "UpdateFile "+relPath)
 		return false, err
@@ -868,7 +874,7 @@ func (e *Engine) resolveByTimestamp(
 
 	if localWins {
 		primary := pickPrimaryDriveFile(driveFiles)
-		pushed, err := e.pushExistingLocalFile(ctx, relPath, primary.ID, primary.HeadRevisionID, localStat, localData, localSHA, localMD5)
+		pushed, err := e.pushExistingLocalFile(ctx, relPath, primary.ID, primary.HeadRevisionID, primary.HeadRevisionID, localStat, localData, localSHA, localMD5)
 		if err != nil || !pushed {
 			return err
 		}
@@ -905,7 +911,7 @@ func (e *Engine) resolveKeepLocal(
 		}
 	} else {
 		primary := pickPrimaryDriveFile(driveFiles)
-		pushed, err := e.pushExistingLocalFile(ctx, relPath, primary.ID, primary.HeadRevisionID, localStat, localData, localSHA, localMD5)
+		pushed, err := e.pushExistingLocalFile(ctx, relPath, primary.ID, primary.HeadRevisionID, primary.HeadRevisionID, localStat, localData, localSHA, localMD5)
 		if err != nil || !pushed {
 			return err
 		}

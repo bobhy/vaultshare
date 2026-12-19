@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"maps"
@@ -342,15 +343,16 @@ type liveHarnessOpts struct {
 }
 
 type liveClient struct {
-	name    string
-	eng     *Engine
-	vault   *fakeVault
-	drive   *recordingDrive
-	auth    *fakeAuth
-	sink    *fakeSink
-	store   syncstate.Store
-	cfg     settings.PluginSettings
-	selfKey string
+	name        string
+	eng         *Engine
+	vault       *fakeVault
+	drive       *recordingDrive
+	auth        *fakeAuth
+	sink        *fakeSink
+	store       syncstate.Store
+	cfg         settings.PluginSettings
+	selfKey     string
+	eventCancel context.CancelFunc
 }
 
 type liveHarness struct {
@@ -358,6 +360,7 @@ type liveHarness struct {
 	ctx         context.Context
 	start       time.Time
 	feedDelay   time.Duration
+	cfg         settings.PluginSettings
 	drive       *fakeDrive
 	log         *trafficLog
 	clients     []*liveClient
@@ -404,6 +407,7 @@ func newLiveHarness(t *testing.T, opts liveHarnessOpts) *liveHarness {
 	if opts.Settings != nil {
 		cfg = *opts.Settings
 	}
+	h.cfg = cfg
 
 	specs := opts.Clients
 	if specs == nil {
@@ -604,6 +608,7 @@ func (h *liveHarness) addClient(
 		cfg:     cfg,
 		selfKey: presenceKey(eng.cache.ClientID().ID),
 	}
+	h.bindRenameEcho(c)
 	h.MarkGatePollExempt(c)
 
 	if len(sp.OpenViews) > 0 {
@@ -616,6 +621,86 @@ func (h *liveHarness) addClient(
 		eng.SetVisible(sp.Visible)
 	}
 	return c
+}
+
+// bindRenameEcho wires fakeVault.onRename to asynchronously deliver a rename
+// VaultEvent to c's current engine (mimicking Obsidian's vault.on('rename') so
+// Drive-mirrored renames consume their wildcard local echo naturally).
+func (h *liveHarness) bindRenameEcho(c *liveClient) {
+	if c.eventCancel != nil {
+		c.eventCancel()
+	}
+	evCtx, cancel := context.WithCancel(h.ctx)
+	c.eventCancel = cancel
+	h.t.Cleanup(cancel)
+	eng := c.eng
+	c.vault.mu.Lock()
+	c.vault.onRename = func(oldPath, newPath string, mtimeMs int64) {
+		go func() {
+			select {
+			case <-time.After(time.Millisecond):
+				_ = eng.OnVaultEvent(evCtx, settings.VaultEventPayload{
+					Kind:    "rename",
+					OldPath: oldPath,
+					Path:    newPath,
+					MTimeMs: mtimeMs,
+				})
+			case <-evCtx.Done():
+			}
+		}()
+	}
+	c.vault.mu.Unlock()
+}
+
+// AddClient dynamically joins a client (typically a fresh late-joining client
+// with PreSyncWithDrive == false) while existing clients are already running.
+func (h *liveHarness) AddClient(sp liveClientSpec) *liveClient {
+	h.t.Helper()
+	initialToken, _ := h.drive.GetStartPageToken(h.ctx)
+	c := h.addClient(sp, h.cfg, nil, nil, initialToken)
+	h.clients = append(h.clients, c)
+	synctest.Wait()
+	return c
+}
+
+// ConfirmInitialSync exempts the gate-opening poll and confirms c's initial sync policy.
+func (h *liveHarness) ConfirmInitialSync(c *liveClient, req settings.ConfirmInitialSyncRequest) error {
+	h.MarkGatePollExempt(c)
+	err := c.eng.ConfirmInitialSync(h.ctx, req)
+	synctest.Wait()
+	return err
+}
+
+// RenameFolder renames every file under oldDir/ to newDir/ in c's vault and
+// emits a single folder rename VaultEvent.
+func (h *liveHarness) RenameFolder(c *liveClient, oldDir, newDir string) {
+	h.t.Helper()
+	oldPrefix := normalizeRelPath(oldDir) + "/"
+	newPrefix := normalizeRelPath(newDir) + "/"
+	c.vault.mu.Lock()
+	var targets []string
+	for p := range c.vault.files {
+		if strings.HasPrefix(p, oldPrefix) {
+			targets = append(targets, p)
+		}
+	}
+	c.vault.mu.Unlock()
+	sort.Strings(targets)
+	for _, p := range targets {
+		np := newPrefix + strings.TrimPrefix(p, oldPrefix)
+		if err := c.vault.RenameQuiet(p, np); err != nil {
+			h.t.Fatalf("%s: RenameFolder %s -> %s: %v", c.name, p, np, err)
+		}
+	}
+	if err := c.eng.OnVaultEvent(h.ctx, settings.VaultEventPayload{
+		Kind:     "rename",
+		OldPath:  oldDir,
+		Path:     newDir,
+		IsFolder: true,
+	}); err != nil {
+		h.t.Fatalf("%s: OnVaultEvent folder rename(%s -> %s): %v", c.name, oldDir, newDir, err)
+	}
+	synctest.Wait()
 }
 
 func (h *liveHarness) Client(name string) *liveClient {
@@ -684,7 +769,7 @@ func (h *liveHarness) Delete(c *liveClient, relPath string) {
 
 func (h *liveHarness) Rename(c *liveClient, oldPath, newPath string) {
 	h.t.Helper()
-	if err := c.vault.Rename(h.ctx, oldPath, newPath); err != nil {
+	if err := c.vault.RenameQuiet(oldPath, newPath); err != nil {
 		h.t.Fatalf("%s: Rename(%s -> %s): %v", c.name, oldPath, newPath, err)
 	}
 	if err := c.eng.OnVaultEvent(h.ctx, settings.VaultEventPayload{Kind: "rename", OldPath: oldPath, Path: newPath}); err != nil {
@@ -752,6 +837,9 @@ func (h *liveHarness) RestoreNetwork(c *liveClient) {
 // same vault, drive, auth, sink, and store (simulating an Obsidian restart).
 func (h *liveHarness) Restart(c *liveClient, visible bool) {
 	h.t.Helper()
+	if c.eventCancel != nil {
+		c.eventCancel()
+	}
 	c.eng.Close()
 	newEng := NewEngine(EngineDeps{
 		Vault:       c.vault,
@@ -764,6 +852,7 @@ func (h *liveHarness) Restart(c *liveClient, visible bool) {
 	})
 	h.t.Cleanup(newEng.Close)
 	c.eng = newEng
+	h.bindRenameEcho(c)
 	h.MarkSessionReset(c)
 	h.MarkGatePollExempt(c)
 	if err := newEng.Start(h.ctx, c.cfg, harnessVaultName, true); err != nil {
@@ -1023,6 +1112,12 @@ func checkTrafficInvariantsWithResets(
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].At < sorted[j].At })
 
 	for _, call := range sorted {
+		if call.Err != nil && errors.Is(call.Err, gdrive.ErrOffline) {
+			delete(hasLastActivePatch, call.Client)
+			delete(lastActivePatch, call.Client)
+			delete(sawClobber, call.Client)
+			continue
+		}
 		switch call.Op {
 		case "ListChanges":
 			if call.Err == nil && feedDelay > 0 {

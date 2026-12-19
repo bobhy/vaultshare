@@ -589,7 +589,7 @@ Written in the same request as the change they describe. Keys are short because 
 | Key | Set by | Value |
 | :--- | :--- | :--- |
 | `vsw` | `CreateFile`, `UpdateFile` | Writer: `meta["clientId"]` of the uploading client. |
-| `vsb` | `CreateFile`, `UpdateFile` | Base: the `headRevisionId` the uploaded content was derived from (the client's baseline at upload; empty on create; for a merge, the Drive head that was merged in). |
+| `vsb` | `CreateFile`, `UpdateFile` | Base: the `headRevisionId` the uploaded content was derived from (the client's baseline at upload; empty on create; for a conflict resolution uploading over a Drive head — merge, manual Keep local, `keepLocal`, `keepNewest`/`keepOldest` local win, or `preferLocal` — the Drive head that was resolved/overridden). |
 | `vst` | `TrashFile` | Trasher: `clientId` of the client that trashed the file. Cleared (`null`) by `UntrashFile` and by any content upload. |
 | `vstb` | `TrashFile` | The `headRevisionId` the trashing client had as its baseline. Cleared with `vst`. |
 

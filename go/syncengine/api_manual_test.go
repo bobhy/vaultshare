@@ -3,6 +3,7 @@ package syncengine
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 
 	"vaultshare/go/merge"
@@ -189,6 +190,59 @@ func TestResolveVersionConflictMergeAndValidation(t *testing.T) {
 			t.Fatalf("expected backtick conflict markers for 2-way divergent merge: %q", got)
 		}
 	})
+}
+
+func TestResolveVersionConflictKeepLocalAbortsWhenDriveChanged(t *testing.T) {
+	ctx := context.Background()
+	eng, v, d, _ := startedEngine(t, settings.DefaultSettings())
+	v.SetFile("note.md", "local choice\n", 1_700_000_000_100)
+	primary := d.SeedFile(d.rootID, "note.md", "drive-v1\n", 1_700_000_000_200, "r1")
+	dup := d.SeedFile(d.rootID, "note.md", "drive-dup\n", 1_700_000_000_250, "r2")
+	if err := eng.cache.PutFile(ctx, syncstate.FileRecord{
+		Path: "note.md",
+		Conflict: &syncstate.ConflictState{
+			Kind:         syncstate.ConflictVersions,
+			Summary:      "2 Drive versions in conflict",
+			DetectedAtMs: 1_700_000_000_300,
+		},
+		DriveVersions: []syncstate.DriveVersionState{driveFileToState(primary), driveFileToState(dup)},
+	}); err != nil {
+		t.Fatalf("seed conflict record: %v", err)
+	}
+
+	var uploads int
+	d.SetBeforeUpdateHook(func(string) { uploads++ })
+	var once sync.Once
+	d.mu.Lock()
+	d.onGetFileMeta = func(fileID string) {
+		if fileID != primary.ID {
+			return
+		}
+		once.Do(func() {
+			d.UpdateRemoteFile(primary.ID, "newer-remote\n", 1_700_000_000_900)
+		})
+	}
+	d.mu.Unlock()
+
+	err := eng.ResolveVersionConflict(ctx, settings.ResolveVersionConflictRequest{
+		Path:   "note.md",
+		Winner: "local",
+	})
+	if err == nil || !strings.Contains(err.Error(), "changed on Drive") {
+		t.Fatalf("expected error containing %q, got %v", "changed on Drive", err)
+	}
+	if uploads != 0 {
+		t.Fatalf("expected 0 uploads after abort, got %d", uploads)
+	}
+	if dupMeta, found, _ := d.GetFileMeta(ctx, dup.ID); !found || dupMeta.Trashed {
+		t.Fatalf("expected duplicate %s kept untrashed on abort, found=%v trashed=%v", dup.ID, found, dupMeta.Trashed)
+	}
+	if !eng.isQueuedForTest("note.md") {
+		t.Fatalf("expected note.md re-queued after pre-upload abort")
+	}
+	if conflicts := eng.ListConflicts(); len(conflicts) != 1 || conflicts[0].Path != "note.md" {
+		t.Fatalf("expected conflict on note.md preserved, got %+v", conflicts)
+	}
 }
 
 func TestPullDownloadsBeforeEnteringOpenFileLock(t *testing.T) {
