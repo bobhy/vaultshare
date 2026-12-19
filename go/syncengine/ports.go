@@ -2,6 +2,7 @@ package syncengine
 
 import (
 	"context"
+	"time"
 
 	"vaultshare/go/gdrive"
 	"vaultshare/go/settings"
@@ -48,6 +49,12 @@ type DrivePort interface {
 	// UntrashFile restores fileID from the Drive trash and returns its refreshed
 	// metadata; the result may still be trashed if a parent folder is.
 	UntrashFile(ctx context.Context, fileID string) (gdrive.DriveFile, error)
+	// PatchAppProperties updates appProperties on fileID without clobbering
+	// sibling keys; nil values delete those keys.
+	PatchAppProperties(ctx context.Context, fileID string, props map[string]*string) (gdrive.DriveFile, error)
+	// ServerClockOffset returns the last observed Drive server-minus-local clock
+	// offset derived from HTTP Date response headers.
+	ServerClockOffset() time.Duration
 	// AccountID returns the signed-in Google account's Drive permission ID.
 	AccountID(ctx context.Context) (string, error)
 	EnsureFolderPath(ctx context.Context, rootID, relDir string) (folderID string, created []syncstate.FolderRecord, err error)

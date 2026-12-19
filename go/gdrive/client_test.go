@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -589,6 +591,199 @@ func TestDriveHelpers(t *testing.T) {
 		}
 		if got := splitFolderPath("/a//b/c/"); len(got) != 3 || got[0] != "a" || got[2] != "c" {
 			t.Fatalf("splitFolderPath = %v", got)
+		}
+	})
+}
+
+func TestDriveFileVersionAndAppPropertiesAndFields(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("unmarshals string, numeric, empty, and null version while preserving AppProperties", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			payload string
+			wantVer int64
+		}{
+			{"string version", `{"id":"f1","version":"42","appProperties":{"vsw":"c1","vsb":"r1","vsp_abcd1234":"1700000000:abc123"}}`, 42},
+			{"numeric version", `{"id":"f1","version":7}`, 7},
+			{"empty string version", `{"id":"f1","version":""}`, 0},
+			{"null version", `{"id":"f1","version":null}`, 0},
+			{"omitted version", `{"id":"f1"}`, 0},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var df DriveFile
+				if err := json.Unmarshal([]byte(tc.payload), &df); err != nil {
+					t.Fatalf("Unmarshal: %v", err)
+				}
+				if df.Version != tc.wantVer {
+					t.Fatalf("Version = %d, want %d", df.Version, tc.wantVer)
+				}
+				if tc.name == "string version" {
+					wantProps := map[string]string{"vsw": "c1", "vsb": "r1", "vsp_abcd1234": "1700000000:abc123"}
+					if !reflect.DeepEqual(df.AppProperties, wantProps) {
+						t.Fatalf("AppProperties = %#v, want %#v", df.AppProperties, wantProps)
+					}
+					if df.Write == nil || df.Write.Client != "c1" || df.Write.Base != "r1" {
+						t.Fatalf("Write stamp = %+v", df.Write)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("fileFields includes version in GetFileMeta request", func(t *testing.T) {
+		var gotFields string
+		client, _, _ := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/drive/v3/files/f-1" {
+				gotFields = r.URL.Query().Get("fields")
+				writeJSON(w, map[string]any{"id": "f-1", "version": "9"})
+				return
+			}
+			http.NotFound(w, r)
+		})
+		meta, found, err := client.GetFileMeta(ctx, "f-1")
+		if err != nil || !found || meta.Version != 9 {
+			t.Fatalf("GetFileMeta = (%+v, %v, %v)", meta, found, err)
+		}
+		if !strings.Contains(gotFields, "version") {
+			t.Fatalf("fields = %q, want version included", gotFields)
+		}
+	})
+}
+
+func TestServerClockOffsetAndServerNow(t *testing.T) {
+	ctx := context.Background()
+	localNow := time.Date(2026, 12, 18, 22, 0, 0, 0, time.UTC)
+	var dateHeader string
+
+	client, _, _ := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/drive/v3/files/f-1" {
+			if dateHeader != "" {
+				w.Header().Set("Date", dateHeader)
+			}
+			writeJSON(w, map[string]any{"id": "f-1"})
+			return
+		}
+		http.NotFound(w, r)
+	})
+	client.now = func() time.Time { return localNow }
+
+	if off := client.ServerClockOffset(); off != 0 {
+		t.Fatalf("initial ServerClockOffset = %v, want 0", off)
+	}
+	if got := client.ServerNow(); !got.Equal(localNow) {
+		t.Fatalf("initial ServerNow = %v, want %v", got, localNow)
+	}
+
+	dateHeader = localNow.Add(45 * time.Second).Format(http.TimeFormat)
+	if _, _, err := client.GetFileMeta(ctx, "f-1"); err != nil {
+		t.Fatal(err)
+	}
+	if off := client.ServerClockOffset(); off != 45*time.Second {
+		t.Fatalf("+45s offset = %v, want 45s", off)
+	}
+	if got := client.ServerNow(); !got.Equal(localNow.Add(45 * time.Second)) {
+		t.Fatalf("ServerNow(+45s) = %v", got)
+	}
+
+	dateHeader = localNow.Add(-30 * time.Second).Format(http.TimeFormat)
+	if _, _, err := client.GetFileMeta(ctx, "f-1"); err != nil {
+		t.Fatal(err)
+	}
+	if off := client.ServerClockOffset(); off != -30*time.Second {
+		t.Fatalf("-30s offset = %v, want -30s", off)
+	}
+
+	// Malformed Date leaves the last valid offset intact.
+	dateHeader = "not-a-valid-date"
+	if _, _, err := client.GetFileMeta(ctx, "f-1"); err != nil {
+		t.Fatal(err)
+	}
+	if off := client.ServerClockOffset(); off != -30*time.Second {
+		t.Fatalf("after malformed Date offset = %v, want -30s preserved", off)
+	}
+}
+
+func TestPatchAppProperties(t *testing.T) {
+	ctx := context.Background()
+	strPtr := func(s string) *string { return &s }
+
+	t.Run("serializes nil as JSON null and returns updated Version and AppProperties", func(t *testing.T) {
+		var gotMethod, gotPath, gotFields string
+		var gotBody map[string]any
+		client, _, _ := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
+			gotMethod = r.Method
+			gotPath = r.URL.Path
+			gotFields = r.URL.Query().Get("fields")
+			if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			writeJSON(w, map[string]any{
+				"id":            "root-1",
+				"version":       "12",
+				"appProperties": map[string]string{"vsp_a": "100:h1", "vsp_keep": "99:"},
+			})
+		})
+
+		updated, err := client.PatchAppProperties(ctx, "root-1", map[string]*string{
+			"vsp_a":   strPtr("100:h1"),
+			"vsp_old": nil,
+		})
+		if err != nil {
+			t.Fatalf("PatchAppProperties: %v", err)
+		}
+		if gotMethod != http.MethodPatch || gotPath != "/drive/v3/files/root-1" {
+			t.Fatalf("request = %s %s", gotMethod, gotPath)
+		}
+		if !strings.Contains(gotFields, "version") || !strings.Contains(gotFields, "appProperties") {
+			t.Fatalf("fields = %q", gotFields)
+		}
+		wantProps := map[string]any{"vsp_a": "100:h1", "vsp_old": nil}
+		if !reflect.DeepEqual(gotBody["appProperties"], wantProps) {
+			t.Fatalf("sent appProperties = %#v, want %#v", gotBody["appProperties"], wantProps)
+		}
+		if updated.Version != 12 || updated.AppProperties["vsp_keep"] != "99:" || updated.AppProperties["vsp_a"] != "100:h1" {
+			t.Fatalf("updated = %+v", updated)
+		}
+	})
+
+	t.Run("enforces 124 UTF-8 byte boundary and validates inputs pre-flight", func(t *testing.T) {
+		var calls atomic.Int32
+		client, _, _ := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			writeJSON(w, map[string]any{"id": "root-1", "version": "2"})
+		})
+
+		// Exactly 124 ASCII bytes accepted (key=4, val=120).
+		if _, err := client.PatchAppProperties(ctx, "root-1", map[string]*string{"k123": strPtr(strings.Repeat("a", 120))}); err != nil {
+			t.Fatalf("124B ASCII rejected: %v", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("calls = %d, want 1", calls.Load())
+		}
+
+		// Invalid cases rejected with 0 additional HTTP requests.
+		invalid := []struct {
+			name   string
+			fileID string
+			props  map[string]*string
+		}{
+			{"empty fileID", "  ", map[string]*string{"k": strPtr("v")}},
+			{"empty map", "root-1", map[string]*string{}},
+			{"empty key", "root-1", map[string]*string{"": strPtr("v")}},
+			{"125B ASCII", "root-1", map[string]*string{"k123": strPtr(strings.Repeat("a", 121))}},
+			{"multi-byte UTF-8 > 124B", "root-1", map[string]*string{"k123": strPtr(strings.Repeat("é", 61))}}, // 4 + 122 = 126B
+		}
+		for _, tc := range invalid {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := client.PatchAppProperties(ctx, tc.fileID, tc.props); !errors.Is(err, ErrInvalidAppProperty) {
+					t.Fatalf("err = %v, want ErrInvalidAppProperty", err)
+				}
+			})
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("invalid patches sent HTTP requests: calls=%d, want 1", calls.Load())
 		}
 	})
 }

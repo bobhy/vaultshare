@@ -229,7 +229,7 @@ func TestStampsSentInTheSameRequest(t *testing.T) {
 // reject, or one with no client, fails before anything is sent.
 func TestInvalidStampRejectedBeforeAnyRequest(t *testing.T) {
 	ctx := context.Background()
-	tooLong := strings.Repeat("x", maxAppPropertyBytes)
+	tooLong := strings.Repeat("x", MaxAppPropertyBytes)
 	cases := []struct {
 		name string
 		call func(c *Client) error

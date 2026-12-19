@@ -392,3 +392,101 @@ func TestCacheQueriesDeletesAndWriteThroughRollback(t *testing.T) {
 		}
 	})
 }
+
+func TestViewHashAndCacheIndex(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("ViewHash format and determinism", func(t *testing.T) {
+		if got := ViewHash(""); got != "" {
+			t.Fatalf("ViewHash empty = %q, want empty", got)
+		}
+		h1 := ViewHash("1u8tGn9IJ8orpkxz6WWqGWs_DnRRHDZ2b")
+		h2 := ViewHash("1u8tGn9IJ8orpkxz6WWqGWs_DnRRHDZ2b")
+		if h1 != h2 {
+			t.Fatalf("ViewHash not deterministic: %q != %q", h1, h2)
+		}
+		if len(h1) != ViewHashLen {
+			t.Fatalf("len(ViewHash) = %d, want %d", len(h1), ViewHashLen)
+		}
+		for _, ch := range h1 {
+			isBase64URL := (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_'
+			if !isBase64URL {
+				t.Fatalf("ViewHash char %q is not base64url in %q", ch, h1)
+			}
+		}
+	})
+
+	t.Run("PathByViewHash stays in sync across Cache lifecycle", func(t *testing.T) {
+		store, cache := newLoadedCache(t)
+		h1, h2 := ViewHash("drv-1"), ViewHash("drv-dup")
+
+		rec := FileRecord{
+			Path: "Notes/A.md",
+			LastSynced: &SyncedBaseline{
+				DriveFileID: "drv-1",
+			},
+			DriveVersions: []DriveVersionState{
+				{FileID: "drv-1", Name: "A.md"},
+				{FileID: "drv-dup", Name: "A.md"},
+			},
+		}
+		if err := cache.PutFile(ctx, rec); err != nil {
+			t.Fatal(err)
+		}
+		if p, ok := cache.PathByViewHash(h1); !ok || p != "Notes/A.md" {
+			t.Fatalf("PathByViewHash(h1) = (%q, %v)", p, ok)
+		}
+		if p, ok := cache.PathByViewHash(h2); !ok || p != "Notes/A.md" {
+			t.Fatalf("PathByViewHash(h2) = (%q, %v)", p, ok)
+		}
+
+		// Reload populates reverse index from Store.
+		reloaded := reloadCache(t, store)
+		if p, ok := reloaded.PathByViewHash(h1); !ok || p != "Notes/A.md" {
+			t.Fatalf("reloaded PathByViewHash(h1) = (%q, %v)", p, ok)
+		}
+
+		// MigrateFilePath remaps surviving ID and evicts removed duplicate.
+		migrated := rec
+		migrated.DriveVersions = []DriveVersionState{{FileID: "drv-1", Name: "B.md"}}
+		if err := cache.MigrateFilePath(ctx, "Notes/A.md", "Notes/B.md", migrated); err != nil {
+			t.Fatal(err)
+		}
+		if p, ok := cache.PathByViewHash(h1); !ok || p != "Notes/B.md" {
+			t.Fatalf("after migrate PathByViewHash(h1) = (%q, %v)", p, ok)
+		}
+		if _, ok := cache.PathByViewHash(h2); ok {
+			t.Fatal("stale duplicate hash remained after MigrateFilePath")
+		}
+
+		// DeleteFile removes hash.
+		if err := cache.DeleteFile(ctx, "Notes/B.md"); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := cache.PathByViewHash(h1); ok {
+			t.Fatal("hash remained after DeleteFile")
+		}
+
+		// ResetSyncScope clears index.
+		if err := cache.PutFile(ctx, FileRecord{Path: "C.md", DriveFileIDs: []string{"drv-c"}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := cache.ResetSyncScope(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := cache.PathByViewHash(ViewHash("drv-c")); ok {
+			t.Fatal("hash remained after ResetSyncScope")
+		}
+
+		// ClearAll clears index.
+		if err := cache.PutFile(ctx, FileRecord{Path: "D.md", DriveFileIDs: []string{"drv-d"}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := cache.ClearAll(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := cache.PathByViewHash(ViewHash("drv-d")); ok {
+			t.Fatal("hash remained after ClearAll")
+		}
+	})
+}

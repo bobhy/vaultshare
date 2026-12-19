@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"path"
 	"slices"
 	"sort"
@@ -273,6 +274,8 @@ type fakeDrive struct {
 	onListChildren      func(folderID string)
 	onDownloadFile      func(fileID string)
 	onGetFileMeta       func(fileID string)
+	clockOffset         time.Duration
+	beforePatchAppProps func(fileID string, props map[string]*string) error
 
 	// recordFeed turns on the automatic change feed: every mutation appends an
 	// entry, and GetStartPageToken / ListChanges follow page tokens the way Drive
@@ -311,10 +314,10 @@ func newFakeDrive() *fakeDrive {
 		accountID:      "acct-1",
 	}
 	d.nodes[d.vaultShareID] = &fakeDriveNode{
-		file: gdrive.DriveFile{ID: d.vaultShareID, Name: "VaultShare", MimeType: gdrive.FolderMimeType},
+		file: gdrive.DriveFile{ID: d.vaultShareID, Name: "VaultShare", MimeType: gdrive.FolderMimeType, Version: 1},
 	}
 	d.nodes[d.rootID] = &fakeDriveNode{
-		file: gdrive.DriveFile{ID: d.rootID, Name: "MyVault", MimeType: gdrive.FolderMimeType, Parents: []string{d.vaultShareID}},
+		file: gdrive.DriveFile{ID: d.rootID, Name: "MyVault", MimeType: gdrive.FolderMimeType, Parents: []string{d.vaultShareID}, Version: 1},
 	}
 	return d
 }
@@ -331,6 +334,7 @@ func (d *fakeDrive) genRev() string {
 
 func cloneDriveFile(df gdrive.DriveFile) gdrive.DriveFile {
 	df.Parents = slices.Clone(df.Parents)
+	df.AppProperties = maps.Clone(df.AppProperties)
 	return df
 }
 
@@ -372,6 +376,7 @@ func (d *fakeDrive) SeedFolder(parentID, name string) gdrive.DriveFile {
 		Parents:      []string{parentID},
 		Trashed:      d.hasTrashedAncestorLocked(parentID),
 		ModifiedTime: formatFakeDriveTime(1_700_000_000_000),
+		Version:      1,
 	}
 	d.nodes[id] = &fakeDriveNode{file: df}
 	d.recordLocked(id)
@@ -402,6 +407,7 @@ func (d *fakeDrive) seedFileLocked(parentID, name string, data []byte, mtimeMs i
 		MD5Checksum:    hex.EncodeToString(m[:]),
 		SHA256Checksum: hex.EncodeToString(s[:]),
 		HeadRevisionID: headRev,
+		Version:        1,
 	}
 	d.nodes[id] = &fakeDriveNode{
 		file:      df,
@@ -433,6 +439,7 @@ func (d *fakeDrive) updateRemoteFileLocked(fileID, content string, mtimeMs int64
 	n.file.MD5Checksum = hex.EncodeToString(m[:])
 	n.file.SHA256Checksum = hex.EncodeToString(s[:])
 	n.file.HeadRevisionID = rev
+	n.file.Version++
 	if clearWrite {
 		n.file.Write = nil
 	}
@@ -630,6 +637,7 @@ func (d *fakeDrive) UpdateFile(_ context.Context, fileID, mimeType string, mtime
 	n.file.MD5Checksum = hex.EncodeToString(m[:])
 	n.file.SHA256Checksum = hex.EncodeToString(sh[:])
 	n.file.HeadRevisionID = rev
+	n.file.Version++
 	if mimeType != "" {
 		n.file.MimeType = mimeType
 	}
@@ -657,6 +665,7 @@ func (d *fakeDrive) MoveRenameFile(_ context.Context, fileID, newParentID, _, ne
 	if newName != "" {
 		n.file.Name = newName
 	}
+	n.file.Version++
 	d.recordLocked(fileID)
 	return cloneDriveFile(n.file), nil
 }
@@ -700,6 +709,7 @@ func (d *fakeDrive) setTrashedLocked(id string, trashed bool) {
 	}
 	n.file.Trashed = trashed
 	n.file.ExplicitlyTrashed = trashed
+	n.file.Version++
 	if !trashed {
 		n.file.Trash = nil // untrash clears the trash stamp
 	}
@@ -738,10 +748,74 @@ func (d *fakeDrive) UntrashFile(_ context.Context, fileID string) (gdrive.DriveF
 	n.file.Trash = nil
 	parentTrashed := len(n.file.Parents) > 0 && d.hasTrashedAncestorLocked(n.file.Parents[0])
 	n.file.Trashed = parentTrashed
+	n.file.Version++
 	d.recordLocked(fileID)
 	if !parentTrashed {
 		d.inheritTrashLocked(fileID, false)
 	}
+	return cloneDriveFile(n.file), nil
+}
+
+// ServerClockOffset returns the configured simulated server-minus-local offset.
+func (d *fakeDrive) ServerClockOffset() time.Duration {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.clockOffset
+}
+
+// PatchAppProperties models live test V7 semantics: pre-flight byte-limit
+// validation, merge with nil-deletion, 30-key cap (HTTP 403), monotonic
+// Version bump, ModifiedTime advance, and feed entry emission even on no-ops.
+func (d *fakeDrive) PatchAppProperties(_ context.Context, fileID string, props map[string]*string) (gdrive.DriveFile, error) {
+	d.mu.Lock()
+	hook := d.beforePatchAppProps
+	d.mu.Unlock()
+	if hook != nil {
+		if err := hook(fileID, props); err != nil {
+			return gdrive.DriveFile{}, err
+		}
+	}
+	if strings.TrimSpace(fileID) == "" {
+		return gdrive.DriveFile{}, fmt.Errorf("%w: empty fileID", gdrive.ErrInvalidAppProperty)
+	}
+	if err := gdrive.ValidateAppProperties(props); err != nil {
+		return gdrive.DriveFile{}, err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n, ok := d.nodes[fileID]
+	if !ok {
+		return gdrive.DriveFile{}, &gdrive.APIError{StatusCode: 404, Message: "File not found: " + fileID}
+	}
+	merged := maps.Clone(n.file.AppProperties)
+	if merged == nil {
+		merged = make(map[string]string, len(props))
+	}
+	for k, v := range props {
+		if v == nil {
+			delete(merged, k)
+		} else {
+			merged[k] = *v
+		}
+	}
+	if len(merged) > gdrive.MaxAppPropertyKeys {
+		return gdrive.DriveFile{}, &gdrive.APIError{
+			StatusCode: 403,
+			Message:    `{"error":{"code":403,"errors":[{"reason":"propertyCountLimitExceeded"}]}}`,
+		}
+	}
+	if len(merged) == 0 {
+		n.file.AppProperties = nil
+	} else {
+		n.file.AppProperties = merged
+	}
+	n.file.Version++
+	nextMs := time.Now().UnixMilli()
+	if prev, err := time.Parse(time.RFC3339Nano, n.file.ModifiedTime); err == nil && prev.UnixMilli() >= nextMs {
+		nextMs = prev.UnixMilli() + 1
+	}
+	n.file.ModifiedTime = formatFakeDriveTime(nextMs)
+	d.recordLocked(fileID)
 	return cloneDriveFile(n.file), nil
 }
 
@@ -797,6 +871,7 @@ func (d *fakeDrive) EnsureFolderPath(_ context.Context, rootID, relDir string) (
 				Parents:      []string{curID},
 				Trashed:      d.hasTrashedAncestorLocked(curID),
 				ModifiedTime: modTime,
+				Version:      1,
 			}
 			d.nodes[id] = &fakeDriveNode{file: df}
 			d.recordLocked(id)
@@ -887,8 +962,7 @@ func (d *fakeDrive) ListChanges(_ context.Context, pageToken string) (gdrive.Cha
 			out = append(out, gdrive.ChangeItem{FileID: e.fileID, Removed: true})
 			continue
 		}
-		f := n.file
-		f.Parents = slices.Clone(f.Parents)
+		f := cloneDriveFile(n.file)
 		out = append(out, gdrive.ChangeItem{FileID: e.fileID, File: &f})
 	}
 	if next != "" {

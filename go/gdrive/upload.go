@@ -258,6 +258,7 @@ func (c *Client) initResumableSession(
 			}
 			continue
 		}
+		c.recordServerDate(resp.Header)
 		body, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 
@@ -396,6 +397,7 @@ func (c *Client) putOnce(
 	if err != nil {
 		return 0, nil, nil, err
 	}
+	c.recordServerDate(resp.Header)
 	respBody, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	return resp.StatusCode, respBody, resp.Header, nil

@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"vaultshare/go/syncstate"
@@ -27,7 +28,7 @@ const (
 	FolderMimeType     = "application/vnd.google-apps.folder"
 	googleAppsPrefix   = "application/vnd.google-apps."
 	vaultShareRootName = "VaultShare"
-	fileFields         = "id,name,mimeType,parents,trashed,explicitlyTrashed,modifiedTime,size,md5Checksum,sha256Checksum,headRevisionId,appProperties"
+	fileFields         = "id,name,mimeType,parents,trashed,explicitlyTrashed,modifiedTime,size,md5Checksum,sha256Checksum,headRevisionId,version,appProperties"
 )
 
 // ErrAlreadyExists is returned by CreateFile when a file with the same name
@@ -88,7 +89,13 @@ type DriveFile struct {
 	Size           string   `json:"size"`
 	MD5Checksum    string   `json:"md5Checksum"`
 	SHA256Checksum string   `json:"sha256Checksum"`
-	HeadRevisionID string   `json:"headRevisionId"`
+	HeadRevisionID string `json:"headRevisionId"`
+	// Version is Drive's monotonically increasing resource version (returned as a
+	// stringified integer by the API).
+	Version int64 `json:"version,string,omitempty"`
+	// AppProperties holds the raw appProperties map returned by Drive, private
+	// to this app's OAuth client.
+	AppProperties map[string]string `json:"appProperties,omitempty"`
 	// ExplicitlyTrashed is true when the file itself was trashed, false when it
 	// only inherits Trashed from a parent folder.
 	ExplicitlyTrashed bool `json:"explicitlyTrashed"`
@@ -99,19 +106,25 @@ type DriveFile struct {
 	Trash *syncstate.Stamp `json:"-"`
 }
 
-// UnmarshalJSON decodes a Drive file resource and parses its stamps out of
+// UnmarshalJSON decodes a Drive file resource, preserves raw AppProperties,
+// parses string or numeric version values, and extracts stamps out of
 // appProperties, ignoring keys it doesn't know.
 func (f *DriveFile) UnmarshalJSON(data []byte) error {
 	type plain DriveFile // same fields, without this method
 	var raw struct {
 		plain
-		AppProperties map[string]string `json:"appProperties"`
+		RawVersion json.RawMessage `json:"version"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
 	*f = DriveFile(raw.plain)
-	f.Write, f.Trash = parseStamps(raw.AppProperties)
+	if vStr := strings.Trim(strings.TrimSpace(string(raw.RawVersion)), `"`); vStr != "" && vStr != "null" {
+		if v, err := strconv.ParseInt(vStr, 10, 64); err == nil {
+			f.Version = v
+		}
+	}
+	f.Write, f.Trash = parseStamps(f.AppProperties)
 	return nil
 }
 
@@ -172,6 +185,9 @@ type Client struct {
 
 	chunkSize int // configurable for tests; defaults to 4 MiB
 
+	serverClockOffsetNs atomic.Int64
+	now                 func() time.Time // optional test clock; defaults to time.Now
+
 	createMu    sync.Mutex
 	createLocks map[createKey]chan struct{}
 }
@@ -212,6 +228,39 @@ func NewClient(httpClient *http.Client, auth *TokenManager, retry RetryOptions) 
 func (c *Client) SetEndpoints(apiBase, uploadBase string) {
 	c.apiBase = strings.TrimRight(apiBase, "/")
 	c.uploadBase = strings.TrimRight(uploadBase, "/")
+}
+
+func (c *Client) nowFunc() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *Client) recordServerDate(headers http.Header) {
+	if headers == nil {
+		return
+	}
+	raw := strings.TrimSpace(headers.Get("Date"))
+	if raw == "" {
+		return
+	}
+	serverTime, err := http.ParseTime(raw)
+	if err != nil {
+		return
+	}
+	c.serverClockOffsetNs.Store(int64(serverTime.Sub(c.nowFunc())))
+}
+
+// ServerClockOffset returns the last observed Drive server-minus-local clock offset
+// derived from HTTP Date response headers (0 before any response with a valid Date).
+func (c *Client) ServerClockOffset() time.Duration {
+	return time.Duration(c.serverClockOffsetNs.Load())
+}
+
+// ServerNow returns the current time adjusted by ServerClockOffset.
+func (c *Client) ServerNow() time.Time {
+	return c.nowFunc().Add(c.ServerClockOffset())
 }
 
 // lockCreate acquires a context-aware single-flight lock for (parentID, name)
@@ -585,6 +634,35 @@ func (c *Client) UntrashFile(ctx context.Context, fileID string) (DriveFile, err
 	return meta, nil
 }
 
+// PatchAppProperties sends a metadata-only PATCH updating appProperties on
+// fileID. A nil value serializes as JSON null, deleting that key without
+// clobbering sibling keys. Validates key+value UTF-8 byte limits pre-flight.
+func (c *Client) PatchAppProperties(ctx context.Context, fileID string, props map[string]*string) (DriveFile, error) {
+	if strings.TrimSpace(fileID) == "" {
+		return DriveFile{}, fmt.Errorf("%w: empty fileID", ErrInvalidAppProperty)
+	}
+	if err := ValidateAppProperties(props); err != nil {
+		return DriveFile{}, err
+	}
+	payload, err := json.Marshal(map[string]any{"appProperties": props})
+	if err != nil {
+		return DriveFile{}, err
+	}
+	reqURL := fmt.Sprintf("%s/files/%s?fields=%s", c.apiBase, url.PathEscape(fileID), url.QueryEscape(fileFields))
+	status, respBody, err := c.doAuthenticated(ctx, http.MethodPatch, reqURL, map[string]string{"Content-Type": "application/json"}, payload)
+	if err != nil {
+		return DriveFile{}, err
+	}
+	if err := checkStatus(status, respBody); err != nil {
+		return DriveFile{}, err
+	}
+	var updated DriveFile
+	if err := json.Unmarshal(respBody, &updated); err != nil {
+		return DriveFile{}, fmt.Errorf("parse patched Drive file metadata: %w", err)
+	}
+	return updated, nil
+}
+
 type aboutUserResp struct {
 	User struct {
 		PermissionID string `json:"permissionId"`
@@ -756,6 +834,7 @@ func (c *Client) requestWithRetry(
 			}
 			continue
 		}
+		c.recordServerDate(resp.Header)
 
 		respBody, readErr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()

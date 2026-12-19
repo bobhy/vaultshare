@@ -2,6 +2,8 @@ package syncstate
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -12,7 +14,21 @@ import (
 	"vaultshare/go/settings"
 )
 
-const maxFolderWalkDepth = 128
+const (
+	maxFolderWalkDepth = 128
+	// ViewHashLen is the character length of a base64url truncated SHA-256 view hash (36 bits).
+	ViewHashLen = 6
+)
+
+// ViewHash computes the 6-character base64url (top 36 bits) SHA-256 hash of a
+// Drive file ID for compact presence advertisements. Returns "" for empty input.
+func ViewHash(driveFileID string) string {
+	if driveFileID == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(driveFileID))
+	return base64.RawURLEncoding.EncodeToString(sum[:5])[:ViewHashLen]
+}
 
 // Cache maintains an in-memory write-through projection of all 3 IndexedDB stores
 // and secondary lookup indexes. All Store+Cache writes serialize through writeGate
@@ -22,12 +38,13 @@ type Cache struct {
 	store     Store
 	writeGate chan struct{}
 
-	mu            sync.RWMutex
-	filesByPath   map[string]FileRecord
-	driveIDToPath map[string]string
-	foldersByID   map[string]FolderRecord
-	foldersByPath map[string][]FolderRecord
-	conflictPaths map[string]string
+	mu             sync.RWMutex
+	filesByPath    map[string]FileRecord
+	driveIDToPath  map[string]string
+	viewHashToPath map[string]string
+	foldersByID    map[string]FolderRecord
+	foldersByPath  map[string][]FolderRecord
+	conflictPaths  map[string]string
 
 	syncRoot     SyncRootMeta
 	changeToken  ChangeTokenMeta
@@ -43,11 +60,12 @@ func NewCache(store Store) *Cache {
 	return &Cache{
 		store:         store,
 		writeGate:     make(chan struct{}, 1),
-		filesByPath:   make(map[string]FileRecord),
-		driveIDToPath: make(map[string]string),
-		foldersByID:   make(map[string]FolderRecord),
-		foldersByPath: make(map[string][]FolderRecord),
-		conflictPaths: make(map[string]string),
+		filesByPath:    make(map[string]FileRecord),
+		driveIDToPath:  make(map[string]string),
+		viewHashToPath: make(map[string]string),
+		foldersByID:    make(map[string]FolderRecord),
+		foldersByPath:  make(map[string][]FolderRecord),
+		conflictPaths:  make(map[string]string),
 	}
 }
 
@@ -79,6 +97,7 @@ func (c *Cache) loadAllLocked(ctx context.Context) error {
 
 	filesByPath := make(map[string]FileRecord, len(snap.Files))
 	driveIDToPath := make(map[string]string, len(snap.Files))
+	viewHashToPath := make(map[string]string, len(snap.Files))
 	conflictPaths := make(map[string]string)
 
 	for _, rec := range snap.Files {
@@ -86,6 +105,9 @@ func (c *Cache) loadAllLocked(ctx context.Context) error {
 		filesByPath[rec.Path] = cloneFileRecord(rec)
 		for _, id := range rec.DriveFileIDs {
 			driveIDToPath[id] = rec.Path
+			if h := ViewHash(id); h != "" {
+				viewHashToPath[h] = rec.Path
+			}
 		}
 		if rec.Conflict != nil && rec.Conflict.Kind != "" {
 			conflictPaths[rec.Path] = rec.Conflict.Kind
@@ -134,6 +156,7 @@ func (c *Cache) loadAllLocked(ctx context.Context) error {
 	c.mu.Lock()
 	c.filesByPath = filesByPath
 	c.driveIDToPath = driveIDToPath
+	c.viewHashToPath = viewHashToPath
 	c.foldersByID = foldersByID
 	c.foldersByPath = foldersByPath
 	c.conflictPaths = conflictPaths
@@ -200,6 +223,15 @@ func (c *Cache) GetFileByDriveID(driveFileID string) (FileRecord, bool) {
 		return FileRecord{}, false
 	}
 	return cloneFileRecord(rec), true
+}
+
+// PathByViewHash resolves a 6-char ViewHash back to its vault path via the
+// in-memory reverse index.
+func (c *Cache) PathByViewHash(hash string) (string, bool) {
+	c.mu.RLock()
+	p, ok := c.viewHashToPath[hash]
+	c.mu.RUnlock()
+	return p, ok
 }
 
 // ListFiles returns all cached FileRecords sorted by Path.
@@ -297,6 +329,9 @@ func (c *Cache) MigrateFilePath(ctx context.Context, oldPath, newPath string, up
 func (c *Cache) addFileIndexesLocked(rec FileRecord) {
 	for _, id := range rec.DriveFileIDs {
 		c.driveIDToPath[id] = rec.Path
+		if h := ViewHash(id); h != "" {
+			c.viewHashToPath[h] = rec.Path
+		}
 	}
 	if rec.Conflict != nil && rec.Conflict.Kind != "" {
 		c.conflictPaths[rec.Path] = rec.Conflict.Kind
@@ -307,6 +342,9 @@ func (c *Cache) removeFileIndexesLocked(rec FileRecord) {
 	for _, id := range rec.DriveFileIDs {
 		if c.driveIDToPath[id] == rec.Path {
 			delete(c.driveIDToPath, id)
+		}
+		if h := ViewHash(id); h != "" && c.viewHashToPath[h] == rec.Path {
+			delete(c.viewHashToPath, h)
 		}
 	}
 	delete(c.conflictPaths, rec.Path)
@@ -616,6 +654,7 @@ func (c *Cache) ResetSyncScope(ctx context.Context) error {
 		c.mu.Lock()
 		c.filesByPath = make(map[string]FileRecord)
 		c.driveIDToPath = make(map[string]string)
+		c.viewHashToPath = make(map[string]string)
 		c.foldersByID = make(map[string]FolderRecord)
 		c.foldersByPath = make(map[string][]FolderRecord)
 		c.conflictPaths = make(map[string]string)
@@ -638,6 +677,7 @@ func (c *Cache) ClearAll(ctx context.Context) error {
 		c.mu.Lock()
 		c.filesByPath = make(map[string]FileRecord)
 		c.driveIDToPath = make(map[string]string)
+		c.viewHashToPath = make(map[string]string)
 		c.foldersByID = make(map[string]FolderRecord)
 		c.foldersByPath = make(map[string][]FolderRecord)
 		c.conflictPaths = make(map[string]string)
