@@ -15,14 +15,18 @@
  *   dirty edits/retries, poll, and (after a long absence) run a local stat diff
  *   + closed-gate drain.
  * - Passive user activity (`pointerdown`, `keydown`, `wheel`, `touchstart`,
- *   `pointermove` on `activeWindow`, throttled by {@link ACTIVITY_THROTTLE_MS}):
+ *   `pointermove` on the main vault `window` and any popout workspace windows,
+ *   throttled by {@link ACTIVITY_THROTTLE_MS}):
  *   transitions idle via `setUserActive(false)` after {@link USER_IDLE_TIMEOUT_MS}
  *   without input and calls `setUserActive(true)` immediately on input after idle.
  * - Desktop (`!Platform.isMobile`) `window` `blur` / `focus`: `blur` schedules
  *   a {@link DESKTOP_BLUR_FLUSH_DELAY_MS} settle flush (`flushPending({ poll: false })`)
  *   without clearing presence (Option B); `focus` cancels it, marks the user
- *   active if idle, and either triggers a long-absence foreground return or
+ *   active if idle, and either triggers a long-absence/hidden foreground return or
  *   `triggerEventSync({ reason: 'focus' })`.
+ * - Listeners always bind to the main vault `window` (never `activeWindow` /
+ *   `activeDocument` at `onload()`, which may be Obsidian 1.15+'s separate Settings
+ *   window) plus popout workspace windows via `window-open` / `window-close`.
  * - engine start: {@link reportVisibility}, since a change while the engine
  *   was starting reached no engine.
  * - `window` `online`: call `triggerEventSync({ reason: 'online' })`.
@@ -80,6 +84,19 @@ export interface SyncTriggerTarget {
 	setUserActive(active: boolean): Promise<void>;
 }
 
+function isWindowVisible(win: Window): boolean {
+	return win.document.visibilityState === 'visible';
+}
+
+function forEachWorkspaceWindow(app: App, cb: (win: Window) => void): void {
+	app.workspace.iterateAllLeaves((leaf) => {
+		const win = (leaf.view?.containerEl as { win?: Window } | undefined)?.win;
+		if (win && win !== window) {
+			cb(win);
+		}
+	});
+}
+
 /**
  * Registers the triggers on `plugin` (removed with it on unload). `target`
  * returns the engine, or `null` while it isn't running: a trigger must never be
@@ -97,12 +114,23 @@ export function registerSyncTriggers(
 		void target()?.triggerEventSync(req).catch(report(`event sync (${req.reason})`));
 	};
 
+	const trackedWindows = new Map<Window, () => void>();
+	let lastReportedVisible: boolean | null = null;
 	let lastActivePath = plugin.app.workspace.getActiveFile?.()?.path ?? '';
 	let awaySinceMs = 0;
 	let blurFlushTimer: number | undefined;
 	let userActive = true;
 	let lastActivityHandledMs = 0;
 	let idleTimer: number | undefined;
+
+	const anyWindowVisible = (): boolean => {
+		for (const win of trackedWindows.keys()) {
+			if (isWindowVisible(win)) {
+				return true;
+			}
+		}
+		return false;
+	};
 
 	const clearBlurTimer = (): void => {
 		if (blurFlushTimer !== undefined) {
@@ -119,16 +147,20 @@ export function registerSyncTriggers(
 	plugin.register?.(() => {
 		clearBlurTimer();
 		clearIdleTimer();
+		for (const cleanup of trackedWindows.values()) {
+			cleanup();
+		}
+		trackedWindows.clear();
 	});
 
 	const armIdleTimer = (): void => {
 		clearIdleTimer();
-		if (activeDocument.visibilityState === 'hidden' || !userActive) {
+		if (!anyWindowVisible() || !userActive) {
 			return;
 		}
 		idleTimer = window.setTimeout(() => {
 			idleTimer = undefined;
-			if (activeDocument.visibilityState === 'hidden' || !userActive) {
+			if (!anyWindowVisible() || !userActive) {
 				return;
 			}
 			const current = target();
@@ -152,7 +184,7 @@ export function registerSyncTriggers(
 	};
 
 	const onUserActivity = (): void => {
-		if (activeDocument.visibilityState === 'hidden') {
+		if (!anyWindowVisible()) {
 			return;
 		}
 		if (!userActive) {
@@ -166,11 +198,6 @@ export function registerSyncTriggers(
 		lastActivityHandledMs = now;
 		armIdleTimer();
 	};
-
-	armIdleTimer();
-	for (const ev of ACTIVITY_EVENTS) {
-		plugin.registerDomEvent(activeWindow, ev, onUserActivity, { passive: true });
-	}
 
 	const flushAllLocal = async (engine: SyncTriggerTarget): Promise<void> => {
 		await saveOpenEditors(plugin.app);
@@ -201,12 +228,16 @@ export function registerSyncTriggers(
 		return shown;
 	};
 
-	plugin.registerDomEvent(activeDocument, 'visibilitychange', () => {
+	const handleVisibilityChange = (): void => {
 		const engine = target();
 		if (!engine) {
 			return;
 		}
-		if (activeDocument.visibilityState === 'hidden') {
+		if (!anyWindowVisible()) {
+			if (lastReportedVisible === false) {
+				return;
+			}
+			lastReportedVisible = false;
 			clearBlurTimer();
 			clearIdleTimer();
 			if (awaySinceMs === 0) {
@@ -218,58 +249,139 @@ export function registerSyncTriggers(
 			});
 			return;
 		}
+		if (lastReportedVisible === true) {
+			return;
+		}
+		lastReportedVisible = true;
 		clearBlurTimer();
 		const longAbsence = awaySinceMs > 0 && Date.now() - awaySinceMs >= LONG_ABSENCE_MS;
 		awaySinceMs = 0;
 		markUserActive(engine);
 		void engine.setVisible(true, longAbsence).catch(report('visible report'));
-	});
+	};
 
-	if (!Platform.isMobile) {
-		plugin.registerDomEvent(activeWindow, 'blur', () => {
-			const engine = target();
-			if (!engine) {
+	const handleBlur = (): void => {
+		const engine = target();
+		if (!engine) {
+			return;
+		}
+		if (awaySinceMs === 0) {
+			awaySinceMs = Date.now();
+		}
+		if (blurFlushTimer !== undefined) {
+			return;
+		}
+		blurFlushTimer = window.setTimeout(() => {
+			blurFlushTimer = undefined;
+			const current = target();
+			if (!current) {
 				return;
 			}
-			if (awaySinceMs === 0) {
-				awaySinceMs = Date.now();
-			}
-			if (blurFlushTimer !== undefined) {
-				return;
-			}
-			blurFlushTimer = window.setTimeout(() => {
-				blurFlushTimer = undefined;
-				const current = target();
-				if (!current) {
-					return;
-				}
-				void flushAllLocal(current).catch(() => {
-					// Best effort on window blur.
-				});
-			}, DESKTOP_BLUR_FLUSH_DELAY_MS);
-		});
+			void flushAllLocal(current).catch(() => {
+				// Best effort on window blur.
+			});
+		}, DESKTOP_BLUR_FLUSH_DELAY_MS);
+	};
 
-		plugin.registerDomEvent(activeWindow, 'focus', () => {
-			clearBlurTimer();
-			const engine = target();
-			if (!engine) {
-				awaySinceMs = 0;
-				return;
-			}
-			const longAbsence = awaySinceMs > 0 && Date.now() - awaySinceMs >= LONG_ABSENCE_MS;
+	const handleFocus = (): void => {
+		clearBlurTimer();
+		const engine = target();
+		if (!engine) {
 			awaySinceMs = 0;
-			markUserActive(engine);
-			if (longAbsence) {
-				void engine.setVisible(true, true).catch(report('foreground return'));
-			} else {
-				triggerSync({ reason: 'focus' });
+			return;
+		}
+		const longAbsence = awaySinceMs > 0 && Date.now() - awaySinceMs >= LONG_ABSENCE_MS;
+		awaySinceMs = 0;
+		markUserActive(engine);
+		if (longAbsence || lastReportedVisible === false) {
+			lastReportedVisible = true;
+			void engine.setVisible(true, longAbsence).catch(report('foreground return'));
+		} else {
+			triggerSync({ reason: 'focus' });
+		}
+	};
+
+	const handleOnline = (): void => {
+		triggerSync({ reason: 'online' });
+	};
+
+	const attachWindow = (win: Window, isMain: boolean): void => {
+		if (trackedWindows.has(win)) {
+			return;
+		}
+		const doc = win.document;
+		if (isMain) {
+			for (const ev of ACTIVITY_EVENTS) {
+				plugin.registerDomEvent(win, ev, onUserActivity, { passive: true });
+			}
+			plugin.registerDomEvent(doc, 'visibilitychange', handleVisibilityChange);
+			if (!Platform.isMobile) {
+				plugin.registerDomEvent(win, 'blur', handleBlur);
+				plugin.registerDomEvent(win, 'focus', handleFocus);
+			}
+			plugin.registerDomEvent(win, 'online', handleOnline);
+			trackedWindows.set(win, () => undefined);
+			return;
+		}
+
+		const removers: Array<() => void> = [];
+		for (const ev of ACTIVITY_EVENTS) {
+			win.addEventListener(ev, onUserActivity, { passive: true });
+			removers.push(() => {
+				win.removeEventListener(ev, onUserActivity);
+			});
+		}
+		doc.addEventListener('visibilitychange', handleVisibilityChange);
+		removers.push(() => {
+			doc.removeEventListener('visibilitychange', handleVisibilityChange);
+		});
+		if (!Platform.isMobile) {
+			win.addEventListener('blur', handleBlur);
+			removers.push(() => {
+				win.removeEventListener('blur', handleBlur);
+			});
+			win.addEventListener('focus', handleFocus);
+			removers.push(() => {
+				win.removeEventListener('focus', handleFocus);
+			});
+		}
+		trackedWindows.set(win, () => {
+			for (const rm of removers) {
+				rm();
 			}
 		});
-	}
+	};
 
-	plugin.registerDomEvent(activeWindow, 'online', () => {
-		triggerSync({ reason: 'online' });
+	const detachWindow = (win: Window): void => {
+		if (win === window) {
+			return;
+		}
+		const cleanup = trackedWindows.get(win);
+		if (!cleanup) {
+			return;
+		}
+		trackedWindows.delete(win);
+		cleanup();
+		// Re-check visibility in case the last visible popout closed while main is hidden.
+		handleVisibilityChange();
+	};
+
+	attachWindow(window, true);
+	forEachWorkspaceWindow(plugin.app, (win) => {
+		attachWindow(win, false);
 	});
+	armIdleTimer();
+
+	plugin.registerEvent(
+		plugin.app.workspace.on('window-open', (_wsWin, win) => {
+			attachWindow(win, false);
+		}),
+	);
+	plugin.registerEvent(
+		plugin.app.workspace.on('window-close', (_wsWin, win) => {
+			detachWindow(win);
+		}),
+	);
 	plugin.registerEvent(
 		plugin.app.workspace.on('file-open', (file) => {
 			const nextPath = file?.path ?? '';
@@ -430,8 +542,17 @@ export function takePreviousQuitLogs(app: App): LogEntry[] {
 
 /**
  * Authoritatively reports the window visibility to a just-started engine: the
- * engine starts hidden until this call tells it whether the window is visible.
+ * engine starts hidden until this call tells it whether the main vault window
+ * (or any popout workspace window when `app` is provided) is visible.
  */
-export async function reportVisibility(engine: SyncTriggerTarget): Promise<void> {
-	await engine.setVisible(activeDocument.visibilityState === 'visible');
+export async function reportVisibility(engine: SyncTriggerTarget, app?: App): Promise<void> {
+	let visible = isWindowVisible(window);
+	if (!visible && app) {
+		forEachWorkspaceWindow(app, (win) => {
+			if (isWindowVisible(win)) {
+				visible = true;
+			}
+		});
+	}
+	await engine.setVisible(visible);
 }

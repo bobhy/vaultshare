@@ -432,7 +432,7 @@ export default class VaultSharePlugin extends Plugin {
 			this.registerVaultWatchers();
 			this.openPaths = null; // a fresh engine knows no open files yet
 			this.reportOpenPaths();
-			void reportVisibility(this.wasmBridge).catch((err: unknown) => {
+			void reportVisibility(this.wasmBridge, this.app).catch((err: unknown) => {
 				console.error('VaultShare failed to report window visibility:', err);
 			});
 		} catch (err: unknown) {

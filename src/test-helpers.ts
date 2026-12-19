@@ -152,9 +152,11 @@ export function makeFakePlugin(
 	fire: (event: string, ...args: unknown[]) => Promise<void>;
 	cleanups: Array<() => void>;
 	domOptions: Map<string, Array<boolean | AddEventListenerOptions | undefined>>;
+	domTargets: Map<string, unknown[]>;
 } {
 	const handlers = new Map<string, EventHandler[]>();
 	const domOptions = new Map<string, Array<boolean | AddEventListenerOptions | undefined>>();
+	const domTargets = new Map<string, unknown[]>();
 	const cleanups: Array<() => void> = [];
 	const add = (name: string, cb: EventHandler): void => {
 		const list = handlers.get(name) ?? [];
@@ -167,7 +169,7 @@ export function makeFakePlugin(
 			cleanups.push(cb);
 		},
 		registerDomEvent: (
-			_el: unknown,
+			el: unknown,
 			type: string,
 			cb: EventHandler,
 			options?: boolean | AddEventListenerOptions,
@@ -176,6 +178,9 @@ export function makeFakePlugin(
 			const opts = domOptions.get(type) ?? [];
 			opts.push(options);
 			domOptions.set(type, opts);
+			const targets = domTargets.get(type) ?? [];
+			targets.push(el);
+			domTargets.set(type, targets);
 		},
 		registerEvent: () => undefined,
 		app: {
@@ -213,5 +218,5 @@ export function makeFakePlugin(
 			await Promise.resolve();
 		}
 	};
-	return { plugin, fire, cleanups, domOptions };
+	return { plugin, fire, cleanups, domOptions, domTargets };
 }

@@ -43,17 +43,34 @@ function fakeEngine(): { engine: SyncTriggerTarget; calls: string[] } {
 }
 
 describe('registerSyncTriggers', () => {
-	const doc = { visibilityState: 'visible' };
+	let visState = 'visible';
+	let origVisDesc: PropertyDescriptor | undefined;
+	const doc = {
+		get visibilityState() {
+			return visState;
+		},
+		set visibilityState(v: string) {
+			visState = v;
+		},
+	};
 	beforeEach(() => {
 		vi.useFakeTimers();
 		setPlatformMode('desktop');
-		doc.visibilityState = 'visible';
-		vi.stubGlobal('activeDocument', doc);
-		vi.stubGlobal('activeWindow', {});
+		visState = 'visible';
+		origVisDesc = Object.getOwnPropertyDescriptor(window.document, 'visibilityState');
+		Object.defineProperty(window.document, 'visibilityState', {
+			configurable: true,
+			get: () => visState,
+		});
 	});
 	afterEach(() => {
 		vi.useRealTimers();
 		setPlatformMode('desktop');
+		if (origVisDesc) {
+			Object.defineProperty(window.document, 'visibilityState', origVisDesc);
+		} else {
+			Reflect.deleteProperty(window.document, 'visibilityState');
+		}
 		vi.unstubAllGlobals();
 	});
 
@@ -434,5 +451,94 @@ describe('registerSyncTriggers', () => {
 
 		const saved = plugin.app.loadLocalStorage(PREV_QUIT_LOGS_KEY) as LogEntry[];
 		expect(saved.map((e) => e.message)).toContain('Quit flush timed out');
+	});
+
+	it('binds listeners to main window even when activeWindow is a Settings popout at onload()', async () => {
+		const settingsWin = {};
+		const settingsDoc = { visibilityState: 'hidden' };
+		vi.stubGlobal('activeWindow', settingsWin);
+		vi.stubGlobal('activeDocument', settingsDoc);
+
+		const { plugin, fire, domTargets } = makeFakePlugin();
+		const { engine, calls } = fakeEngine();
+		registerSyncTriggers(plugin, () => engine);
+
+		expect(domTargets.get('pointermove')).toEqual([window]);
+		expect(domTargets.get('pointerdown')).toEqual([window]);
+		expect(domTargets.get('visibilitychange')).toEqual([window.document]);
+
+		vi.advanceTimersByTime(USER_IDLE_TIMEOUT_MS);
+		expect(calls).toEqual(['setUserActive(false)']);
+
+		await fire('pointermove');
+		expect(calls).toEqual(['setUserActive(false)', 'setUserActive(true)']);
+
+		calls.length = 0;
+		await reportVisibility(engine);
+		expect(calls).toEqual(['setVisible(true)']);
+	});
+
+	it('tracks popout workspace windows on window-open and detaches them on window-close', async () => {
+		const popoutDoc = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+		const popoutWin = Object.assign(new EventTarget(), { document: popoutDoc });
+		const { plugin, fire } = makeFakePlugin();
+		const { engine, calls } = fakeEngine();
+		registerSyncTriggers(plugin, () => engine);
+
+		await fire('window-open', null, popoutWin);
+
+		// Activity inside the popout window exits idle.
+		vi.advanceTimersByTime(USER_IDLE_TIMEOUT_MS);
+		expect(calls).toEqual(['setUserActive(false)']);
+		popoutWin.dispatchEvent(new Event('pointermove'));
+		expect(calls).toEqual(['setUserActive(false)', 'setUserActive(true)']);
+
+		// Establish visible steady state before hiding main.
+		await fire('visibilitychange');
+
+		// Hiding main while popout is visible keeps the app visible.
+		calls.length = 0;
+		doc.visibilityState = 'hidden';
+		await fire('visibilitychange');
+		expect(calls).toEqual([]);
+
+		// Hiding popout too hides the app.
+		popoutDoc.visibilityState = 'hidden';
+		popoutDoc.dispatchEvent(new Event('visibilitychange'));
+		for (let i = 0; i < 6; i++) {
+			await Promise.resolve();
+		}
+		expect(calls).toEqual(['setVisible(false)', 'flushPending(poll=false)']);
+
+		// Showing popout restores visibility.
+		calls.length = 0;
+		popoutDoc.visibilityState = 'visible';
+		popoutDoc.dispatchEvent(new Event('visibilitychange'));
+		expect(calls).toEqual(['setVisible(true)']);
+
+		// Closing the last visible popout while main is hidden hides the app and detaches listeners.
+		calls.length = 0;
+		await fire('window-close', null, popoutWin);
+		expect(calls).toEqual(['setVisible(false)', 'flushPending(poll=false)']);
+
+		calls.length = 0;
+		popoutWin.dispatchEvent(new Event('pointermove'));
+		expect(calls).toEqual([]);
+	});
+
+	it('focus reconciles hidden state if visibilitychange visible was missed', async () => {
+		const { plugin, fire } = makeFakePlugin();
+		const { engine, calls } = fakeEngine();
+		registerSyncTriggers(plugin, () => engine);
+
+		doc.visibilityState = 'hidden';
+		await fire('visibilitychange');
+		expect(calls).toEqual(['setVisible(false)', 'flushPending(poll=false)']);
+
+		// Window became visible again without firing visibilitychange.
+		calls.length = 0;
+		doc.visibilityState = 'visible';
+		await fire('focus');
+		expect(calls).toEqual(['setVisible(true)']);
 	});
 });
