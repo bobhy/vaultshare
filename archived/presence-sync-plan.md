@@ -91,9 +91,9 @@ Scope: `src/`, `styles.css`
 ## Phase 5 — Live Verification & Cleanup
 Scope: live `test1` vault, `dev-docs/`, `archived/`
 
-- [ ] **5.1 Full automated verification gate**:
+- [x] **5.1 Full automated verification gate**:
   - Pass `go test -race -count=1 ./go/... && npm test && npm run build && npm run lint`.
-- [ ] **5.2 Live Obsidian verification (`obsidian-dev-loop`)**:
+- [x] **5.2 Live Obsidian verification (`obsidian-dev-loop`)**:
   - Deploy to `~/obsidian-test/test1`, verify `view.containerEl.isShown()` distinguishes split panes from background tabs, exercise desktop + mobile **Sync status** UI (screenshot inspection), and verify live Drive `appProperties` presence write/renew/clear with zero `dev:errors`.
-- [ ] **5.3 Backlog & plan retirement**:
+- [x] **5.3 Backlog & plan retirement**:
   - Update `dev-docs/backlog.md` for any follow-ups/overflow notes, check off all items above, and move `dev-docs/presence-sync-plan.md` to `archived/`.
