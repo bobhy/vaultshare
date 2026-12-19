@@ -50,21 +50,6 @@ interface PositiveBounds {
 }
 
 const POSITIVE_TIMER_BOUNDS = {
-	idleSyncDelaySec: {
-		def: DEFAULT_SETTINGS.idleSyncDelaySec,
-		min: SETTINGS_LIMITS.minIdleSyncDelaySec,
-		max: SETTINGS_LIMITS.maxIdleSyncDelaySec,
-	},
-	localEditLatencySec: {
-		def: DEFAULT_SETTINGS.localEditLatencySec,
-		min: SETTINGS_LIMITS.minLocalEditLatencySec,
-		max: SETTINGS_LIMITS.maxLocalEditLatencySec,
-	},
-	driveSyncLatencySec: {
-		def: DEFAULT_SETTINGS.driveSyncLatencySec,
-		min: SETTINGS_LIMITS.minDriveSyncLatencySec,
-		max: SETTINGS_LIMITS.maxDriveSyncLatencySec,
-	},
 	fullScanIntervalMin: {
 		def: DEFAULT_SETTINGS.fullScanIntervalMin,
 		min: SETTINGS_LIMITS.minFullScanIntervalMin,
@@ -98,15 +83,10 @@ type ZeroAllowedNumericKey = keyof typeof ZERO_ALLOWED_TIMEOUT_BOUNDS;
 type DeclarativeControlKey =
 	| PositiveNumericKey
 	| ZeroAllowedNumericKey
-	| 'collaborationMode'
 	| 'logMinSeverity';
 
 const DECLARATIVE_CONTROL_KEYS = new Set<string>([
 	'maxPendingRequests',
-	'collaborationMode',
-	'idleSyncDelaySec',
-	'localEditLatencySec',
-	'driveSyncLatencySec',
 	'openLockTimeoutSec',
 	'quitFlushTimeoutSec',
 	'fullScanIntervalMin',
@@ -150,19 +130,6 @@ export function normalizePluginSettings(raw?: Partial<PluginSettings> | null): P
 				: DEFAULT_SETTINGS.syncRootFolder,
 		syncResolution: normalizeSyncResolutionRules(
 			Array.isArray(src.syncResolution) ? src.syncResolution : [],
-		),
-		collaborationMode: src.collaborationMode === 'multi' ? 'multi' : 'single',
-		idleSyncDelaySec: clampPositiveInt(
-			src.idleSyncDelaySec,
-			POSITIVE_TIMER_BOUNDS.idleSyncDelaySec,
-		),
-		localEditLatencySec: clampPositiveInt(
-			src.localEditLatencySec,
-			POSITIVE_TIMER_BOUNDS.localEditLatencySec,
-		),
-		driveSyncLatencySec: clampPositiveInt(
-			src.driveSyncLatencySec,
-			POSITIVE_TIMER_BOUNDS.driveSyncLatencySec,
 		),
 		fullScanIntervalMin: clampPositiveInt(
 			src.fullScanIntervalMin,
@@ -289,8 +256,7 @@ export class VaultShareSettingTab extends PluginSettingTab {
 
 	/**
 	 * Validates, persists, and pushes declarative control updates live to Go
-	 * via `plugin.saveSettings()`, refreshing conditional DOM visibility when
-	 * `collaborationMode` changes.
+	 * via `plugin.saveSettings()`.
 	 */
 	async setControlValue(key: string, value: unknown): Promise<void> {
 		if (!DECLARATIVE_CONTROL_KEYS.has(key)) {
@@ -298,12 +264,7 @@ export class VaultShareSettingTab extends PluginSettingTab {
 		}
 		const typedKey = key as DeclarativeControlKey;
 		let nextValue: unknown;
-		if (typedKey === 'collaborationMode') {
-			if (value !== 'single' && value !== 'multi') {
-				return;
-			}
-			nextValue = value;
-		} else if (typedKey === 'logMinSeverity') {
+		if (typedKey === 'logMinSeverity') {
 			if (typeof value !== 'string' || !VALID_SEVERITIES.has(value)) {
 				return;
 			}
@@ -326,9 +287,6 @@ export class VaultShareSettingTab extends PluginSettingTab {
 			[typedKey]: nextValue,
 		});
 		await this.plugin.saveSettings();
-		if (typedKey === 'collaborationMode') {
-			this.refreshDomState();
-		}
 	}
 
 	/**
@@ -532,60 +490,6 @@ export class VaultShareSettingTab extends PluginSettingTab {
 								cls: 'vaultshare-badge',
 								text: 'Always enabled',
 							});
-						},
-					},
-				],
-			},
-			{
-				type: 'group',
-				heading: 'Collaboration',
-				items: [
-					{
-						name: 'Collaboration mode',
-						desc: 'Single active client syncs on focus, visibility, and local idle; multiple active clients adds periodic Drive polling.',
-						control: {
-							type: 'dropdown',
-							key: 'collaborationMode',
-							options: {
-								single: 'Single active client',
-								multi: 'Multiple active clients',
-							},
-						},
-					},
-					{
-						name: 'Idle sync delay (seconds)',
-						desc: 'Delay after the last local edit before syncing while idle.',
-						visible: () => this.plugin.settings.collaborationMode !== 'multi',
-						control: {
-							type: 'number',
-							key: 'idleSyncDelaySec',
-							min: SETTINGS_LIMITS.minIdleSyncDelaySec,
-							max: SETTINGS_LIMITS.maxIdleSyncDelaySec,
-							step: 1,
-						},
-					},
-					{
-						name: 'Local edit latency (seconds)',
-						desc: 'Trailing debounce delay before queuing local file modifications.',
-						visible: () => this.plugin.settings.collaborationMode === 'multi',
-						control: {
-							type: 'number',
-							key: 'localEditLatencySec',
-							min: SETTINGS_LIMITS.minLocalEditLatencySec,
-							max: SETTINGS_LIMITS.maxLocalEditLatencySec,
-							step: 1,
-						},
-					},
-					{
-						name: 'Drive sync latency (seconds)',
-						desc: 'Polling interval for Google Drive changes while Obsidian is visible.',
-						visible: () => this.plugin.settings.collaborationMode === 'multi',
-						control: {
-							type: 'number',
-							key: 'driveSyncLatencySec',
-							min: SETTINGS_LIMITS.minDriveSyncLatencySec,
-							max: SETTINGS_LIMITS.maxDriveSyncLatencySec,
-							step: 1,
 						},
 					},
 				],

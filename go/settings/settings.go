@@ -36,12 +36,6 @@ const (
 	MinLogHorizon           = 50
 	MaxLogHorizon           = 5000
 	MaxMiddleResolutions    = 2
-	MinIdleSyncDelaySec     = 5
-	MaxIdleSyncDelaySec     = 3600
-	MinLocalEditLatencySec  = 1
-	MaxLocalEditLatencySec  = 300
-	MinDriveSyncLatencySec  = 5
-	MaxDriveSyncLatencySec  = 3600
 	MinOpenLockTimeoutSec   = 0
 	// MaxOpenLockTimeoutSec caps OpenLockTimeoutSec (one minute).
 	MaxOpenLockTimeoutSec  = 60
@@ -59,21 +53,11 @@ const (
 	PeerModeOverlap = "overlap"
 )
 
-// Collaboration mode identifiers stored in PluginSettings.CollaborationMode.
-const (
-	CollaborationSingle = "single"
-	CollaborationMulti  = "multi"
-)
-
 // PluginSettings holds all user-configurable VaultShare settings shared between
 // the Obsidian TypeScript UI and the Go sync engine.
 type PluginSettings struct {
 	SyncRootFolder      string   `json:"syncRootFolder"`
 	SyncResolution      []string `json:"syncResolution"`
-	CollaborationMode   string   `json:"collaborationMode"`
-	IdleSyncDelaySec    int      `json:"idleSyncDelaySec"`
-	LocalEditLatencySec int      `json:"localEditLatencySec"`
-	DriveSyncLatencySec int      `json:"driveSyncLatencySec"`
 	FullScanIntervalMin int      `json:"fullScanIntervalMin"`
 	MaxPendingRequests  int      `json:"maxPendingRequests"`
 	LogMinSeverity      string   `json:"logMinSeverity"`
@@ -94,10 +78,6 @@ func DefaultSettings() PluginSettings {
 	return PluginSettings{
 		SyncRootFolder:      "",
 		SyncResolution:      []string{ResolutionMerge, ResolutionKeepNewest, ResolutionManual},
-		CollaborationMode:   CollaborationSingle,
-		IdleSyncDelaySec:    300,
-		LocalEditLatencySec: 30,
-		DriveSyncLatencySec: 30,
 		FullScanIntervalMin: 1440,
 		MaxPendingRequests:  3,
 		LogMinSeverity:      LogInfo,
@@ -137,12 +117,6 @@ func NormalizeSettings(cfg PluginSettings) PluginSettings {
 	cfg.SyncRootFolder = strings.TrimSpace(cfg.SyncRootFolder)
 	cfg.SyncResolution = NormalizeSyncResolution(cfg.SyncResolution)
 
-	if cfg.CollaborationMode != CollaborationMulti {
-		cfg.CollaborationMode = CollaborationSingle
-	}
-	cfg.IdleSyncDelaySec = clampPositive(cfg.IdleSyncDelaySec, def.IdleSyncDelaySec, MinIdleSyncDelaySec, MaxIdleSyncDelaySec)
-	cfg.LocalEditLatencySec = clampPositive(cfg.LocalEditLatencySec, def.LocalEditLatencySec, MinLocalEditLatencySec, MaxLocalEditLatencySec)
-	cfg.DriveSyncLatencySec = clampPositive(cfg.DriveSyncLatencySec, def.DriveSyncLatencySec, MinDriveSyncLatencySec, MaxDriveSyncLatencySec)
 	cfg.FullScanIntervalMin = clampPositive(cfg.FullScanIntervalMin, def.FullScanIntervalMin, MinFullScanIntervalMin, MaxFullScanIntervalMin)
 	cfg.MaxPendingRequests = clampPositive(cfg.MaxPendingRequests, def.MaxPendingRequests, MinPendingRequests, MaxPendingRequestsLimit)
 

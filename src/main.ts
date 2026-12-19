@@ -469,6 +469,11 @@ export default class VaultSharePlugin extends Plugin {
 			}),
 		);
 		this.registerEvent(
+			this.app.workspace.on('active-leaf-change', () => {
+				this.reportOpenPaths();
+			}),
+		);
+		this.registerEvent(
 			this.app.workspace.on('layout-change', () => {
 				this.reportOpenPaths();
 			}),

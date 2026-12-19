@@ -6,20 +6,29 @@
  *   dirty open view for the previous active file and call `triggerEventSync`
  *   (flushes dirty local edits and requests a coalesced Drive poll).
  * - `visibilitychange` to hidden: report the window hidden first (so no timer
- *   polls run meanwhile and a late "hidden" never overrides a newer "visible"),
- *   then save open editors and call `flushPending({ poll: false })`.
- * - `visibilitychange` to visible: report visible (with `longAbsence: true`
- *   when away >= {@link LONG_ABSENCE_MS}) to wake expired dirty edits/retries,
- *   poll, and (after a long absence) run a local stat diff + closed-gate drain.
+ *   polls run meanwhile, own Drive presence is cleared, and a late "hidden"
+ *   never overrides a newer "visible"), pause the idle timer, then save open
+ *   editors and call `flushPending({ poll: false })`.
+ * - `visibilitychange` to visible: re-arm the idle timer (sending
+ *   `setUserActive(true)` if the user had gone idle), report visible (with
+ *   `longAbsence: true` when away >= {@link LONG_ABSENCE_MS}) to wake expired
+ *   dirty edits/retries, poll, and (after a long absence) run a local stat diff
+ *   + closed-gate drain.
+ * - Passive user activity (`pointerdown`, `keydown`, `wheel`, `touchstart`,
+ *   `pointermove` on `activeWindow`, throttled by {@link ACTIVITY_THROTTLE_MS}):
+ *   transitions idle via `setUserActive(false)` after {@link USER_IDLE_TIMEOUT_MS}
+ *   without input and calls `setUserActive(true)` immediately on input after idle.
  * - Desktop (`!Platform.isMobile`) `window` `blur` / `focus`: `blur` schedules
- *   a {@link DESKTOP_BLUR_FLUSH_DELAY_MS} settle flush (`flushPending({ poll: false })`);
- *   `focus` cancels it and either triggers a long-absence foreground return or
+ *   a {@link DESKTOP_BLUR_FLUSH_DELAY_MS} settle flush (`flushPending({ poll: false })`)
+ *   without clearing presence (Option B); `focus` cancels it, marks the user
+ *   active if idle, and either triggers a long-absence foreground return or
  *   `triggerEventSync({ reason: 'focus' })`.
  * - engine start: {@link reportVisibility}, since a change while the engine
  *   was starting reached no engine.
  * - `window` `online`: call `triggerEventSync({ reason: 'online' })`.
  * - `workspace` `quit`: when `quitFlushTimeoutSec > 0` (converted to ms) and the engine is running,
- *   save open editors and run a bounded `flushPending({ poll: true, timeoutMs })`
+ *   call `setUserActive(false)` (so Go clears Drive presence within the flush),
+ *   save open editors, and run a bounded `flushPending({ poll: true, timeoutMs })`
  *   via Obsidian's `Tasks` queue, then capture the last 5 s of standard
  *   `LogEntry` records into vault `localStorage` (`finally`) so the next
  *   startup replays them at the top of **Sync log**.
@@ -46,6 +55,14 @@ export const LONG_ABSENCE_MS = 300_000;
 /** Delay after desktop window blur before flushing open editors (avoids brief focus dips). */
 export const DESKTOP_BLUR_FLUSH_DELAY_MS = 10_000;
 
+/** Inactivity duration after which passive user tracking marks the client idle (`T_idle`). */
+export const USER_IDLE_TIMEOUT_MS = 300_000;
+
+/** Minimum spacing between passive activity timer re-arms while the user is already active. */
+export const ACTIVITY_THROTTLE_MS = 5_000;
+
+const ACTIVITY_EVENTS = ['pointerdown', 'keydown', 'wheel', 'touchstart', 'pointermove'] as const;
+
 const QUIT_LOG_WINDOW_MS = 5000;
 const QUIT_LOG_CAPTURE_TIMEOUT_MS = 500;
 
@@ -59,6 +76,8 @@ export interface SyncTriggerTarget {
 	getLogs?(minSeverity?: string): Promise<LogEntry[]>;
 	/** Tells the engine whether the Obsidian window is visible (optionally after a long absence). */
 	setVisible(visible: boolean, longAbsence?: boolean): Promise<void>;
+	/** Tells the engine whether the user is actively interacting with Obsidian. */
+	setUserActive(active: boolean): Promise<void>;
 }
 
 /**
@@ -81,6 +100,9 @@ export function registerSyncTriggers(
 	let lastActivePath = plugin.app.workspace.getActiveFile?.()?.path ?? '';
 	let awaySinceMs = 0;
 	let blurFlushTimer: number | undefined;
+	let userActive = true;
+	let lastActivityHandledMs = 0;
+	let idleTimer: number | undefined;
 
 	const clearBlurTimer = (): void => {
 		if (blurFlushTimer !== undefined) {
@@ -88,7 +110,67 @@ export function registerSyncTriggers(
 			blurFlushTimer = undefined;
 		}
 	};
-	plugin.register?.(() => clearBlurTimer());
+	const clearIdleTimer = (): void => {
+		if (idleTimer !== undefined) {
+			window.clearTimeout(idleTimer);
+			idleTimer = undefined;
+		}
+	};
+	plugin.register?.(() => {
+		clearBlurTimer();
+		clearIdleTimer();
+	});
+
+	const armIdleTimer = (): void => {
+		clearIdleTimer();
+		if (activeDocument.visibilityState === 'hidden' || !userActive) {
+			return;
+		}
+		idleTimer = window.setTimeout(() => {
+			idleTimer = undefined;
+			if (activeDocument.visibilityState === 'hidden' || !userActive) {
+				return;
+			}
+			const current = target();
+			if (!current) {
+				return;
+			}
+			userActive = false;
+			void current.setUserActive(false).catch(report('user idle report'));
+		}, USER_IDLE_TIMEOUT_MS);
+	};
+
+	const markUserActive = (engine: SyncTriggerTarget | null): void => {
+		lastActivityHandledMs = Date.now();
+		if (!userActive) {
+			userActive = true;
+			if (engine) {
+				void engine.setUserActive(true).catch(report('user active report'));
+			}
+		}
+		armIdleTimer();
+	};
+
+	const onUserActivity = (): void => {
+		if (activeDocument.visibilityState === 'hidden') {
+			return;
+		}
+		if (!userActive) {
+			markUserActive(target());
+			return;
+		}
+		const now = Date.now();
+		if (idleTimer !== undefined && now - lastActivityHandledMs < ACTIVITY_THROTTLE_MS) {
+			return;
+		}
+		lastActivityHandledMs = now;
+		armIdleTimer();
+	};
+
+	armIdleTimer();
+	for (const ev of ACTIVITY_EVENTS) {
+		plugin.registerDomEvent(activeWindow, ev, onUserActivity, { passive: true });
+	}
 
 	const flushAllLocal = async (engine: SyncTriggerTarget): Promise<void> => {
 		await saveOpenEditors(plugin.app);
@@ -126,6 +208,7 @@ export function registerSyncTriggers(
 		}
 		if (activeDocument.visibilityState === 'hidden') {
 			clearBlurTimer();
+			clearIdleTimer();
 			if (awaySinceMs === 0) {
 				awaySinceMs = Date.now();
 			}
@@ -138,6 +221,7 @@ export function registerSyncTriggers(
 		clearBlurTimer();
 		const longAbsence = awaySinceMs > 0 && Date.now() - awaySinceMs >= LONG_ABSENCE_MS;
 		awaySinceMs = 0;
+		markUserActive(engine);
 		void engine.setVisible(true, longAbsence).catch(report('visible report'));
 	});
 
@@ -174,6 +258,7 @@ export function registerSyncTriggers(
 			}
 			const longAbsence = awaySinceMs > 0 && Date.now() - awaySinceMs >= LONG_ABSENCE_MS;
 			awaySinceMs = 0;
+			markUserActive(engine);
 			if (longAbsence) {
 				void engine.setVisible(true, true).catch(report('foreground return'));
 			} else {
@@ -220,6 +305,8 @@ export function registerSyncTriggers(
 			if (!engine) {
 				return;
 			}
+			clearBlurTimer();
+			clearIdleTimer();
 			tasks.add(async () => {
 				const startedAtMs = Date.now();
 				let timer: number | undefined;
@@ -228,6 +315,7 @@ export function registerSyncTriggers(
 				try {
 					const outcome = await Promise.race([
 						(async () => {
+							await engine.setUserActive(false);
 							await saveOpenEditors(plugin.app);
 							await engine.flushPending({ poll: true, timeoutMs });
 							return 'done' as const;

@@ -312,25 +312,33 @@ describe('normalizePluginSettings', () => {
 
 	it('clamps positive-only numeric timers and concurrency to Go SETTINGS_LIMITS', () => {
 		const got = normalizePluginSettings({
-			collaborationMode: 'bogus',
-			idleSyncDelaySec: 1,
-			localEditLatencySec: 999,
-			driveSyncLatencySec: -1,
 			fullScanIntervalMin: 99999,
 			maxPendingRequests: 99,
 			logHorizon: 5,
 			logMinSeverity: 'NOPE',
 		});
 		expect(got).toMatchObject({
-			collaborationMode: 'single',
-			idleSyncDelaySec: SETTINGS_LIMITS.minIdleSyncDelaySec,
-			localEditLatencySec: SETTINGS_LIMITS.maxLocalEditLatencySec,
-			driveSyncLatencySec: DEFAULT_SETTINGS.driveSyncLatencySec,
 			fullScanIntervalMin: SETTINGS_LIMITS.maxFullScanIntervalMin,
 			maxPendingRequests: SETTINGS_LIMITS.maxPendingRequests,
 			logHorizon: SETTINGS_LIMITS.minLogHorizon,
 			logMinSeverity: DEFAULT_SETTINGS.logMinSeverity,
 		});
+	});
+
+	it('silently ignores retired collaboration keys in saved data.json', () => {
+		const legacy = {
+			syncRootFolder: 'MyVault',
+			collaborationMode: 'multi',
+			idleSyncDelaySec: 120,
+			localEditLatencySec: 15,
+			driveSyncLatencySec: 30,
+		};
+		const got = normalizePluginSettings(legacy);
+		expect(got.syncRootFolder).toBe('MyVault');
+		expect('collaborationMode' in got).toBe(false);
+		expect('idleSyncDelaySec' in got).toBe(false);
+		expect('localEditLatencySec' in got).toBe(false);
+		expect('driveSyncLatencySec' in got).toBe(false);
 	});
 });
 
@@ -343,45 +351,15 @@ describe('VaultShareSettingTab', () => {
 		vi.restoreAllMocks();
 	});
 
-	it('exposes the six reorganized groups, SETTINGS_LIMITS bounds, and mode-conditional visibility', () => {
+	it('exposes the five reorganized groups and SETTINGS_LIMITS bounds', () => {
 		const fx = makeSettingTabFixture({ settings: { fullScanIntervalMin: 30 } });
 		const groups = fx.tab.getSettingDefinitions().filter(isSettingGroup);
 		expect(groups.map((g) => g.heading)).toEqual([
 			'Drive',
 			'Conflict resolution',
-			'Collaboration',
 			'Synchronization',
 			'Logging',
 			'Initial synchronization',
-		]);
-
-		const collab = groups.find((g) => g.heading === 'Collaboration');
-		const collabItems = collab?.items ?? [];
-		const modeItem = collabItems[0];
-		expect(modeItem && 'control' in modeItem ? modeItem.control : undefined).toMatchObject({
-			type: 'dropdown',
-			key: 'collaborationMode',
-			options: { single: 'Single active client', multi: 'Multiple active clients' },
-		});
-
-		const isItemVisible = (item: (typeof collabItems)[number]): boolean =>
-			typeof item.visible === 'function' ? item.visible() : item.visible !== false;
-
-		// Single mode shows Idle sync delay and hides Multi-only timers.
-		expect(collabItems.map((i) => ({ key: 'control' in i ? i.control?.key : undefined, vis: isItemVisible(i) }))).toEqual([
-			{ key: 'collaborationMode', vis: true },
-			{ key: 'idleSyncDelaySec', vis: true },
-			{ key: 'localEditLatencySec', vis: false },
-			{ key: 'driveSyncLatencySec', vis: false },
-		]);
-
-		// Multi mode hides Idle sync delay and shows Local edit latency + Drive sync latency.
-		fx.settings.collaborationMode = 'multi';
-		expect(collabItems.map((i) => ({ key: 'control' in i ? i.control?.key : undefined, vis: isItemVisible(i) }))).toEqual([
-			{ key: 'collaborationMode', vis: true },
-			{ key: 'idleSyncDelaySec', vis: false },
-			{ key: 'localEditLatencySec', vis: true },
-			{ key: 'driveSyncLatencySec', vis: true },
 		]);
 
 		const syncGroup = groups.find((g) => g.heading === 'Synchronization');
@@ -455,25 +433,21 @@ describe('VaultShareSettingTab', () => {
 		expect(h2.buttons[0]!.buttonEl.textContent).toBe('Log out');
 	});
 
-	it('setControlValue validates, saves live via saveSettings, ignores non-finite values, and refreshes DOM on mode change', async () => {
+	it('setControlValue validates, saves live via saveSettings, ignores non-finite values, and ignores retired keys', async () => {
 		const fx = makeSettingTabFixture();
-		const refreshSpy = vi.spyOn(fx.tab, 'refreshDomState');
 
-		await fx.tab.setControlValue('idleSyncDelaySec', 2); // below min 5
-		expect(fx.settings.idleSyncDelaySec).toBe(SETTINGS_LIMITS.minIdleSyncDelaySec);
+		await fx.tab.setControlValue('fullScanIntervalMin', 1); // below min 5
+		expect(fx.settings.fullScanIntervalMin).toBe(SETTINGS_LIMITS.minFullScanIntervalMin);
 		expect(fx.saveSettings).toHaveBeenCalledTimes(1);
-		expect(refreshSpy).not.toHaveBeenCalled();
 
 		// Empty / NaN numeric input is ignored without overwriting or saving.
-		await fx.tab.setControlValue('idleSyncDelaySec', '');
-		expect(fx.settings.idleSyncDelaySec).toBe(SETTINGS_LIMITS.minIdleSyncDelaySec);
+		await fx.tab.setControlValue('fullScanIntervalMin', '');
+		expect(fx.settings.fullScanIntervalMin).toBe(SETTINGS_LIMITS.minFullScanIntervalMin);
 		expect(fx.saveSettings).toHaveBeenCalledTimes(1);
 
-		// Switching collaborationMode saves and calls refreshDomState().
+		// Retired collaborationMode key is silently ignored.
 		await fx.tab.setControlValue('collaborationMode', 'multi');
-		expect(fx.settings.collaborationMode).toBe('multi');
-		expect(fx.saveSettings).toHaveBeenCalledTimes(2);
-		expect(refreshSpy).toHaveBeenCalledTimes(1);
+		expect(fx.saveSettings).toHaveBeenCalledTimes(1);
 	});
 
 	it.each([

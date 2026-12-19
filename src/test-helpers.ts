@@ -68,14 +68,16 @@ export function makeTFile(path: string): TFile {
 	return file;
 }
 
-/** Creates a `TextFileView` instance with optional file path, save hook, and extra fields. */
+/** Creates a `TextFileView` instance with optional file path, visibility, save hook, and extra fields. */
 export function makeTextFileView(options: {
 	path?: string;
+	shown?: boolean;
 	save?: () => Promise<void>;
 	extra?: Record<string, unknown>;
 } = {}): TextFileView {
 	const view = Object.create(TextFileView.prototype) as TextFileView;
 	view.file = options.path !== undefined ? makeTFile(options.path) : null;
+	view.containerEl = { isShown: () => options.shown ?? true } as unknown as HTMLElement;
 	if (options.save) {
 		view.save = options.save;
 	}
@@ -149,8 +151,10 @@ export function makeFakePlugin(
 	plugin: Plugin;
 	fire: (event: string, ...args: unknown[]) => Promise<void>;
 	cleanups: Array<() => void>;
+	domOptions: Map<string, Array<boolean | AddEventListenerOptions | undefined>>;
 } {
 	const handlers = new Map<string, EventHandler[]>();
+	const domOptions = new Map<string, Array<boolean | AddEventListenerOptions | undefined>>();
 	const cleanups: Array<() => void> = [];
 	const add = (name: string, cb: EventHandler): void => {
 		const list = handlers.get(name) ?? [];
@@ -162,7 +166,17 @@ export function makeFakePlugin(
 		register: (cb: () => void) => {
 			cleanups.push(cb);
 		},
-		registerDomEvent: (_el: unknown, type: string, cb: EventHandler) => add(type, cb),
+		registerDomEvent: (
+			_el: unknown,
+			type: string,
+			cb: EventHandler,
+			options?: boolean | AddEventListenerOptions,
+		) => {
+			add(type, cb);
+			const opts = domOptions.get(type) ?? [];
+			opts.push(options);
+			domOptions.set(type, opts);
+		},
 		registerEvent: () => undefined,
 		app: {
 			loadLocalStorage: (key: string) => storage.get(key) ?? null,
@@ -199,5 +213,5 @@ export function makeFakePlugin(
 			await Promise.resolve();
 		}
 	};
-	return { plugin, fire, cleanups };
+	return { plugin, fire, cleanups, domOptions };
 }

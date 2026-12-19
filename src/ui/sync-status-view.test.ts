@@ -64,7 +64,6 @@ describe('SyncStatusView', () => {
 		const openInitialSyncModal = vi.fn();
 		const resolveInitialDeleteGuard = vi.fn(() => Promise.resolve());
 		const plugin = {
-			settings: { collaborationMode: 'single' },
 			getBridge: () => ({
 				on: (name: string, cb: (...data: unknown[]) => unknown) => events.on(name, cb),
 				getStatusSnapshot,
@@ -84,7 +83,11 @@ describe('SyncStatusView', () => {
 
 		expect(getStatusSnapshot).toHaveBeenCalledTimes(1);
 		expect(view.contentEl.textContent).toContain('Sync status');
-		expect(view.contentEl.textContent).toContain('Collaboration mode: Single active client');
+		expect(view.contentEl.textContent).not.toContain('Collaboration mode:');
+		expect(view.contentEl.textContent).toContain('Local: Active • Peers: Alone');
+		expect(view.contentEl.textContent).toContain(
+			'Drive poll: 60 s • Local publish: 60 s quiet / 300 s max',
+		);
 		expect(view.contentEl.textContent).not.toContain('Refresh');
 
 		// Verify Scan now is inside Full scan card and Flush and sync now is inside Queues and latency card.
@@ -146,6 +149,120 @@ describe('SyncStatusView', () => {
 		const view = new SyncStatusView({} as WorkspaceLeaf, plugin);
 		await view.onOpen();
 		expect(view.contentEl.textContent).toContain('Failed to load status: bridge down');
+		await view.onClose();
+	});
+
+	it('renders decomposed Presence card with mismatch warning and Drive presence table', async () => {
+		let snapshot: SyncStatusSnapshot = {
+			...sampleSnapshot,
+			presence: {
+				localActive: true,
+				peerMode: 'overlap',
+				pollIntervalSec: 10,
+				quietDelaySec: 10,
+				streamCapSec: 15,
+				visiblePaths: ['Notes/a.md', 'Notes/b.md'],
+				rootVersion: 17,
+				selfPresentOnDrive: false,
+				entries: [
+					{
+						clientKey: 'vsp_self1234',
+						isSelf: true,
+						updatedAtSec: 1700000000,
+						ageSec: 365,
+						fresh: false,
+						views: ['Notes/a.md'],
+					},
+					{
+						clientKey: 'vsp_peer5678',
+						isSelf: false,
+						updatedAtSec: 1700000350,
+						ageSec: 15,
+						fresh: true,
+						views: ['Notes/a.md', 'AbCd12'],
+					},
+					{
+						clientKey: 'vsp_idle9999',
+						isSelf: false,
+						updatedAtSec: 1700000245,
+						ageSec: 120,
+						fresh: true,
+						views: [],
+					},
+				],
+			},
+		};
+		const plugin = {
+			getBridge: () => ({
+				on: () => ({}),
+				getStatusSnapshot: () => Promise.resolve(snapshot),
+			}),
+		} as unknown as VaultSharePlugin;
+
+		const view = new SyncStatusView({} as WorkspaceLeaf, plugin);
+		await view.onOpen();
+
+		expect(view.contentEl.textContent).toContain('Local: Active • Peers: View overlap');
+		expect(view.contentEl.textContent).toContain(
+			'Drive poll: 10 s • Local publish: 10 s quiet / 15 s max',
+		);
+		expect(view.contentEl.textContent).toContain('Visible views: Notes/a.md, Notes/b.md');
+		expect(view.contentEl.textContent).toContain('Root version: 17');
+
+		const mismatchEl = view.contentEl.querySelector('.vaultshare-presence-mismatch');
+		expect(mismatchEl?.classList.contains('is-hidden')).toBe(false);
+
+		const rows = [...view.contentEl.querySelectorAll('.vaultshare-presence-row')];
+		expect(rows).toHaveLength(3);
+		expect(rows[0]?.textContent).toContain('vsp_self1234');
+		expect(rows[0]?.textContent).toContain('(this device)');
+		expect(rows[0]?.textContent).toContain('Expired');
+		expect(rows[0]?.textContent).toContain('6 m 5 s ago');
+		expect(rows[0]?.textContent).toContain('Notes/a.md');
+
+		expect(rows[1]?.textContent).toContain('vsp_peer5678');
+		expect(rows[1]?.textContent).not.toContain('(this device)');
+		expect(rows[1]?.textContent).toContain('Fresh');
+		expect(rows[1]?.textContent).toContain('15 s ago');
+		expect(rows[1]?.textContent).toContain('Notes/a.md, AbCd12');
+
+		expect(rows[2]?.textContent).toContain('vsp_idle9999');
+		expect(rows[2]?.textContent).toContain('2 m ago');
+		expect(rows[2]?.textContent).toContain('No open views');
+
+		// When selfPresentOnDrive is true, mismatch warning is hidden.
+		snapshot = {
+			...snapshot,
+			presence: {
+				...snapshot.presence,
+				selfPresentOnDrive: true,
+			},
+		};
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(mismatchEl?.classList.contains('is-hidden')).toBe(true);
+
+		// When locally inactive with no entries and pollIntervalSec === 0, show Off, empty state, and no mismatch.
+		snapshot = {
+			...sampleSnapshot,
+			presence: {
+				localActive: false,
+				peerMode: 'alone',
+				pollIntervalSec: 0,
+				quietDelaySec: 60,
+				streamCapSec: 300,
+				visiblePaths: [],
+				rootVersion: 18,
+				selfPresentOnDrive: false,
+				entries: [],
+			},
+		};
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(view.contentEl.textContent).toContain('Local: Inactive • Peers: Alone');
+		expect(view.contentEl.textContent).toContain('Drive poll: Off');
+		expect(view.contentEl.textContent).toContain('Visible views: none');
+		expect(view.contentEl.textContent).toContain('No devices recorded on Drive.');
+		expect(mismatchEl?.classList.contains('is-hidden')).toBe(true);
+
 		await view.onClose();
 	});
 });

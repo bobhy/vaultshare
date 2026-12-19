@@ -29,11 +29,37 @@ interface StatusDomRefs {
 	scanLabelEl: HTMLElement;
 	queueCountsEl: HTMLElement;
 	latencyEl: HTMLElement;
-	syncModeEl: HTMLElement;
 	catchUpEl: HTMLElement;
+	presenceSummaryEl: HTMLElement;
+	presenceCadenceEl: HTMLElement;
+	presenceVisibleEl: HTMLElement;
+	presenceMismatchEl: HTMLElement;
+	presenceRootVersionEl: HTMLElement;
+	presenceTableEl: HTMLElement;
 	conflictsCountsEl: HTMLElement;
 	reconcileBtn: ButtonComponent;
 	metricCountEls: Map<string, HTMLElement>;
+}
+
+const PEER_MODE_LABELS: Record<string, string> = {
+	alone: 'Alone',
+	peer: 'Peer active',
+	overlap: 'View overlap',
+};
+
+function formatPresenceAge(ageSec: number): string {
+	const safe = Math.max(0, Math.floor(ageSec));
+	if (safe < 60) {
+		return `${safe} s ago`;
+	}
+	if (safe < 3600) {
+		const mins = Math.floor(safe / 60);
+		const secs = safe % 60;
+		return secs > 0 ? `${mins} m ${secs} s ago` : `${mins} m ago`;
+	}
+	const hrs = Math.floor(safe / 3600);
+	const mins = Math.floor((safe % 3600) / 60);
+	return mins > 0 ? `${hrs} h ${mins} m ago` : `${hrs} h ago`;
 }
 
 const SESSION_COUNTER_LABELS: ReadonlyArray<readonly [string, keyof SyncStatusSnapshot['sessionResolutions']]> = [
@@ -184,8 +210,27 @@ export class SyncStatusView extends ItemView {
 			});
 		const queueCountsEl = queueCard.createDiv({ cls: 'vaultshare-status-primary' });
 		const latencyEl = queueCard.createDiv({ cls: 'vaultshare-muted' });
-		const syncModeEl = queueCard.createDiv({ cls: 'vaultshare-muted' });
 		const catchUpEl = queueCard.createDiv({ cls: 'vaultshare-muted' });
+
+		// Presence card (decomposed: local judgement + Drive presence table).
+		const presenceCard = cardsEl.createDiv({ cls: 'vaultshare-card' });
+		presenceCard.createSpan({ cls: 'vaultshare-card-heading', text: 'Presence' });
+
+		const localSection = presenceCard.createDiv({ cls: 'vaultshare-presence-section' });
+		localSection.createDiv({ cls: 'vaultshare-presence-subheading', text: 'Local judgement' });
+		const presenceSummaryEl = localSection.createDiv({ cls: 'vaultshare-status-primary' });
+		const presenceCadenceEl = localSection.createDiv({ cls: 'vaultshare-muted' });
+		const presenceVisibleEl = localSection.createDiv({ cls: 'vaultshare-muted' });
+		const presenceMismatchEl = localSection.createDiv({
+			cls: 'vaultshare-warning vaultshare-presence-mismatch is-hidden',
+			text: 'Locally active, but this device is absent or expired in the Drive presence table.',
+		});
+
+		const tableSection = presenceCard.createDiv({ cls: 'vaultshare-presence-section' });
+		const tableHeader = tableSection.createDiv({ cls: 'vaultshare-row' });
+		tableHeader.createDiv({ cls: 'vaultshare-presence-subheading', text: 'Drive presence table' });
+		const presenceRootVersionEl = tableHeader.createSpan({ cls: 'vaultshare-muted' });
+		const presenceTableEl = tableSection.createDiv({ cls: 'vaultshare-presence-table' });
 
 		// Conflicts card (Reconcile button at top right when conflicts > 0).
 		const confCard = cardsEl.createDiv({ cls: 'vaultshare-card' });
@@ -225,8 +270,13 @@ export class SyncStatusView extends ItemView {
 			scanLabelEl,
 			queueCountsEl,
 			latencyEl,
-			syncModeEl,
 			catchUpEl,
+			presenceSummaryEl,
+			presenceCadenceEl,
+			presenceVisibleEl,
+			presenceMismatchEl,
+			presenceRootVersionEl,
+			presenceTableEl,
 			conflictsCountsEl,
 			reconcileBtn,
 			metricCountEls,
@@ -332,9 +382,6 @@ export class SyncStatusView extends ItemView {
 			'title',
 			`Last: ${snap.highPriLatencyMs.last.toFixed(1)} ms • Max: ${snap.highPriLatencyMs.max.toFixed(1)} ms`,
 		);
-		r.syncModeEl.setText(
-			`Collaboration mode: ${this.plugin.settings.collaborationMode === 'multi' ? 'Multiple active clients' : 'Single active client'}`,
-		);
 
 		// Startup catch-up: local changes diff plus the first Drive changes drain,
 		// during which nothing else syncs.
@@ -346,6 +393,52 @@ export class SyncStatusView extends ItemView {
 					? 'Startup catch-up: not run yet'
 					: `Startup catch-up: ${(cu.lastMs / 1000).toFixed(1)} s (longest ${(cu.maxMs / 1000).toFixed(1)} s)`,
 		);
+
+		// Presence (local judgement + Drive presence table).
+		const p = snap.presence;
+		const localStateLabel = p.localActive ? 'Active' : 'Inactive';
+		const peerModeLabel = PEER_MODE_LABELS[p.peerMode] ?? p.peerMode;
+		r.presenceSummaryEl.setText(`Local: ${localStateLabel} • Peers: ${peerModeLabel}`);
+		const pollText = p.pollIntervalSec > 0 ? `${p.pollIntervalSec} s` : 'Off';
+		r.presenceCadenceEl.setText(
+			`Drive poll: ${pollText} • Local publish: ${p.quietDelaySec} s quiet / ${p.streamCapSec} s max`,
+		);
+		r.presenceVisibleEl.setText(
+			p.visiblePaths.length > 0
+				? `Visible views: ${p.visiblePaths.join(', ')}`
+				: 'Visible views: none',
+		);
+		r.presenceMismatchEl.toggleClass('is-hidden', !(p.localActive && !p.selfPresentOnDrive));
+
+		r.presenceRootVersionEl.setText(`Root version: ${p.rootVersion}`);
+		r.presenceTableEl.empty();
+		if (p.entries.length === 0) {
+			r.presenceTableEl.createDiv({
+				cls: 'vaultshare-muted',
+				text: 'No devices recorded on Drive.',
+			});
+		} else {
+			for (const entry of p.entries) {
+				const row = r.presenceTableEl.createDiv({ cls: 'vaultshare-presence-row' });
+				const rowHeader = row.createDiv({ cls: 'vaultshare-presence-row-header' });
+				rowHeader.createSpan({ cls: 'vaultshare-presence-key', text: entry.clientKey });
+				if (entry.isSelf) {
+					rowHeader.createSpan({ cls: 'vaultshare-badge', text: '(this device)' });
+				}
+				rowHeader.createSpan({
+					cls: `vaultshare-badge ${entry.fresh ? 'vaultshare-presence-fresh' : 'vaultshare-presence-expired'}`,
+					text: entry.fresh ? 'Fresh' : 'Expired',
+				});
+				rowHeader.createSpan({
+					cls: 'vaultshare-muted',
+					text: formatPresenceAge(entry.ageSec),
+				});
+				row.createDiv({
+					cls: 'vaultshare-muted vaultshare-presence-views',
+					text: entry.views.length > 0 ? entry.views.join(', ') : 'No open views',
+				});
+			}
+		}
 
 		// Conflicts.
 		r.conflictsCountsEl.setText(

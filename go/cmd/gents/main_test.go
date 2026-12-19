@@ -167,12 +167,6 @@ func TestEmitTypeTreeAndCodegenSmoke(t *testing.T) {
 			"export const DEFAULT_SETTINGS: PluginSettings =",
 			"export const SETTINGS_LIMITS =",
 			"maxMiddleResolutions: 2,",
-			"minIdleSyncDelaySec: 5,",
-			"maxIdleSyncDelaySec: 3600,",
-			"minLocalEditLatencySec: 1,",
-			"maxLocalEditLatencySec: 300,",
-			"minDriveSyncLatencySec: 5,",
-			"maxDriveSyncLatencySec: 3600,",
 			"minOpenLockTimeoutSec: 0,",
 			"maxOpenLockTimeoutSec: 60,",
 			"minQuitFlushTimeoutSec: 0,",
@@ -183,6 +177,16 @@ func TestEmitTypeTreeAndCodegenSmoke(t *testing.T) {
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("generated output missing %q", want)
+			}
+		}
+		for _, legacy := range []string{
+			"collaborationMode",
+			"idleSyncDelaySec",
+			"localEditLatencySec",
+			"driveSyncLatencySec",
+		} {
+			if strings.Contains(out, legacy) {
+				t.Errorf("generated output unexpectedly contains legacy key %q", legacy)
 			}
 		}
 	})

@@ -36,7 +36,7 @@ Scope: `go/gdrive/`, `go/syncstate/`, `go/syncengine/ports.go`, `go/syncengine/f
 ## Phase 2 — Settings & RPC Schema
 Scope: `go/settings/`, `go/cmd/gents/`, `go/cmd/plugin/`, `src/wasm/`
 
-- [ ] **2.1 Retire manual collaboration settings (`go/settings/`)**: *(Sequenced after Phase 3 and Phase 4.3/4.4 remove all Go/TS callers so every phase passes the full build/test gate.)*
+- [x] **2.1 Retire manual collaboration settings (`go/settings/`)**: *(Sequenced after Phase 3 and Phase 4.3/4.4 remove all Go/TS callers so every phase passes the full build/test gate.)*
   - Remove `CollaborationMode`, `IdleSyncDelaySec`, `LocalEditLatencySec`, `DriveSyncLatencySec` (and unused bounds/constants) from `PluginSettings` and `DefaultSettings()`. Ensure `NormalizeSettings` and TS settings loading silently ignore legacy keys in saved `data.json`.
 - [x] **2.2 Presence telemetry & `SetUserActive` RPC types (`go/settings/`, `go/cmd/gents/`)**:
   - Add `PresencePeerEntry` (`ClientKey`, `IsSelf`, `UpdatedAtSec`, `AgeSec`, `Fresh`, `Views []string`) and `PresenceStatus` (`LocalActive`, `PeerMode`, `PollIntervalSec`, `QuietDelaySec`, `StreamCapSec`, `VisiblePaths`, `RootVersion`, `SelfPresentOnDrive`, `Entries []PresencePeerEntry`) to `SyncStatusSnapshot`.
@@ -73,16 +73,16 @@ Scope: `go/syncengine/`
 ## Phase 4 — TypeScript Shell, Visible Views, Idle Tracker & Sync Status UI
 Scope: `src/`, `styles.css`
 
-- [ ] **4.1 Visible-only `OpenPathsTracker` (`src/ui/open-paths.ts`)**:
+- [x] **4.1 Visible-only `OpenPathsTracker` (`src/ui/open-paths.ts`)**:
   - Filter `iterateAllLeaves` using `view.containerEl.isShown()` (plus `getActiveFile()`, active first) so background tabs and collapsed sidebar panes do not claim presence overlap.
   - Update `open-paths.test.ts`.
-- [ ] **4.2 Passive throttled idle tracker & `quit` clear (`src/sync-triggers.ts`, `src/main.ts`)**:
+- [x] **4.2 Passive throttled idle tracker & `quit` clear (`src/sync-triggers.ts`, `src/main.ts`)**:
   - Register passive `pointerdown`, `keydown`, `wheel`, `touchstart`, `pointermove` listeners on `activeWindow` (throttled ~5–10 s in JS) driving `bridge.setUserActive(false)` after `T_idle = 5 min` and `bridge.setUserActive(true)` immediately on input.
   - Preserve Option B on desktop `blur` (`10 s` settle flushes dirty edits only without clearing presence) and clear presence on `hidden` / `quit`.
   - Update `sync-triggers.test.ts` and `main.test.ts`.
-- [ ] **4.3 Remove Collaboration settings UI (`src/settings.ts`, `src/settings.test.ts`)**:
+- [x] **4.3 Remove Collaboration settings UI (`src/settings.ts`, `src/settings.test.ts`)**:
   - Remove the **Collaboration** section (`collaborationMode`, `idleSyncDelaySec`, `localEditLatencySec`, `driveSyncLatencySec`) and clean up `settings.test.ts`.
-- [ ] **4.4 Decomposed Presence card in `SyncStatusView` (`src/ui/sync-status-view.ts`, `styles.css`)**:
+- [x] **4.4 Decomposed Presence card in `SyncStatusView` (`src/ui/sync-status-view.ts`, `styles.css`)**:
   - Replace the Collaboration mode row with a **Presence** card rendering **(a) Local judgement** (active/inactive, `Alone`/`Peer`/`Overlap`, effective poll & publish cadence, visible views) and **(b) Drive presence table** (all `vsp_*` entries including `(this device)`, server-adjusted age, freshness, decoded view paths / raw hashes, and mismatch indicator when locally active but absent/expired on Drive).
   - Update `sync-status-view.test.ts`.
 

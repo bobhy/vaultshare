@@ -7,6 +7,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LogEntry } from './settings.generated';
 import {
+	ACTIVITY_THROTTLE_MS,
 	DESKTOP_BLUR_FLUSH_DELAY_MS,
 	LONG_ABSENCE_MS,
 	PREV_QUIT_LOGS_KEY,
@@ -14,6 +15,7 @@ import {
 	reportVisibility,
 	type SyncTriggerTarget,
 	takePreviousQuitLogs,
+	USER_IDLE_TIMEOUT_MS,
 } from './sync-triggers';
 import { makeFakePlugin, makeTextFileView, setPlatformMode } from './test-helpers';
 
@@ -32,6 +34,10 @@ function fakeEngine(): { engine: SyncTriggerTarget; calls: string[] } {
 			calls.push(`setVisible(${String(visible)}${longAbsence ? ',long' : ''})`);
 			return Promise.resolve();
 		},
+		setUserActive: (active) => {
+			calls.push(`setUserActive(${String(active)})`);
+			return Promise.resolve();
+		},
 	};
 	return { engine, calls };
 }
@@ -41,6 +47,7 @@ describe('registerSyncTriggers', () => {
 	beforeEach(() => {
 		vi.useFakeTimers();
 		setPlatformMode('desktop');
+		doc.visibilityState = 'visible';
 		vi.stubGlobal('activeDocument', doc);
 		vi.stubGlobal('activeWindow', {});
 	});
@@ -145,7 +152,8 @@ describe('registerSyncTriggers', () => {
 		expect(save).not.toHaveBeenCalled();
 		expect(calls).toEqual(['triggerEventSync(focus)']);
 
-		// Sustained blur (>= LONG_ABSENCE_MS): flushes after delay without polling, focus triggers longAbsence return.
+		// Sustained blur (>= LONG_ABSENCE_MS): flushes after delay without polling or clearing presence;
+		// crossing USER_IDLE_TIMEOUT_MS transitions idle; focus restores active + longAbsence return.
 		calls.length = 0;
 		await fire('blur');
 		await vi.advanceTimersByTimeAsync(DESKTOP_BLUR_FLUSH_DELAY_MS);
@@ -153,8 +161,15 @@ describe('registerSyncTriggers', () => {
 		expect(calls).toEqual(['flushPending(poll=false)']);
 
 		vi.advanceTimersByTime(LONG_ABSENCE_MS);
+		expect(calls).toEqual(['flushPending(poll=false)', 'setUserActive(false)']);
+
 		await fire('focus');
-		expect(calls).toEqual(['flushPending(poll=false)', 'setVisible(true,long)']);
+		expect(calls).toEqual([
+			'flushPending(poll=false)',
+			'setUserActive(false)',
+			'setUserActive(true)',
+			'setVisible(true,long)',
+		]);
 	});
 
 	it('mobile skips desktop blur and focus listeners', async () => {
@@ -234,7 +249,7 @@ describe('registerSyncTriggers', () => {
 		expect(added).toHaveLength(1);
 		await Promise.all(added);
 		expect(save).toHaveBeenCalledTimes(1);
-		expect(calls).toEqual(['flushPending(poll=true,5000)']);
+		expect(calls).toEqual(['setUserActive(false)', 'flushPending(poll=true,5000)']);
 	});
 
 	it('on quit with timeout 0 or stopped engine registers no quit task', async () => {
@@ -293,5 +308,111 @@ describe('registerSyncTriggers', () => {
 			'Quit flush failed',
 		]);
 		expect(plugin.app.loadLocalStorage(PREV_QUIT_LOGS_KEY)).toBeNull();
+	});
+
+	it('registers all five user activity events with passive: true', () => {
+		const { plugin, domOptions } = makeFakePlugin();
+		const { engine } = fakeEngine();
+		registerSyncTriggers(plugin, () => engine);
+
+		for (const ev of ['pointerdown', 'keydown', 'wheel', 'touchstart', 'pointermove']) {
+			expect(domOptions.get(ev)).toEqual([{ passive: true }]);
+		}
+	});
+
+	it('transitions idle after USER_IDLE_TIMEOUT_MS and returns active immediately on input', async () => {
+		const { plugin, fire } = makeFakePlugin();
+		const { engine, calls } = fakeEngine();
+		registerSyncTriggers(plugin, () => engine);
+
+		vi.advanceTimersByTime(USER_IDLE_TIMEOUT_MS - 1);
+		expect(calls).toEqual([]);
+
+		vi.advanceTimersByTime(1);
+		expect(calls).toEqual(['setUserActive(false)']);
+
+		// Input immediately exits idle without waiting for ACTIVITY_THROTTLE_MS.
+		await fire('keydown');
+		expect(calls).toEqual(['setUserActive(false)', 'setUserActive(true)']);
+	});
+
+	it('throttles repeated activity events while active and postpones idle once throttle expires', async () => {
+		const { plugin, fire } = makeFakePlugin();
+		const { engine, calls } = fakeEngine();
+		registerSyncTriggers(plugin, () => engine);
+
+		// First activity event sets the throttle anchor.
+		await fire('pointerdown');
+		expect(calls).toEqual([]);
+
+		// Activity just before throttle elapses does not re-arm the idle timer.
+		vi.advanceTimersByTime(ACTIVITY_THROTTLE_MS - 1);
+		await fire('pointermove');
+		expect(calls).toEqual([]);
+
+		// Wait until original idle deadline from pointerdown (ACTIVITY_THROTTLE_MS - 1 already elapsed).
+		vi.advanceTimersByTime(USER_IDLE_TIMEOUT_MS - ACTIVITY_THROTTLE_MS + 1);
+		expect(calls).toEqual(['setUserActive(false)']);
+
+		// Reset and verify an event after the throttle window DOES postpone idle.
+		calls.length = 0;
+		await fire('keydown');
+		expect(calls).toEqual(['setUserActive(true)']);
+
+		vi.advanceTimersByTime(USER_IDLE_TIMEOUT_MS / 2);
+		await fire('wheel');
+		expect(calls).toEqual(['setUserActive(true)']);
+
+		vi.advanceTimersByTime(USER_IDLE_TIMEOUT_MS / 2);
+		expect(calls).toEqual(['setUserActive(true)']);
+
+		vi.advanceTimersByTime(USER_IDLE_TIMEOUT_MS / 2);
+		expect(calls).toEqual(['setUserActive(true)', 'setUserActive(false)']);
+	});
+
+	it('pauses idle timer while hidden and restores active state when returning visible', async () => {
+		const { plugin, fire } = makeFakePlugin();
+		const { engine, calls } = fakeEngine();
+		registerSyncTriggers(plugin, () => engine);
+
+		// Hide window -> cancels idle timer so hidden duration doesn't emit setUserActive(false).
+		doc.visibilityState = 'hidden';
+		await fire('visibilitychange');
+		vi.advanceTimersByTime(USER_IDLE_TIMEOUT_MS + 10_000);
+		expect(calls).toEqual(['setVisible(false)', 'flushPending(poll=false)']);
+
+		// Return visible -> re-arms idle timer without redundant setUserActive(true).
+		doc.visibilityState = 'visible';
+		await fire('visibilitychange');
+		expect(calls).toEqual(['setVisible(false)', 'flushPending(poll=false)', 'setVisible(true,long)']);
+
+		// Now go idle while visible, hide, then return visible -> emits setUserActive(true).
+		calls.length = 0;
+		vi.advanceTimersByTime(USER_IDLE_TIMEOUT_MS);
+		expect(calls).toEqual(['setUserActive(false)']);
+		doc.visibilityState = 'hidden';
+		await fire('visibilitychange');
+		doc.visibilityState = 'visible';
+		await fire('visibilitychange');
+		expect(calls).toEqual([
+			'setUserActive(false)',
+			'setVisible(false)',
+			'flushPending(poll=false)',
+			'setUserActive(true)',
+			'setVisible(true)',
+		]);
+	});
+
+	it('clears pending blur and idle timers on plugin unload cleanup', async () => {
+		const { plugin, fire, cleanups } = makeFakePlugin();
+		const { engine, calls } = fakeEngine();
+		registerSyncTriggers(plugin, () => engine);
+
+		await fire('blur');
+		for (const fn of cleanups) {
+			fn();
+		}
+		await vi.advanceTimersByTimeAsync(USER_IDLE_TIMEOUT_MS + DESKTOP_BLUR_FLUSH_DELAY_MS);
+		expect(calls).toEqual([]);
 	});
 });

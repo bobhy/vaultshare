@@ -178,6 +178,7 @@
 .vaultshare-status-body.is-hidden,
 .vaultshare-card.is-hidden,
 .vaultshare-error.is-hidden,
+.vaultshare-warning.is-hidden,
 .vaultshare-initial-suboptions.is-hidden,
 .vaultshare-status-view button.is-hidden {
 	display: none;
@@ -250,6 +251,65 @@
 	display: flex;
 	justify-content: space-between;
 	gap: 6px;
+}
+
+.vaultshare-presence-section {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+
+.vaultshare-presence-section + .vaultshare-presence-section {
+	border-top: 1px solid var(--background-modifier-border);
+	padding-top: 8px;
+}
+
+.vaultshare-presence-subheading {
+	font-size: var(--font-ui-small);
+	font-weight: var(--font-semibold);
+	color: var(--text-muted);
+}
+
+.vaultshare-presence-table {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+
+.vaultshare-presence-row {
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-s, 6px);
+	padding: 6px 8px;
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	background: var(--background-primary);
+}
+
+.vaultshare-presence-row-header {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	flex-wrap: wrap;
+}
+
+.vaultshare-presence-key {
+	font-family: var(--font-monospace);
+	font-size: var(--font-ui-small);
+	font-weight: var(--font-semibold);
+	color: var(--text-normal);
+}
+
+.vaultshare-presence-views {
+	overflow-wrap: anywhere;
+}
+
+.vaultshare-presence-fresh {
+	color: var(--text-success);
+}
+
+.vaultshare-presence-expired {
+	color: var(--text-warning);
 }
 
 .vaultshare-log-list {

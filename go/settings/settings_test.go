@@ -41,30 +41,14 @@ func TestNormalizeSettings(t *testing.T) {
 			},
 		},
 		{
-			name: "clamps concurrency, log horizon, collaboration mode, timers below min, and full scan below min",
+			name: "clamps concurrency, log horizon, and full scan below min",
 			in: PluginSettings{
-				CollaborationMode:   "bogus",
-				IdleSyncDelaySec:    1,
-				LocalEditLatencySec: 0,
-				DriveSyncLatencySec: 2,
 				FullScanIntervalMin: 1,
 				MaxPendingRequests:  99,
 				LogMinSeverity:      "BOGUS",
 				LogHorizon:          5,
 			},
 			check: func(t *testing.T, got PluginSettings) {
-				if got.CollaborationMode != CollaborationSingle {
-					t.Errorf("CollaborationMode = %q, want %q", got.CollaborationMode, CollaborationSingle)
-				}
-				if got.IdleSyncDelaySec != MinIdleSyncDelaySec {
-					t.Errorf("IdleSyncDelaySec = %d, want %d", got.IdleSyncDelaySec, MinIdleSyncDelaySec)
-				}
-				if got.LocalEditLatencySec != DefaultSettings().LocalEditLatencySec {
-					t.Errorf("LocalEditLatencySec = %d, want %d", got.LocalEditLatencySec, DefaultSettings().LocalEditLatencySec)
-				}
-				if got.DriveSyncLatencySec != MinDriveSyncLatencySec {
-					t.Errorf("DriveSyncLatencySec = %d, want %d", got.DriveSyncLatencySec, MinDriveSyncLatencySec)
-				}
 				if got.FullScanIntervalMin != MinFullScanIntervalMin {
 					t.Errorf("FullScanIntervalMin = %d, want %d", got.FullScanIntervalMin, MinFullScanIntervalMin)
 				}
@@ -80,49 +64,13 @@ func TestNormalizeSettings(t *testing.T) {
 			},
 		},
 		{
-			name: "clamps timers and full scan above max and preserves multi collaboration mode",
+			name: "clamps full scan above max",
 			in: PluginSettings{
-				CollaborationMode:   CollaborationMulti,
-				IdleSyncDelaySec:    MaxIdleSyncDelaySec + 10,
-				LocalEditLatencySec: MaxLocalEditLatencySec + 10,
-				DriveSyncLatencySec: MaxDriveSyncLatencySec + 10,
 				FullScanIntervalMin: MaxFullScanIntervalMin + 10,
 			},
 			check: func(t *testing.T, got PluginSettings) {
-				if got.CollaborationMode != CollaborationMulti {
-					t.Errorf("CollaborationMode = %q, want %q", got.CollaborationMode, CollaborationMulti)
-				}
-				if got.IdleSyncDelaySec != MaxIdleSyncDelaySec {
-					t.Errorf("IdleSyncDelaySec = %d, want %d", got.IdleSyncDelaySec, MaxIdleSyncDelaySec)
-				}
-				if got.LocalEditLatencySec != MaxLocalEditLatencySec {
-					t.Errorf("LocalEditLatencySec = %d, want %d", got.LocalEditLatencySec, MaxLocalEditLatencySec)
-				}
-				if got.DriveSyncLatencySec != MaxDriveSyncLatencySec {
-					t.Errorf("DriveSyncLatencySec = %d, want %d", got.DriveSyncLatencySec, MaxDriveSyncLatencySec)
-				}
 				if got.FullScanIntervalMin != MaxFullScanIntervalMin {
 					t.Errorf("FullScanIntervalMin = %d, want %d", got.FullScanIntervalMin, MaxFullScanIntervalMin)
-				}
-			},
-		},
-		{
-			name: "preserves independent IdleSyncDelaySec and LocalEditLatencySec within bounds",
-			in: PluginSettings{
-				CollaborationMode:   CollaborationMulti,
-				IdleSyncDelaySec:    10,
-				LocalEditLatencySec: 45,
-				DriveSyncLatencySec: 15,
-			},
-			check: func(t *testing.T, got PluginSettings) {
-				if got.IdleSyncDelaySec != 10 {
-					t.Errorf("IdleSyncDelaySec = %d, want 10", got.IdleSyncDelaySec)
-				}
-				if got.LocalEditLatencySec != 45 {
-					t.Errorf("LocalEditLatencySec = %d, want 45", got.LocalEditLatencySec)
-				}
-				if got.DriveSyncLatencySec != 15 {
-					t.Errorf("DriveSyncLatencySec = %d, want 15", got.DriveSyncLatencySec)
 				}
 			},
 		},
@@ -313,7 +261,7 @@ func TestPresenceTypesAndLegacyKeyIgnore(t *testing.T) {
 	})
 
 	t.Run("PluginSettings ignores unknown legacy keys on unmarshal and normalize", func(t *testing.T) {
-		raw := []byte(`{"syncRootFolder":"MyVault","legacyUnknownKey":123,"oldMode":"foo"}`)
+		raw := []byte(`{"syncRootFolder":"MyVault","collaborationMode":"multi","idleSyncDelaySec":120,"localEditLatencySec":15,"driveSyncLatencySec":30,"legacyUnknownKey":123,"oldMode":"foo"}`)
 		var cfg PluginSettings
 		if err := json.Unmarshal(raw, &cfg); err != nil {
 			t.Fatalf("json.Unmarshal with unknown keys failed: %v", err)
