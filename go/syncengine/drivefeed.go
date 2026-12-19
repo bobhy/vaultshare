@@ -200,6 +200,7 @@ func (e *Engine) applyChangePage(ctx context.Context, page gdrive.ChangePage, de
 				_ = e.handleSyncRootMissing(ctx)
 			} else {
 				e.setSyncRootTrashed(ch.File.Trashed)
+				e.observeSyncRootPresence(ch.File.Version, ch.File.AppProperties)
 			}
 			continue
 		}

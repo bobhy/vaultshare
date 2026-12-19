@@ -413,9 +413,21 @@ func (c *coState) handleQueue(m any) bool {
 		}
 	case msgSetOpenPaths:
 		clear(c.openPaths)
+		ordered := make([]string, 0, len(m.paths)+1)
+		seen := make(map[string]bool, len(m.paths)+1)
+		if m.active != "" {
+			c.openPaths[m.active] = true
+			ordered = append(ordered, m.active)
+			seen[m.active] = true
+		}
 		for _, p := range m.paths {
 			c.openPaths[p] = true
+			if !seen[p] {
+				seen[p] = true
+				ordered = append(ordered, p)
+			}
 		}
+		c.presence.visiblePaths = ordered
 		if m.active != "" && m.active != c.queue.active {
 			c.requestPoll() // the user is about to edit another file
 		}
@@ -428,6 +440,7 @@ func (c *coState) handleQueue(m any) bool {
 				}
 			}
 		}
+		c.onVisiblePathsChanged()
 		c.dispatch()
 		m.reply <- ack{}
 	case msgFullScanBegin:

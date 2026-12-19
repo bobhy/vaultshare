@@ -365,6 +365,7 @@ func (e *Engine) startLoopsLocked() {
 		e.loopWG.Go(func() { e.fileWorker(ctx) })
 	}
 	e.loopWG.Go(func() { e.systemWorker(ctx) })
+	e.loopWG.Go(func() { e.presenceWorker(ctx) })
 }
 
 // stopLoopsLocked stops the workers: the coordinator first stops handing out

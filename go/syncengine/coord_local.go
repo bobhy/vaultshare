@@ -19,17 +19,11 @@ type echoEntry struct {
 	mtimeMs   int64
 }
 
-type debounceEntry struct {
-	timer     *time.Timer
-	gen       uint64
-	firstSeen time.Time
-	source    string
-}
-
 type dirtyLocalEntry struct {
 	firstDirtyAt time.Time
 	lastDirtyAt  time.Time
 	source       string
+	nonVisible   bool
 }
 
 type pendingDeleteEntry struct {
@@ -74,7 +68,6 @@ type localState struct {
 	// work still running inside them; it is re-queued once that work is done.
 	deferredFolderTrash map[string]bool
 
-	debounces      map[string]*debounceEntry
 	dirtyLocal     map[string]dirtyLocalEntry
 	idleFlushTimer *time.Timer
 	idleFlushGen   uint64
@@ -93,7 +86,6 @@ func newLocalState() localState {
 		inSessionDeletes:    make(map[string]time.Time),
 		warnedNativeDocs:    make(map[string]bool),
 		deferredFolderTrash: make(map[string]bool),
-		debounces:           make(map[string]*debounceEntry),
 		dirtyLocal:          make(map[string]dirtyLocalEntry),
 		postStartLocal:      make(map[string]bool),
 		pendingDeletes:      make(map[string]*pendingDeleteEntry),
@@ -101,8 +93,8 @@ func newLocalState() localState {
 	}
 }
 
-// stopAllTimers stops every debounce, idle-flush, and delete-correlation timer
-// and forgets their entries.
+// stopAllTimers stops every idle-flush and delete-correlation timer and
+// forgets their entries.
 func (l *localState) stopAllTimers() {
 	if l.idleFlushTimer != nil {
 		l.idleFlushTimer.Stop()
@@ -110,10 +102,6 @@ func (l *localState) stopAllTimers() {
 		l.idleFlushGen++
 	}
 	clear(l.dirtyLocal)
-	for k, ent := range l.debounces {
-		ent.timer.Stop()
-		delete(l.debounces, k)
-	}
 	for k, del := range l.pendingDeletes {
 		del.timer.Stop()
 		delete(l.pendingDeletes, k)
@@ -186,10 +174,6 @@ type (
 	msgCancelDebounce struct {
 		path  string
 		reply chan ack
-	}
-	msgDebounceFired struct {
-		path string
-		gen  uint64
 	}
 	msgIdleFlushFired      struct{ gen uint64 }
 	msgFlushLocal          struct{ reply chan int }
@@ -309,12 +293,6 @@ func (c *coState) handleLocal(m any) bool {
 	case msgCancelDebounce:
 		c.cancelDebounce(m.path)
 		m.reply <- ack{}
-	case msgDebounceFired:
-		if ent, ok := l.debounces[m.path]; ok && ent.gen == m.gen {
-			delete(l.debounces, m.path)
-			c.queue.Enqueue(m.path, PriorityHigh, ent.source, c.now(), 0)
-			c.dispatch()
-		}
 	case msgIdleFlushFired:
 		if m.gen == l.idleFlushGen && len(l.dirtyLocal) > 0 {
 			l.idleFlushTimer = nil
@@ -380,13 +358,12 @@ func (c *coState) handleLocal(m any) bool {
 		c.enqueueRename(m.oldPath, m.candPath, "correlated-rename")
 		m.reply <- true
 	case msgRenameStarting:
-		_, held := l.debounces[m.oldPath]
 		_, dirty := l.dirtyLocal[m.oldPath]
 		_, queued := c.queue.queued[m.oldPath]
 		c.cancelDebounce(m.oldPath)
 		c.cancelDebounce(m.newPath)
 		delete(l.inSessionDeletes, m.oldPath)
-		m.reply <- held || dirty || queued
+		m.reply <- dirty || queued
 	case msgMarkPostStartLocal:
 		l.postStartLocal[m.path] = true
 		m.reply <- ack{}
@@ -397,6 +374,7 @@ func (c *coState) handleLocal(m any) bool {
 		m.reply <- ack{}
 	case msgResetLocal:
 		l.stopAllTimers()
+		c.presence.resetDriveState()
 		deferred := l.deferredFolderTrash
 		*l = newLocalState()
 		l.deferredFolderTrash = deferred
@@ -444,68 +422,69 @@ func (c *coState) consumeDriveEcho(fileID, md5Hex string) bool {
 	return false
 }
 
-const multiModeMinMaxWait = 5 * time.Minute
-
-// scheduleDebounce records path in dirtyLocal with a trailing idle-flush timer
-// (IdleSyncDelaySec) in Single active client mode, or starts/resets a per-path
-// hold-down debounce timer (LocalEditLatencySec) with an internal continuous-typing
-// cap in Multiple active clients mode.
+// scheduleDebounce records path in dirtyLocal and schedules the unified
+// presence-driven flush timer: non-visible edits coalesce for T_one_and_done
+// (2 s), while visible edits use the current peer tier's quiet pause (T_quiet)
+// and continuous-typing cap (T_stream).
 func (c *coState) scheduleDebounce(path, source string) {
 	l := &c.local
 	now := c.now()
+	wasEmpty := len(l.dirtyLocal) == 0
 
-	if c.h.cfg.CollaborationMode != settings.CollaborationMulti {
-		if ent, ok := l.debounces[path]; ok {
-			ent.timer.Stop()
-			delete(l.debounces, path)
-		}
-		d := l.dirtyLocal[path]
-		if d.firstDirtyAt.IsZero() {
-			d.firstDirtyAt = now
-		}
-		d.lastDirtyAt = now
-		d.source = source
-		l.dirtyLocal[path] = d
-		idleDelay := time.Duration(c.h.cfg.IdleSyncDelaySec) * time.Second
-		c.armIdleFlushTimer(idleDelay)
-		return
+	d := l.dirtyLocal[path]
+	if d.firstDirtyAt.IsZero() {
+		d.firstDirtyAt = now
 	}
+	d.lastDirtyAt = now
+	d.source = source
+	d.nonVisible = d.nonVisible || !c.openPaths[path]
+	l.dirtyLocal[path] = d
 
-	delete(l.dirtyLocal, path)
-	debounce := time.Duration(c.h.cfg.LocalEditLatencySec) * time.Second
-	multiMaxWait := max(multiModeMinMaxWait, 2*debounce)
-	wait := debounce
-	ent, exists := l.debounces[path]
-	if exists {
-		ent.timer.Stop()
-		wait = min(debounce, max(0, multiMaxWait-now.Sub(ent.firstSeen)))
-	} else {
-		ent = &debounceEntry{firstSeen: now}
-		l.debounces[path] = ent
+	c.rearmDirtyLocalTimer()
+	if wasEmpty {
+		c.adjustPollTimer()
 	}
-	l.timerGen++
-	ent.gen, ent.source = l.timerGen, source
-	co, gen := c.co, ent.gen
-	ent.timer = time.AfterFunc(wait, func() { sendTo(co, msgDebounceFired{path: path, gen: gen}) })
 }
 
-func (c *coState) rearmIdleFlushForDirty() {
-	if len(c.local.dirtyLocal) == 0 {
+// rearmDirtyLocalTimer schedules the single dirtyLocal flush timer for the
+// earliest deadline across all buffered entries, or flushes immediately if a
+// deadline has already elapsed.
+func (c *coState) rearmDirtyLocalTimer() {
+	l := &c.local
+	if len(l.dirtyLocal) == 0 {
+		if l.idleFlushTimer != nil {
+			l.idleFlushTimer.Stop()
+			l.idleFlushTimer = nil
+			l.idleFlushGen++
+		}
 		return
 	}
-	var latest time.Time
-	for _, ent := range c.local.dirtyLocal {
-		if ent.lastDirtyAt.After(latest) {
-			latest = ent.lastDirtyAt
+	mode, _, _ := c.computePeerTier()
+	_, tQuiet, tStream := tierTimings(mode, true)
+
+	var earliest time.Time
+	for _, ent := range l.dirtyLocal {
+		var due time.Time
+		if ent.nonVisible {
+			due = ent.lastDirtyAt.Add(tOneAndDone)
+		} else {
+			qDue := ent.lastDirtyAt.Add(tQuiet)
+			sDue := ent.firstDirtyAt.Add(tStream)
+			due = qDue
+			if sDue.Before(due) {
+				due = sDue
+			}
+		}
+		if earliest.IsZero() || due.Before(earliest) {
+			earliest = due
 		}
 	}
-	idleDelay := time.Duration(c.h.cfg.IdleSyncDelaySec) * time.Second
-	elapsed := c.now().Sub(latest)
-	if elapsed >= idleDelay {
+	wait := earliest.Sub(c.now())
+	if wait <= 0 {
 		c.flushLocalChanges()
 		return
 	}
-	c.armIdleFlushTimer(idleDelay - elapsed)
+	c.armIdleFlushTimer(wait)
 }
 
 func (c *coState) armIdleFlushTimer(d time.Duration) {
@@ -539,27 +518,19 @@ func (c *coState) flushLocalChanges() int {
 		c.queue.Enqueue(p, PriorityHigh, ent.source, c.now(), 0)
 		n++
 	}
-	for p, ent := range l.debounces {
-		ent.timer.Stop()
-		delete(l.debounces, p)
-		c.queue.Enqueue(p, PriorityHigh, "flush", c.now(), 0)
-		n++
-	}
 	c.dispatch()
+	if n > 0 {
+		c.adjustPollTimer()
+	}
 	return n
 }
 
 func (c *coState) cancelDebounce(path string) {
-	if ent, ok := c.local.debounces[path]; ok {
-		ent.timer.Stop()
-		delete(c.local.debounces, path)
-	}
 	if _, ok := c.local.dirtyLocal[path]; ok {
 		delete(c.local.dirtyLocal, path)
-		if len(c.local.dirtyLocal) == 0 && c.local.idleFlushTimer != nil {
-			c.local.idleFlushTimer.Stop()
-			c.local.idleFlushTimer = nil
-			c.local.idleFlushGen++
+		c.rearmDirtyLocalTimer()
+		if len(c.local.dirtyLocal) == 0 {
+			c.adjustPollTimer()
 		}
 	}
 }

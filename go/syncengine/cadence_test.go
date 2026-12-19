@@ -3,8 +3,8 @@ package syncengine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -14,8 +14,9 @@ import (
 	"vaultshare/go/syncstate"
 )
 
-// Poll cadence, continuous sync modes, triggers, and periodic Full Scan timer
-// on synctest's virtual clock.
+// Presence-driven adaptive poll cadence, quiet/stream publish timers,
+// non-visible one-and-done edits, triggers, and periodic Full Scan timer on
+// synctest's virtual clock.
 
 func cadenceRun(t *testing.T, cfg settings.PluginSettings, d time.Duration, act func(eng *Engine)) (polls int32, offline bool) {
 	t.Helper()
@@ -81,55 +82,103 @@ func virtualEngine(t *testing.T, cfg settings.PluginSettings, prep func(drive *f
 	return eng, drive, vault, sink
 }
 
-func multiModeSettings(pollIntervalSec int) settings.PluginSettings {
-	cfg := settings.DefaultSettings()
-	cfg.CollaborationMode = settings.CollaborationMulti
-	cfg.DriveSyncLatencySec = pollIntervalSec
-	return cfg
+// seedPeerPresence writes a fresh peer key onto drive.rootID and feeds it to
+// eng through the coordinator so tests don't depend on feed delay.
+func seedPeerPresence(t *testing.T, eng *Engine, drive *fakeDrive, peerKey string, at time.Time, viewHashes ...string) {
+	t.Helper()
+	val := encodePresenceValue(at.Unix(), viewHashes)
+	ptr := &val
+	updated, err := drive.PatchAppProperties(context.Background(), drive.rootID, map[string]*string{peerKey: ptr})
+	if err != nil {
+		t.Fatalf("seedPeerPresence PatchAppProperties: %v", err)
+	}
+	eng.observeSyncRootPresence(updated.Version, updated.AppProperties)
+	synctest.Wait()
 }
 
-func TestCadenceModesAndHeartbeat(t *testing.T) {
+func TestCadencePresenceTiersAndInactive(t *testing.T) {
 	cases := []struct {
 		name        string
-		cfg         settings.PluginSettings
-		act         func(eng *Engine)
-		atLeast     int32
-		atMost      int32
+		act         func(t *testing.T, eng *Engine, drive *fakeDrive, vault *fakeVault)
+		window      time.Duration
+		atLeast     int
+		atMost      int
 		wantOffline bool
 	}{
 		{
-			name:    "single active client (default) runs no timer polls",
-			cfg:     settings.DefaultSettings(),
-			atLeast: 1, atMost: 1, wantOffline: false,
+			name:    "Alone clean polls every 60s",
+			window:  31 * time.Minute,
+			atLeast: 31, atMost: 33,
 		},
 		{
-			name:    "multi mode default 30s polls repeatedly and survives heartbeat",
-			cfg:     multiModeSettings(30),
-			atLeast: 60, atMost: 64, wantOffline: false,
+			name: "Alone dirty polls every 30s",
+			act: func(t *testing.T, eng *Engine, _ *fakeDrive, vault *fakeVault) {
+				eng.SetOpenPaths([]string{"open.md"}, "open.md")
+				localEdit(t, eng, vault, "open.md", "draft", "create")
+			},
+			// 0s startup drain, 5s triggered by SetOpenPaths, 35s periodic dirty poll (30s spacing).
+			window:  45 * time.Second,
+			atLeast: 3, atMost: 3,
 		},
 		{
-			name:    "multi mode 90s interval fires",
-			cfg:     multiModeSettings(90),
-			atLeast: 18, atMost: 23, wantOffline: false,
+			name: "Peer polls every 30s",
+			act: func(t *testing.T, eng *Engine, drive *fakeDrive, _ *fakeVault) {
+				seedPeerPresence(t, eng, drive, "vsp_peer1111", time.Now())
+			},
+			window:  125 * time.Second,
+			atLeast: 4, atMost: 5,
 		},
 		{
-			name:    "multi mode recovers after going offline",
-			cfg:     multiModeSettings(90),
-			act:     func(eng *Engine) { eng.setOffline(true) },
-			atLeast: 18, atMost: 23, wantOffline: false,
+			name: "Overlap polls every 10s",
+			act: func(t *testing.T, eng *Engine, drive *fakeDrive, vault *fakeVault) {
+				df := drive.SeedFile(drive.rootID, "shared.md", "v1", time.Now().UnixMilli(), "")
+				if err := eng.cache.PutFile(context.Background(), syncstate.FileRecord{
+					Path:       "shared.md",
+					LastSynced: &syncstate.SyncedBaseline{DriveFileID: df.ID, LastSyncedRevisionID: df.HeadRevisionID},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				eng.SetOpenPaths([]string{"shared.md"}, "shared.md")
+				seedPeerPresence(t, eng, drive, "vsp_peer2222", time.Now(), syncstate.ViewHash(df.ID))
+			},
+			// 0s startup drain, 5s triggered by SetOpenPaths, then 15s/25s/35s/45s (10s spacing).
+			window:  45 * time.Second,
+			atLeast: 5, atMost: 6,
 		},
 		{
-			name:    "multi mode suppresses timer polls while hidden",
-			cfg:     multiModeSettings(90),
-			act:     func(eng *Engine) { eng.SetVisible(false) },
-			atLeast: 1, atMost: 1, wantOffline: false,
+			name: "Inactive via SetVisible(false) suppresses timer polls",
+			act: func(_ *testing.T, eng *Engine, _ *fakeDrive, _ *fakeVault) {
+				eng.SetVisible(false)
+			},
+			// Only the startup drain at 0s; zero timer polls over 31m.
+			window:  31 * time.Minute,
+			atLeast: 1, atMost: 1,
+		},
+		{
+			name: "Inactive via SetUserActive(false) suppresses timer polls",
+			act: func(_ *testing.T, eng *Engine, _ *fakeDrive, _ *fakeVault) {
+				eng.SetUserActive(false)
+			},
+			// Only the startup drain at 0s; zero timer polls over 31m.
+			window:  31 * time.Minute,
+			atLeast: 1, atMost: 1,
+		},
+		{
+			name: "Alone recovers after going offline",
+			act: func(_ *testing.T, eng *Engine, _ *fakeDrive, _ *fakeVault) {
+				eng.setOffline(true)
+			},
+			window:      5 * time.Minute,
+			atLeast:     4,
+			atMost:      6,
+			wantOffline: false,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			polls, offline := cadenceRun(t, tc.cfg, 31*time.Minute, tc.act)
-			if polls < tc.atLeast || polls > tc.atMost {
-				t.Fatalf("%d polls in 31 virtual minutes, want %d..%d", polls, tc.atLeast, tc.atMost)
+			times, offline := cadenceRecord(t, settings.DefaultSettings(), tc.window, tc.act)
+			if len(times) < tc.atLeast || len(times) > tc.atMost {
+				t.Fatalf("%d polls in %v (%v), want %d..%d", len(times), tc.window, times, tc.atLeast, tc.atMost)
 			}
 			if offline != tc.wantOffline {
 				t.Fatalf("offline=%v at the end, want %v", offline, tc.wantOffline)
@@ -138,38 +187,136 @@ func TestCadenceModesAndHeartbeat(t *testing.T) {
 	}
 }
 
-func TestSingleModeDirtyLocalIdleFlushAndMobileWake(t *testing.T) {
-	t.Run("trailing idle-flush timer resets across edits and flushes batch at IdleSyncDelaySec", func(t *testing.T) {
+func TestCadencePublishTimersByTierAndVisibility(t *testing.T) {
+	t.Run("non-visible edit flushes at T_one_and_done (2s) together with dirty visible edits", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			cfg := settings.DefaultSettings()
-			cfg.CollaborationMode = settings.CollaborationSingle
-			cfg.IdleSyncDelaySec = 60
-			eng, drive, vault, _ := virtualEngine(t, cfg, nil)
-
-			localEdit(t, eng, vault, "a.md", "alpha", "create")
-			time.Sleep(40 * time.Second)
+			eng, drive, vault, _ := virtualEngine(t, settings.DefaultSettings(), nil)
+			eng.SetOpenPaths([]string{"vis.md"}, "vis.md")
+			localEdit(t, eng, vault, "vis.md", "visible", "create")
+			time.Sleep(10 * time.Second)
 			synctest.Wait()
-			if driveHasFile(drive, "a.md", "alpha") {
-				t.Fatal("a.md flushed before IdleSyncDelaySec")
+			if driveHasFile(drive, "vis.md", "visible") {
+				t.Fatal("visible edit flushed prematurely in Alone mode")
 			}
 
-			// Second edit resets trailing idle timer to another 60s (total 100s from start).
-			localEdit(t, eng, vault, "b.md", "beta", "create")
-			time.Sleep(40 * time.Second)
+			localEdit(t, eng, vault, "bg.md", "background", "create")
+			time.Sleep(1500 * time.Millisecond)
 			synctest.Wait()
-			if driveHasFile(drive, "a.md", "alpha") || driveHasFile(drive, "b.md", "beta") {
-				t.Fatal("dirtyLocal flushed before trailing idle deadline")
+			if driveHasFile(drive, "bg.md", "background") {
+				t.Fatal("non-visible edit flushed before 2s")
 			}
 
-			time.Sleep(25 * time.Second)
+			time.Sleep(time.Second)
 			synctest.Wait()
-			if !driveHasFile(drive, "a.md", "alpha") || !driveHasFile(drive, "b.md", "beta") {
-				t.Fatalf("dirtyLocal batch did not flush after trailing idle wait")
+			if !driveHasFile(drive, "bg.md", "background") || !driveHasFile(drive, "vis.md", "visible") {
+				t.Fatal("expected non-visible edit and dirty batch to flush at 2s")
 			}
 		})
 	})
 
-	t.Run("SetVisible(true) flushes dirtyLocal immediately when wall-clock age exceeds IdleSyncDelaySec", func(t *testing.T) {
+	quietCases := []struct {
+		name       string
+		setupPeer  func(t *testing.T, eng *Engine, drive *fakeDrive, fileID string)
+		quiet      time.Duration
+		streamCap  time.Duration
+		editPeriod time.Duration
+	}{
+		{
+			name:       "Alone quiet=60s stream=300s",
+			setupPeer:  func(*testing.T, *Engine, *fakeDrive, string) {},
+			quiet:      60 * time.Second,
+			streamCap:  300 * time.Second,
+			editPeriod: 40 * time.Second,
+		},
+		{
+			name: "Peer quiet=15s stream=30s",
+			setupPeer: func(t *testing.T, eng *Engine, drive *fakeDrive, _ string) {
+				seedPeerPresence(t, eng, drive, "vsp_peer3333", time.Now())
+			},
+			quiet:      15 * time.Second,
+			streamCap:  30 * time.Second,
+			editPeriod: 10 * time.Second,
+		},
+		{
+			name: "Overlap quiet=10s stream=15s",
+			setupPeer: func(t *testing.T, eng *Engine, drive *fakeDrive, fileID string) {
+				seedPeerPresence(t, eng, drive, "vsp_peer4444", time.Now(), syncstate.ViewHash(fileID))
+			},
+			quiet:      10 * time.Second,
+			streamCap:  15 * time.Second,
+			editPeriod: 6 * time.Second,
+		},
+	}
+
+	for _, tc := range quietCases {
+		t.Run(tc.name+" quiet pause", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				eng, drive, vault, _ := virtualEngine(t, settings.DefaultSettings(), nil)
+				df := drive.SeedFile(drive.rootID, "note.md", "v0", time.Now().UnixMilli(), "")
+				if err := eng.cache.PutFile(context.Background(), syncstate.FileRecord{
+					Path:       "note.md",
+					LastSynced: &syncstate.SyncedBaseline{DriveFileID: df.ID, LastSyncedRevisionID: df.HeadRevisionID},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				eng.SetOpenPaths([]string{"note.md"}, "note.md")
+				tc.setupPeer(t, eng, drive, df.ID)
+
+				localEdit(t, eng, vault, "note.md", "quiet-edit", "modify")
+				time.Sleep(tc.quiet - time.Second)
+				synctest.Wait()
+				if driveHasFile(drive, "note.md", "quiet-edit") {
+					t.Fatalf("flushed before quiet pause %v", tc.quiet)
+				}
+
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				if !driveHasFile(drive, "note.md", "quiet-edit") {
+					t.Fatalf("did not flush after quiet pause %v", tc.quiet)
+				}
+			})
+		})
+
+		t.Run(tc.name+" stream cap", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				eng, drive, vault, _ := virtualEngine(t, settings.DefaultSettings(), nil)
+				df := drive.SeedFile(drive.rootID, "stream.md", "v0", time.Now().UnixMilli(), "")
+				if err := eng.cache.PutFile(context.Background(), syncstate.FileRecord{
+					Path:       "stream.md",
+					LastSynced: &syncstate.SyncedBaseline{DriveFileID: df.ID, LastSyncedRevisionID: df.HeadRevisionID},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				eng.SetOpenPaths([]string{"stream.md"}, "stream.md")
+				tc.setupPeer(t, eng, drive, df.ID)
+
+				start := time.Now()
+				localEdit(t, eng, vault, "stream.md", "s0", "modify")
+				step := 0
+				for time.Since(start)+tc.editPeriod < tc.streamCap {
+					step++
+					time.Sleep(tc.editPeriod)
+					synctest.Wait()
+					val := fmt.Sprintf("s%d", step)
+					if driveHasFile(drive, "stream.md", fmt.Sprintf("s%d", step-1)) {
+						t.Fatalf("flushed prematurely at %v before stream cap %v", time.Since(start), tc.streamCap)
+					}
+					localEdit(t, eng, vault, "stream.md", val, "modify")
+				}
+				lastVal := fmt.Sprintf("s%d", step)
+				remain := tc.streamCap - time.Since(start) + time.Second
+				time.Sleep(remain)
+				synctest.Wait()
+				if !driveHasFile(drive, "stream.md", lastVal) {
+					t.Fatalf("did not flush at stream cap %v", tc.streamCap)
+				}
+			})
+		})
+	}
+}
+
+func TestMobileWakeFlushesExpiredDirtyAndWakesRetries(t *testing.T) {
+	t.Run("SetVisible(true) flushes visible dirtyLocal when wall-clock age exceeds T_quiet", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			var clockMu sync.Mutex
 			now := time.Unix(1_700_000_000, 0)
@@ -192,49 +339,20 @@ func TestSingleModeDirtyLocalIdleFlushAndMobileWake(t *testing.T) {
 				Store: syncstate.NewMemoryStore(), Sink: &fakeSink{}, Now: getNow, WorkerCount: 1,
 			})
 			t.Cleanup(eng.Close)
-			cfg := settings.DefaultSettings()
-			cfg.IdleSyncDelaySec = 300
-			if err := eng.Start(context.Background(), cfg, "MyVault", true); err != nil {
+			if err := eng.Start(context.Background(), settings.DefaultSettings(), "MyVault", true); err != nil {
 				t.Fatalf("Start: %v", err)
 			}
 			synctest.Wait()
 
+			eng.SetOpenPaths([]string{"mobile.md"}, "mobile.md")
 			eng.SetVisible(false)
 			localEdit(t, eng, vault, "mobile.md", "offline edit", "create")
-			// Simulate mobile OS freezing background timers while 6 minutes pass on wall clock.
-			advanceWallClock(6 * time.Minute)
+			advanceWallClock(2 * time.Minute)
 			eng.SetVisible(true)
 			synctest.Wait()
 
 			if !driveHasFile(drive, "mobile.md", "offline edit") {
 				t.Fatal("SetVisible(true) did not flush wall-clock expired dirtyLocal entry")
-			}
-		})
-	})
-
-	t.Run("live UpdateSettings reducing IdleSyncDelaySec in single mode immediately flushes or rearms dirtyLocal", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			ctx := context.Background()
-			cfg := settings.DefaultSettings()
-			cfg.CollaborationMode = settings.CollaborationSingle
-			cfg.IdleSyncDelaySec = 300
-			eng, drive, vault, _ := virtualEngine(t, cfg, nil)
-
-			localEdit(t, eng, vault, "rearm.md", "waiting", "create")
-			time.Sleep(15 * time.Second)
-			synctest.Wait()
-			if driveHasFile(drive, "rearm.md", "waiting") {
-				t.Fatal("setup: edit flushed prematurely")
-			}
-
-			next := cfg
-			next.IdleSyncDelaySec = 10
-			if err := eng.UpdateSettings(ctx, next); err != nil {
-				t.Fatalf("UpdateSettings: %v", err)
-			}
-			synctest.Wait()
-			if !driveHasFile(drive, "rearm.md", "waiting") {
-				t.Fatal("UpdateSettings reducing IdleSyncDelaySec did not flush elapsed dirtyLocal entry")
 			}
 		})
 	})
@@ -262,7 +380,6 @@ func TestSingleModeDirtyLocalIdleFlushAndMobileWake(t *testing.T) {
 			drive.failDownloadID = ""
 			drive.mu.Unlock()
 
-			// Retry backoff is 30s; advance only 2s then foreground the app.
 			eng.SetVisible(false)
 			time.Sleep(2 * time.Second)
 			eng.SetVisible(true)
@@ -272,75 +389,6 @@ func TestSingleModeDirtyLocalIdleFlushAndMobileWake(t *testing.T) {
 				t.Fatalf("SetVisible(true) did not wake retry immediately (ok=%v txt=%q)", ok, txt)
 			}
 		})
-	})
-}
-
-func TestMultiModeContinuousTypingCap(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		cfg := multiModeSettings(30)
-		cfg.LocalEditLatencySec = 30
-		// Even if IdleSyncDelaySec is shorter than 5m, multi mode uses its internal 5m cap.
-		cfg.IdleSyncDelaySec = 10
-		eng, drive, vault, _ := virtualEngine(t, cfg, nil)
-
-		localEdit(t, eng, vault, "typing.md", "v0", "create")
-		for i := 1; i <= 14; i++ {
-			time.Sleep(20 * time.Second)
-			synctest.Wait()
-			if i == 14 && driveHasFile(drive, "typing.md", "v14") {
-				t.Fatalf("continuous typing flushed prematurely at %ds before 5m cap", (i)*20)
-			}
-			localEdit(t, eng, vault, "typing.md", "v"+string(rune('a'+i)), "modify")
-		}
-		// 14*20s = 280s elapsed so far; wait past 300s (multiModeMinMaxWait = 5m).
-		time.Sleep(25 * time.Second)
-		synctest.Wait()
-		if !driveHasFile(drive, "typing.md", "v"+string(rune('a'+14))) {
-			t.Fatal("multi mode internal continuous-typing cap did not flush at 5m")
-		}
-	})
-}
-
-func TestLiveSettingsSwitchBetweenSingleAndMulti(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctx := context.Background()
-		cfg := settings.DefaultSettings()
-		cfg.CollaborationMode = settings.CollaborationSingle
-		cfg.IdleSyncDelaySec = 300
-		cfg.DriveSyncLatencySec = 30
-
-		var polls atomic.Int32
-		eng, drive, vault, _ := virtualEngine(t, cfg, func(d *fakeDrive) {
-			d.beforeListChanges = func(string) error {
-				polls.Add(1)
-				return nil
-			}
-		})
-
-		localEdit(t, eng, vault, "queued-by-switch.md", "switch me", "create")
-		time.Sleep(2 * time.Second)
-		synctest.Wait()
-		if driveHasFile(drive, "queued-by-switch.md", "switch me") {
-			t.Fatal("setup: expected edit to remain in dirtyLocal")
-		}
-
-		// Switch live to Multi active clients mode: flushes dirtyLocal and starts 30s polls.
-		next := cfg
-		next.CollaborationMode = settings.CollaborationMulti
-		if err := eng.UpdateSettings(ctx, next); err != nil {
-			t.Fatalf("UpdateSettings: %v", err)
-		}
-		synctest.Wait()
-		if !driveHasFile(drive, "queued-by-switch.md", "switch me") {
-			t.Fatal("mode switch did not flush dirtyLocal")
-		}
-
-		before := polls.Load()
-		time.Sleep(65 * time.Second)
-		synctest.Wait()
-		if polls.Load()-before < 2 {
-			t.Fatalf("multi mode poll timer did not run after mode switch (delta polls=%d)", polls.Load()-before)
-		}
 	})
 }
 
@@ -398,7 +446,7 @@ func TestFailedPathRetriedAfterBackoff(t *testing.T) {
 	})
 }
 
-func TestPeriodicFullScanTimerInSingleMode(t *testing.T) {
+func TestPeriodicFullScanTimer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := context.Background()
 		store := syncstate.NewMemoryStore()
@@ -426,7 +474,6 @@ func TestPeriodicFullScanTimerInSingleMode(t *testing.T) {
 		})
 		t.Cleanup(eng.Close)
 		cfg := settings.DefaultSettings()
-		cfg.CollaborationMode = settings.CollaborationSingle
 		cfg.FullScanIntervalMin = 10
 		if err := eng.Start(ctx, cfg, "MyVault", true); err != nil {
 			t.Fatalf("Start: %v", err)

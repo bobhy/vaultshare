@@ -66,9 +66,10 @@ type coordinator struct {
 // coState is the coordinator-owned state. Only the coordinator goroutine reads or
 // writes it.
 type coState struct {
-	co      *coordinator
-	now     func() time.Time
-	cache   *syncstate.Cache
+	co                *coordinator
+	now               func() time.Time
+	serverClockOffset func() time.Duration
+	cache             *syncstate.Cache
 	sink    EventSink
 	logs    *logRing
 	metrics *metricsTracker
@@ -124,35 +125,44 @@ type coState struct {
 	initialDeleteSide       string
 
 	// Poll cadence inputs (dev-docs/sync-engine-design.md §2).
-	hidden       bool      // window hidden: no timer polls or periodic scans
-	lastPollAt   time.Time // when the last poll was handed out
-	pollTimerDue time.Time // when the armed poll timer fires
+	hidden          bool      // window hidden: no timer polls or periodic scans
+	lastPollAt      time.Time // when the last poll was handed out
+	pollTimerDue    time.Time // when the armed poll timer fires
+	pollIsTriggered bool      // true when pollTimer holds an explicit triggered poll
 
 	fullScanRunning bool
 
 	sys systemSchedule
 
 	local localState
+
+	presence presenceState
 }
 
 // newCoordinatorState builds the coordinator's initial state.
 func newCoordinatorState(e *Engine) *coState {
+	var offsetFn func() time.Duration
+	if e.drive != nil {
+		offsetFn = e.drive.ServerClockOffset
+	}
 	c := &coState{
-		co:      e.co,
-		now:     e.now,
-		cache:   e.cache,
-		sink:    e.sink,
-		logs:    e.logs,
-		metrics: e.metrics,
-		h:       holdState{cfg: settings.DefaultSettings()},
-		queue:   newWorkQueue(),
-		lease:   newLeaseTable(),
+		co:                e.co,
+		now:               e.now,
+		serverClockOffset: offsetFn,
+		cache:             e.cache,
+		sink:              e.sink,
+		logs:              e.logs,
+		metrics:           e.metrics,
+		h:                 holdState{cfg: settings.DefaultSettings()},
+		queue:             newWorkQueue(),
+		lease:             newLeaseTable(),
 
 		pendingRemote: make(map[string]bool),
 		openPaths:     make(map[string]bool),
 		retries:       make(map[string]*retryEntry),
 		rootTrashHeld: make(map[string]bool),
 		local:         newLocalState(),
+		presence:      newPresenceState(),
 	}
 	c.queue.busy = c.pathUnavailable
 	c.publish()
@@ -255,6 +265,8 @@ func (c *coState) run() {
 			c.stopScanTimer()
 			c.sys.stopTimer()
 			c.local.stopAllTimers()
+			c.presence.stopAllTimers()
+			c.presence.releaseIdleWaiters()
 			c.stopRetries()
 			return
 		case m := <-c.co.inbox:
@@ -323,9 +335,13 @@ func (c *coState) handle(m any) {
 		c.publish()
 		if wasBlocked && !c.h.blocked() {
 			c.afterHoldsChanged()
-			c.armPollTimer()
+			c.onPresenceBecameEligible()
 			c.armScanTimer(true)
 		} else {
+			if !wasBlocked && c.h.blocked() {
+				c.onPresenceHoldEntered()
+				c.stopPeriodicPollTimer()
+			}
 			c.emitStatus()
 		}
 		m.reply <- ack{}
@@ -379,24 +395,13 @@ func (c *coState) handle(m any) {
 		c.initialDeleteSide = ""
 		c.h.pendingInitDelCount = 0
 		c.h.pendingInitDelSide = ""
+		c.presence.resetDriveState()
 		c.publish()
 		m.reply <- ack{}
 	case msgSetConfig:
 		prev := c.h.cfg
 		c.h.cfg = m.cfg
 		c.publish()
-		if prev.CollaborationMode != m.cfg.CollaborationMode {
-			c.flushLocalChanges()
-			c.armPollTimer()
-			c.armScanTimer(true)
-		} else {
-			if prev.DriveSyncLatencySec != m.cfg.DriveSyncLatencySec {
-				c.armPollTimer()
-			}
-			if m.cfg.CollaborationMode != settings.CollaborationMulti && prev.IdleSyncDelaySec != m.cfg.IdleSyncDelaySec {
-				c.rearmIdleFlushForDirty()
-			}
-		}
 		if prev.FullScanIntervalMin != m.cfg.FullScanIntervalMin {
 			c.armScanTimer(true)
 		}
@@ -405,10 +410,14 @@ func (c *coState) handle(m any) {
 		resumed := c.h.paused && !m.v
 		c.h.paused = m.v
 		c.publish()
-		if resumed {
+		if m.v {
+			c.onPresenceHoldEntered()
+			c.stopPeriodicPollTimer()
+		} else if resumed {
 			// Pull before push: no queued upload runs before the drain. The hold is
 			// cleared first, so the drain poll this asks for isn't skipped as held.
 			c.closeGate()
+			c.onPresenceBecameEligible()
 		}
 		c.afterHoldsChanged()
 		m.reply <- ack{}
@@ -420,7 +429,11 @@ func (c *coState) handle(m any) {
 		c.h.offline = m.v
 		c.publish()
 		if m.v && !wasOffline {
+			c.onPresenceHoldEntered()
 			c.closeGate() // a drain is needed again once back online; no poll now
+		} else if wasOffline && !m.v {
+			c.onPresenceBecameEligible()
+			c.requestPoll()
 		}
 		m.reply <- ack{}
 	case msgCloseGate:
@@ -437,15 +450,24 @@ func (c *coState) handle(m any) {
 	case msgSetLoginPending:
 		confirmed := c.h.loginPending && !m.v
 		c.h.loginPending = m.v
-		if confirmed {
+		if m.v {
+			c.onPresenceHoldEntered()
+			c.stopPeriodicPollTimer()
+		} else if confirmed {
 			c.closeGate() // after clearing the hold, so the drain poll runs
 		}
 		c.publish()
+		if confirmed {
+			c.onPresenceBecameEligible()
+		}
 		c.afterHoldsChanged()
 		m.reply <- ack{}
 	case msgSetSyncRootVerified:
 		c.h.syncRootVerified = m.v
 		c.publish()
+		if m.v {
+			c.onPresenceBecameEligible()
+		}
 		m.reply <- ack{}
 	case msgSetSyncRootTrashed:
 		c.setSyncRootTrashed(m.v)
@@ -454,6 +476,11 @@ func (c *coState) handle(m any) {
 		was := c.h.syncRootMissing
 		c.h.syncRootMissing = m.v
 		c.publish()
+		if m.v {
+			c.onPresenceHoldEntered()
+		} else if was {
+			c.onPresenceBecameEligible()
+		}
 		if m.v && !was && m.notify {
 			name := c.cache.SyncRoot().RootFolderName
 			c.log(settings.LogWarning, "Drive sync root folder can't be found; pausing sync", name)
@@ -477,11 +504,15 @@ func (c *coState) handle(m any) {
 	case msgRequestPoll:
 		c.requestPoll()
 	case msgSetVisible:
+		wasActive := c.localActive()
 		c.hidden = !m.visible
-		c.syncHeartbeat()
-		c.armPollTimer()
 		if m.visible {
-			c.rearmIdleFlushForDirty()
+			c.presence.userActive = true
+		}
+		nowActive := c.localActive()
+		c.syncHeartbeat()
+		if m.visible {
+			c.rearmDirtyLocalTimer()
 			for p, r := range c.retries {
 				if r.timer != nil {
 					r.timer.Stop()
@@ -502,9 +533,18 @@ func (c *coState) handle(m any) {
 			}
 			c.armScanTimer(true)
 			c.requestPoll()
+			if !wasActive && nowActive {
+				c.onBecameLocalActive()
+			}
+			c.adjustPollTimer()
 			c.dispatchSystem()
 		} else {
 			c.stopScanTimer()
+			if wasActive && !nowActive {
+				c.onBecameLocalInactive()
+			} else {
+				c.stopPeriodicPollTimer()
+			}
 		}
 		m.reply <- ack{}
 	case msgRequestFullScan:
@@ -522,7 +562,7 @@ func (c *coState) handle(m any) {
 		m.reply <- ack{}
 
 	default:
-		if !c.handleQueue(m) && !c.handleLocal(m) {
+		if !c.handleQueue(m) && !c.handleLocal(m) && !c.handlePresence(m) {
 			panic(fmt.Sprintf("syncengine: coordinator got unknown message %T", m))
 		}
 	}
@@ -695,7 +735,10 @@ func (c *coState) afterHoldsChanged() {
 func (c *coState) setNeedsLogin(v bool) {
 	was := c.h.needsLogin
 	c.h.needsLogin = v
-	if was && !v {
+	if v {
+		c.onPresenceHoldEntered()
+		c.stopPeriodicPollTimer()
+	} else if was && !v {
 		c.closeGate() // a new login drains before anything else syncs
 	}
 	notify := v && !c.loginNotified
@@ -705,6 +748,9 @@ func (c *coState) setNeedsLogin(v bool) {
 		c.loginNotified = false
 	}
 	c.publish()
+	if was && !v {
+		c.onPresenceBecameEligible()
+	}
 	if notify && !was {
 		c.notice(loginNoticeMessage)
 	}
@@ -734,8 +780,10 @@ func (c *coState) setSyncRootTrashed(trashed bool) {
 			clear(c.rootTrashHeld)
 			c.dispatch()
 		}
+		c.onPresenceBecameEligible()
 		return
 	}
+	c.onPresenceHoldEntered()
 	c.log(settings.LogWarning, "Drive sync root folder is in the Drive trash; mirroring its trash and holding uploads", name)
 	c.notice(fmt.Sprintf(syncRootTrashedNoticeFormat, name))
 }
@@ -830,9 +878,6 @@ func (c *coState) pendingWork() int {
 	for p := range c.local.dirtyLocal {
 		add(p)
 	}
-	for p := range c.local.debounces {
-		add(p)
-	}
 	for p := range c.local.pendingDeletes {
 		add(p)
 	}
@@ -917,6 +962,12 @@ func (c *coState) setLoops(active bool) {
 			t <- nil
 		}
 		c.fileTakers = nil
+		if c.presence.taker != nil {
+			c.presence.taker <- nil
+			c.presence.taker = nil
+		}
+		c.presence.stopAllTimers()
+		c.presence.releaseIdleWaiters()
 		releaseWaiters(&c.pollWaiters, "")
 		releaseWaiters(&c.cycleWaiters, "")
 		return
@@ -942,23 +993,64 @@ func releaseWaiters(ws *[]chan string, outcome string) {
 // of triggers costs one changes.list call.
 const minPollSpacing = 5 * time.Second
 
-// armPollTimer schedules the fixed periodic poll timer in Multiple active clients
-// mode; in Single active client mode (and when hidden) the timer is disabled.
+// armPollTimer schedules the adaptive periodic poll timer according to the
+// current presence tier; while inactive (hidden or user idle) or blocked it is disabled.
 func (c *coState) armPollTimer() {
 	c.sys.stopTimer()
-	if c.hidden || !c.h.loopsActive || c.h.cfg.CollaborationMode != settings.CollaborationMulti {
+	c.pollIsTriggered = false
+	d := c.pollInterval()
+	if d <= 0 {
 		return
 	}
-	c.armPollTimerIn(time.Duration(c.h.cfg.DriveSyncLatencySec) * time.Second)
+	c.armPollTimerIn(d, false)
+}
+
+// stopPeriodicPollTimer stops the poll timer only when it holds a periodic
+// cadence tick, leaving an explicit triggered poll intact.
+func (c *coState) stopPeriodicPollTimer() {
+	if !c.pollIsTriggered {
+		c.sys.stopTimer()
+	}
+}
+
+// adjustPollTimer re-evaluates the periodic poll deadline against lastPollAt
+// when peer tier or local dirty state changes, never delaying a triggered poll.
+func (c *coState) adjustPollTimer() {
+	if c.pollIsTriggered {
+		return
+	}
+	d := c.pollInterval()
+	if d <= 0 {
+		c.sys.stopTimer()
+		return
+	}
+	now := c.now()
+	desired := now.Add(d)
+	if !c.lastPollAt.IsZero() {
+		desired = c.lastPollAt.Add(d)
+	}
+	if !desired.After(now) {
+		c.sys.stopTimer()
+		if c.sys.running != sysPollCycle {
+			c.sys.pollDue = true
+			c.dispatchSystem()
+		}
+		return
+	}
+	if c.sys.pollTimer != nil && c.pollTimerDue.Equal(desired) {
+		return
+	}
+	c.armPollTimerIn(desired.Sub(now), false)
 }
 
 // armPollTimerIn arms the poll timer to fire after d. Unlike the cadence, a
-// triggered poll is armed even while the window is hidden.
-func (c *coState) armPollTimerIn(d time.Duration) {
+// triggered poll is armed even while inactive/hidden.
+func (c *coState) armPollTimerIn(d time.Duration, triggered bool) {
 	c.sys.stopTimer()
 	if !c.h.loopsActive {
 		return
 	}
+	c.pollIsTriggered = triggered
 	c.pollTimerDue = c.now().Add(d)
 	c.sys.pollTimer = time.NewTimer(d)
 }
@@ -981,7 +1073,7 @@ func (c *coState) requestPoll() {
 		return
 	}
 	if c.sys.pollTimer == nil || c.now().Add(wait).Before(c.pollTimerDue) {
-		c.armPollTimerIn(wait)
+		c.armPollTimerIn(wait, true)
 	}
 }
 
@@ -1001,6 +1093,7 @@ func (c *coState) dispatchSystem() {
 		kind, c.sys.scanDue = sysFullScan, false
 	case c.sys.pollDue && !c.h.blocked():
 		kind, c.sys.pollDue = sysPollCycle, false
+		c.pollIsTriggered = false
 		c.lastPollAt = c.now()
 		c.cycleWaiters = append(c.cycleWaiters, c.pollWaiters...)
 		c.pollWaiters = nil
@@ -1031,8 +1124,11 @@ func (c *coState) systemJobDone(kind systemJobKind, ok bool) {
 	case sysFullScan:
 		c.armScanTimer(false)
 	case sysStartup:
-		if !c.h.blocked() && c.gateClosed {
-			c.sys.pollDue = true // pull before push
+		if !c.h.blocked() {
+			if c.gateClosed {
+				c.sys.pollDue = true // pull before push
+			}
+			c.onPresenceBecameEligible()
 		}
 	}
 	c.emitStatus()

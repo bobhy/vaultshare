@@ -25,7 +25,7 @@ func TestPendingWorkCountsEventWork(t *testing.T) {
 	}{
 		{"nothing", func(*coState, time.Time) {}, 0},
 		{"edit in dirtyLocal (single mode)", func(c *coState, _ time.Time) { c.local.dirtyLocal["a.md"] = dirtyLocalEntry{} }, 1},
-		{"edit in the hold-down (multi mode)", func(c *coState, _ time.Time) { c.local.debounces["a.md"] = &debounceEntry{} }, 1},
+		{"edit in the hold-down", func(c *coState, _ time.Time) { c.local.dirtyLocal["a.md"] = dirtyLocalEntry{} }, 1},
 		{"delete awaiting rename matching", func(c *coState, _ time.Time) { c.local.pendingDeletes["a.md"] = &pendingDeleteEntry{} }, 1},
 		// Only a memory for rename matching; the upload is counted elsewhere.
 		{"recent create remembered for rename matching", func(c *coState, _ time.Time) { c.local.pendingCreates["a.md"] = &pendingCreateEntry{} }, 0},
@@ -36,11 +36,11 @@ func TestPendingWorkCountsEventWork(t *testing.T) {
 		}, 1},
 		{"queued Full Scan work", func(c *coState, now time.Time) { c.queue.Enqueue("a.md", PriorityBulk, "scan", now, 0) }, 0},
 		{"one file in hold-down and queued", func(c *coState, now time.Time) {
-			c.local.debounces["a.md"] = &debounceEntry{}
+			c.local.dirtyLocal["a.md"] = dirtyLocalEntry{}
 			c.queue.Enqueue("a.md", PriorityHigh, "modify", now, 0)
 		}, 1},
 		{"two files", func(c *coState, now time.Time) {
-			c.local.debounces["a.md"] = &debounceEntry{}
+			c.local.dirtyLocal["a.md"] = dirtyLocalEntry{}
 			c.queue.Enqueue("b.md", PriorityHigh, "modify", now, 0)
 		}, 2},
 		// A running folder rename holds every path it locks; still one file's work.
@@ -69,7 +69,6 @@ func TestPendingWorkCountsEventWork(t *testing.T) {
 func TestPendingWorkPushed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := settings.DefaultSettings()
-		cfg.CollaborationMode = settings.CollaborationMulti
 		eng, drive, vault, sink := virtualEngine(t, cfg, nil)
 		sink.mu.Lock()
 		sawCatchUp := false

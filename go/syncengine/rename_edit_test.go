@@ -28,7 +28,7 @@ func TestEditThenRenameUploadsTheEdit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx := context.Background()
-				cfg := multiModeSettings(30)
+				cfg := settings.DefaultSettings()
 				cfg.FullScanIntervalMin = 24 * 60 // no periodic Full Scan to find the edit instead
 				eng, drive, vault, _ := virtualEngine(t, cfg, nil)
 				localEdit(t, eng, vault, "n.md", "v1", "create")
@@ -85,7 +85,7 @@ func TestRenameWithoutEditCostsNoLookups(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx := context.Background()
-				cfg := multiModeSettings(30)
+				cfg := settings.DefaultSettings()
 				cfg.FullScanIntervalMin = 24 * 60
 				eng, drive, vault, _ := virtualEngine(t, cfg, nil)
 				for _, p := range tc.files {
@@ -175,7 +175,7 @@ func TestRenameStartingReportsPendingEdit(t *testing.T) {
 	}{
 		{"nothing pending", func(*coState, time.Time) {}, false},
 		{"edit in the hold-down", func(c *coState, _ time.Time) {
-			c.local.debounces["n.md"] = &debounceEntry{timer: time.NewTimer(time.Hour)}
+			c.local.dirtyLocal["n.md"] = dirtyLocalEntry{}
 		}, true},
 		{"edit already queued", func(c *coState, now time.Time) { c.queue.Enqueue("n.md", PriorityHigh, "modify", now, 0) }, true},
 		{"only the new path pending", func(c *coState, now time.Time) { c.queue.Enqueue("m.md", PriorityHigh, "modify", now, 0) }, false},

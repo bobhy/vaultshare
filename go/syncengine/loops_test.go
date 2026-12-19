@@ -33,8 +33,6 @@ func liveEngine(t *testing.T) (*Engine, *fakeVault, *fakeDrive) {
 	})
 	t.Cleanup(eng.Close)
 	cfg := settings.DefaultSettings()
-	cfg.CollaborationMode = settings.CollaborationMulti
-	cfg.DriveSyncLatencySec = 5
 	if err := eng.Start(context.Background(), cfg, "MyVault", true); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -72,7 +70,7 @@ func TestLoopsSystemWorkerPolls(t *testing.T) {
 		df := d.seedFileLocked(d.rootID, "remote.md", []byte("from drive"), 1_700_000_000_100, "")
 		d.changes = []gdrive.ChangeItem{{FileID: df.ID, File: &df}}
 		d.mu.Unlock()
-		time.Sleep(time.Minute)
+		time.Sleep(time.Minute + time.Second)
 		synctest.Wait()
 		if txt, ok := v.GetText("remote.md"); !ok || txt != "from drive" {
 			t.Fatalf("remote.md = (%q, %v), want %q", txt, ok, "from drive")

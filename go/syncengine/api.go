@@ -241,6 +241,7 @@ func (e *Engine) FlushPending(ctx context.Context, poll bool) settings.FlushResu
 	if e.syncBlocked() {
 		return settings.FlushResult{}
 	}
+	e.waitPresenceClear(ctx)
 	if !poll {
 		return settings.FlushResult{
 			Drained: e.await(ctx, func(r chan bool) any { return msgWaitHighDrained{reply: r} }),
@@ -289,6 +290,7 @@ func (e *Engine) GlobalStatus() settings.GlobalStatusEvent {
 func (e *Engine) GetStatusSnapshot() settings.SyncStatusSnapshot {
 	fs, lat, res := e.metrics.Snapshot()
 	qs := call(e, func(r chan queueStatus) any { return msgQueueCounts{reply: r} })
+	presence := call(e, func(r chan settings.PresenceStatus) any { return msgPresenceSnapshot{reply: r} })
 	h := e.holds()
 	var pendingDel *settings.InitialDeleteGuard
 	if h.pendingInitDelCount > 0 {
@@ -312,11 +314,7 @@ func (e *Engine) GetStatusSnapshot() settings.SyncStatusSnapshot {
 		StartupCatchUp:     e.metrics.CatchUp(),
 		SessionResolutions: res,
 		Conflicts:          e.cache.ConflictCounts(),
-		Presence: settings.PresenceStatus{
-			PeerMode:     settings.PeerModeAlone,
-			VisiblePaths: []string{},
-			Entries:      []settings.PresencePeerEntry{},
-		},
+		Presence:           presence,
 	}
 }
 

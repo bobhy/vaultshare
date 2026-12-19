@@ -51,20 +51,20 @@ Scope: `go/settings/`, `go/cmd/gents/`, `go/cmd/plugin/`, `src/wasm/`
 ## Phase 3 — Sync Engine Presence Manager & Adaptive Cadence
 Scope: `go/syncengine/`
 
-- [ ] **3.1 Presence state & wire codec (`go/syncengine/`)**:
+- [x] **3.1 Presence state & wire codec (`go/syncengine/`)**:
   - Implement `vsp_<8-char-client>` key/value formatting (`<unix-sec>:<h1><h2>...`, active view first, max 16 hashes, with a `// Future direction:` comment for overflow) and redundant-write suppression (skip `PATCH` when encoded value is unchanged and `T_renew` has not elapsed).
   - Track `localActive` (`visible && userActive`), `visiblePaths` (via `SetOpenPaths`), `myLastPatchVersion`, and observed `rootAppProperties` (`syncRoot` presence table).
-- [ ] **3.2 Lifecycle, timers & opportunistic pruning (`go/syncengine/`)**:
+- [x] **3.2 Lifecycle, timers & opportunistic pruning (`go/syncengine/`)**:
   - Add `SetUserActive(active bool)` and integrate with `SetVisible`, `Start`, `Pause`/`Resume`, `NeedsLogin`, `Offline`, and `FlushPending` (`quit`).
   - Schedule `T_view_debounce = 10 s` on visible-view changes, `T_renew = 2 min` lease renewal, `T_lease = 5 min` peer freshness, and `T_prune = 10 min` (or oldest `> 5 min` at `>= 25` keys) atomic `nil`-pruning inside scheduled `PATCH`es.
   - Dispatch `PatchAppProperties` on the system/dedicated async worker (never blocking the coordinator).
-- [ ] **3.3 Feed ingest & clobber recovery (`go/syncengine/drivefeed.go`)**:
+- [x] **3.3 Feed ingest & clobber recovery (`go/syncengine/drivefeed.go`)**:
   - Parse `ch.File.AppProperties` and `ch.File.Version` when `ch.FileID == rootID` without marking `externalWork` or touching files.
   - Ignore stale snapshots (`Version <= myLastPatchVersion`); if `Version > myLastPatchVersion` while `localActive` and own `vsp_*` key is missing, schedule a jittered `1–2 s` re-`PATCH` (loop-capped).
-- [ ] **3.4 Adaptive publishing & polling (`go/syncengine/`)**:
+- [x] **3.4 Adaptive publishing & polling (`go/syncengine/`)**:
   - Replace `"single"` / `"multi"` branches with `Alone` / `Peer` / `Overlap` cadence (`poll`: `60s` [`30s` dirty] / `30s` / `10s`; `T_quiet`: `60s` / `15s` / `10s`; `T_stream`: `300s` / `30s` / `15s`; non-visible edits `T_one_and_done = 2s`).
   - Expose decomposed `PresenceStatus` in `GetStatusSnapshot()`.
-- [ ] **3.5 Deterministic & multi-device tests (`go/syncengine/`)**:
+- [x] **3.5 Deterministic & multi-device tests (`go/syncengine/`)**:
   - `synctest` virtual-clock tests (`cadence_test.go` / `presence_test.go`) covering all transitions (`Inactive` ↔ `Alone` ↔ `Peer` ↔ `Overlap`), `T_renew`, `T_view_debounce`, `T_one_and_done`, `T_quiet`, `T_stream`, no-op write suppression, and mobile wake catch-up.
   - Multi-device harness tests (`harness_test.go` / `conflicts_test.go`) covering two-client discovery, view overlap escalation, and the A-renew vs. B-prune clobber recovery race.
 

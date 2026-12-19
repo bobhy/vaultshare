@@ -36,6 +36,7 @@ func (e *Engine) ensureSyncRootID(ctx context.Context) (string, error) {
 			return meta.RootFolderID, nil
 		case found:
 			e.setSyncRootTrashed(rootMeta.Trashed)
+			e.observeSyncRootPresence(rootMeta.Version, rootMeta.AppProperties)
 			e.setSyncRootVerified(true)
 			return meta.RootFolderID, nil
 		}
@@ -78,6 +79,7 @@ func (e *Engine) checkSyncRoot(ctx context.Context) (syncRootState, error) {
 		return syncRootIsMissing, e.handleSyncRootMissing(ctx)
 	}
 	e.setSyncRootTrashed(meta.Trashed)
+	e.observeSyncRootPresence(meta.Version, meta.AppProperties)
 	if meta.Trashed {
 		return syncRootIsTrashed, nil
 	}
