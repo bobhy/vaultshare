@@ -38,6 +38,26 @@ const validSnapshot = {
 		manualFlagged: 1,
 	},
 	conflicts: { markers: 1, versions: 2, missing: 0, total: 3 },
+	presence: {
+		localActive: true,
+		peerMode: 'overlap',
+		pollIntervalSec: 10,
+		quietDelaySec: 10,
+		streamCapSec: 15,
+		visiblePaths: ['Notes/a.md'],
+		rootVersion: 7,
+		selfPresentOnDrive: true,
+		entries: [
+			{
+				clientKey: 'vsp_abcd1234',
+				isSelf: true,
+				updatedAtSec: 1700000000,
+				ageSec: 4,
+				fresh: true,
+				views: ['Notes/a.md'],
+			},
+		],
+	},
 };
 
 describe('Wasm JSON validators', () => {
@@ -92,6 +112,27 @@ describe('Wasm JSON validators', () => {
 		expect(snap.conflicts.total).toBe(3);
 		expect(snap.awaitingInitialSync).toBe(false);
 		expect(snap.startupCatchUp).toEqual({ running: false, lastMs: 1250, maxMs: 4000 });
+		expect(snap.presence).toEqual(validSnapshot.presence);
+
+		const normalized = parseSyncStatusSnapshot({
+			...validSnapshot,
+			presence: {
+				...validSnapshot.presence,
+				visiblePaths: null,
+				entries: null,
+			},
+		});
+		expect(normalized.presence.visiblePaths).toEqual([]);
+		expect(normalized.presence.entries).toEqual([]);
+
+		const normalizedViews = parseSyncStatusSnapshot({
+			...validSnapshot,
+			presence: {
+				...validSnapshot.presence,
+				entries: [{ ...validSnapshot.presence.entries[0], views: null }],
+			},
+		});
+		expect(normalizedViews.presence.entries[0]?.views).toEqual([]);
 	});
 
 	it.each([
@@ -101,6 +142,13 @@ describe('Wasm JSON validators', () => {
 		{ name: 'bad startupCatchUp', patch: { startupCatchUp: { running: 'no', lastMs: 0, maxMs: 0 } }, error: /CatchUpStatus\.running/ },
 		{ name: 'bad sessionResolutions', patch: { sessionResolutions: {} }, error: /ResolutionCounters\.merged/ },
 		{ name: 'bad conflicts', patch: { conflicts: null }, error: /ConflictCounts/ },
+		{ name: 'missing presence', patch: { presence: null }, error: /Expected object for PresenceStatus/ },
+		{ name: 'bad presence.peerMode', patch: { presence: { ...validSnapshot.presence, peerMode: 12 } }, error: /PresenceStatus\.peerMode/ },
+		{ name: 'bad presence.visiblePaths type', patch: { presence: { ...validSnapshot.presence, visiblePaths: 'a.md' } }, error: /Expected array PresenceStatus\.visiblePaths/ },
+		{ name: 'bad presence.visiblePaths item', patch: { presence: { ...validSnapshot.presence, visiblePaths: [42] } }, error: /Expected string in PresenceStatus\.visiblePaths/ },
+		{ name: 'bad presence.entries type', patch: { presence: { ...validSnapshot.presence, entries: {} } }, error: /Expected array PresenceStatus\.entries/ },
+		{ name: 'bad PresencePeerEntry.clientKey', patch: { presence: { ...validSnapshot.presence, entries: [{ ...validSnapshot.presence.entries[0], clientKey: null }] } }, error: /PresencePeerEntry\.clientKey/ },
+		{ name: 'bad PresencePeerEntry.views item', patch: { presence: { ...validSnapshot.presence, entries: [{ ...validSnapshot.presence.entries[0], views: [true] }] } }, error: /Expected string in PresencePeerEntry\.views/ },
 	])('rejects malformed SyncStatusSnapshot ($name)', ({ patch, error }) => {
 		expect(() => parseSyncStatusSnapshot({ ...validSnapshot, ...patch })).toThrow(error);
 	});

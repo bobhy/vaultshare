@@ -36,13 +36,13 @@ Scope: `go/gdrive/`, `go/syncstate/`, `go/syncengine/ports.go`, `go/syncengine/f
 ## Phase 2 — Settings & RPC Schema
 Scope: `go/settings/`, `go/cmd/gents/`, `go/cmd/plugin/`, `src/wasm/`
 
-- [ ] **2.1 Retire manual collaboration settings (`go/settings/`)**:
+- [ ] **2.1 Retire manual collaboration settings (`go/settings/`)**: *(Sequenced after Phase 3 and Phase 4.3/4.4 remove all Go/TS callers so every phase passes the full build/test gate.)*
   - Remove `CollaborationMode`, `IdleSyncDelaySec`, `LocalEditLatencySec`, `DriveSyncLatencySec` (and unused bounds/constants) from `PluginSettings` and `DefaultSettings()`. Ensure `NormalizeSettings` and TS settings loading silently ignore legacy keys in saved `data.json`.
-- [ ] **2.2 Presence telemetry & `SetUserActive` RPC types (`go/settings/`, `go/cmd/gents/`)**:
+- [x] **2.2 Presence telemetry & `SetUserActive` RPC types (`go/settings/`, `go/cmd/gents/`)**:
   - Add `PresencePeerEntry` (`ClientKey`, `IsSelf`, `UpdatedAtSec`, `AgeSec`, `Fresh`, `Views []string`) and `PresenceStatus` (`LocalActive`, `PeerMode`, `PollIntervalSec`, `QuietDelaySec`, `StreamCapSec`, `VisiblePaths`, `RootVersion`, `SelfPresentOnDrive`, `Entries []PresencePeerEntry`) to `SyncStatusSnapshot`.
   - Add `SetUserActiveRequest` (`Active bool`).
   - Run `npm run build:wasm` to regenerate `src/settings.generated.ts` (update `go/cmd/gents` if needed).
-- [ ] **2.3 Wasm bridge & validators (`go/cmd/plugin/`, `src/wasm/`)**:
+- [x] **2.3 Wasm bridge & validators (`go/cmd/plugin/`, `src/wasm/`)**:
   - Wire `setUserActive` in `go/cmd/plugin/service.go` and `src/wasm/bridge.ts`.
   - Update `src/wasm/validators.ts` and `validators.test.ts` / `bridge.test.ts` for `PresenceStatus` and removal of legacy collaboration fields.
 

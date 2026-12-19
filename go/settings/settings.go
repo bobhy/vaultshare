@@ -52,6 +52,13 @@ const (
 	MaxFullScanIntervalMin = 10080
 )
 
+// Peer-tier identifiers stored in PresenceStatus.PeerMode.
+const (
+	PeerModeAlone   = "alone"
+	PeerModePeer    = "peer"
+	PeerModeOverlap = "overlap"
+)
+
 // Collaboration mode identifiers stored in PluginSettings.CollaborationMode.
 const (
 	CollaborationSingle = "single"
@@ -295,6 +302,31 @@ type ConflictCounts struct {
 	Total    int `json:"total"`
 }
 
+// PresencePeerEntry describes one device entry observed in the sync root folder's
+// appProperties presence table.
+type PresencePeerEntry struct {
+	ClientKey    string   `json:"clientKey"`
+	IsSelf       bool     `json:"isSelf"`
+	UpdatedAtSec int64    `json:"updatedAtSec"`
+	AgeSec       int64    `json:"ageSec"`
+	Fresh        bool     `json:"fresh"`
+	Views        []string `json:"views"`
+}
+
+// PresenceStatus exposes both the client's local judgement of peer activity/cadence
+// and the raw Drive presence table observed on the sync root folder.
+type PresenceStatus struct {
+	LocalActive        bool                `json:"localActive"`
+	PeerMode           string              `json:"peerMode"`
+	PollIntervalSec    int                 `json:"pollIntervalSec"`
+	QuietDelaySec      int                 `json:"quietDelaySec"`
+	StreamCapSec       int                 `json:"streamCapSec"`
+	VisiblePaths       []string            `json:"visiblePaths"`
+	RootVersion        int64               `json:"rootVersion"`
+	SelfPresentOnDrive bool                `json:"selfPresentOnDrive"`
+	Entries            []PresencePeerEntry `json:"entries"`
+}
+
 // SyncStatusSnapshot is the full telemetry payload polled by SyncStatusView while open.
 type SyncStatusSnapshot struct {
 	Paused                bool                `json:"paused"`
@@ -308,6 +340,7 @@ type SyncStatusSnapshot struct {
 	StartupCatchUp        CatchUpStatus       `json:"startupCatchUp"`
 	SessionResolutions    ResolutionCounters  `json:"sessionResolutions"`
 	Conflicts             ConflictCounts      `json:"conflicts"`
+	Presence              PresenceStatus      `json:"presence"`
 }
 
 // LogEntry represents a single structured log record retained in Go's ring buffer.
@@ -423,6 +456,11 @@ type ResolveInitialDeleteGuardRequest struct {
 type SetVisibleRequest struct {
 	Visible     bool `json:"visible"`
 	LongAbsence bool `json:"longAbsence,omitempty"`
+}
+
+// SetUserActiveRequest reports whether the user is actively interacting with Obsidian.
+type SetUserActiveRequest struct {
+	Active bool `json:"active"`
 }
 
 // GetLogsRequest optionally filters the returned ring-buffer entries by severity.

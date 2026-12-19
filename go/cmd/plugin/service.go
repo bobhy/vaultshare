@@ -290,6 +290,14 @@ func (s *syncService) invoke(method, payload string) (any, error) {
 		}
 		return struct{}{}, nil
 
+	case "setUserActive":
+		var req settings.SetUserActiveRequest
+		if err := json.Unmarshal([]byte(payload), &req); err != nil {
+			return nil, err
+		}
+		eng.SetUserActive(req.Active)
+		return struct{}{}, nil
+
 	case "flushPending":
 		var req settings.FlushPendingRequest
 		if payload != "" && payload != "{}" {

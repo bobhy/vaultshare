@@ -94,6 +94,10 @@ func (e *Engine) SetVisible(visible bool) {
 	call(e, func(r chan ack) any { return msgSetVisible{visible: visible, reply: r} })
 }
 
+// SetUserActive reports whether the user is actively interacting with Obsidian.
+// Phase 3 wires this into the coordinator's presence manager and idle transitions.
+func (e *Engine) SetUserActive(_ bool) {}
+
 // ReturnToForeground marks the window visible and, after a long absence when
 // initial sync is complete, diffs local stats against the cache and closes the
 // drain gate before polling.

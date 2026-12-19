@@ -33,6 +33,17 @@ const sampleSnapshot: SyncStatusSnapshot = {
 		manualFlagged: 0,
 	},
 	conflicts: { markers: 0, versions: 0, missing: 0, total: 0 },
+	presence: {
+		localActive: true,
+		peerMode: 'alone',
+		pollIntervalSec: 60,
+		quietDelaySec: 60,
+		streamCapSec: 300,
+		visiblePaths: [],
+		rootVersion: 0,
+		selfPresentOnDrive: false,
+		entries: [],
+	},
 };
 
 describe('SyncStatusView', () => {

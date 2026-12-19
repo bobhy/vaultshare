@@ -312,6 +312,11 @@ func (e *Engine) GetStatusSnapshot() settings.SyncStatusSnapshot {
 		StartupCatchUp:     e.metrics.CatchUp(),
 		SessionResolutions: res,
 		Conflicts:          e.cache.ConflictCounts(),
+		Presence: settings.PresenceStatus{
+			PeerMode:     settings.PeerModeAlone,
+			VisiblePaths: []string{},
+			Entries:      []settings.PresencePeerEntry{},
+		},
 	}
 }
 

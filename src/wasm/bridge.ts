@@ -26,6 +26,7 @@ import type {
 	SetLogStreamRequest,
 	SetOpenPathsRequest,
 	SetRefreshTokenRequest,
+	SetUserActiveRequest,
 	SetVisibleRequest,
 	SyncStatusSnapshot,
 	TriggerEventSyncRequest,
@@ -200,6 +201,15 @@ export class GoWasmBridge {
 	async setVisible(visible: boolean, longAbsence?: boolean): Promise<void> {
 		const req: SetVisibleRequest = longAbsence ? { visible, longAbsence } : { visible };
 		await this.invoke('setVisible', req);
+	}
+
+	/**
+	 * Reports whether the user is actively interacting with Obsidian (`false`
+	 * after the idle timeout, `true` immediately on input).
+	 */
+	async setUserActive(active: boolean): Promise<void> {
+		const req: SetUserActiveRequest = { active };
+		await this.invoke('setUserActive', req);
 	}
 
 	/** Toggles live `logEntry` pushes while `LogView` is open or closed. */

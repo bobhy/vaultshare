@@ -160,6 +160,9 @@ func TestEmitTypeTreeAndCodegenSmoke(t *testing.T) {
 		for _, want := range []string{
 			"export interface PluginSettings",
 			"export interface GlobalStatusEvent",
+			"export interface PresencePeerEntry",
+			"export interface PresenceStatus",
+			"export interface SetUserActiveRequest",
 			"export interface ConflictItem",
 			"export const DEFAULT_SETTINGS: PluginSettings =",
 			"export const SETTINGS_LIMITS =",

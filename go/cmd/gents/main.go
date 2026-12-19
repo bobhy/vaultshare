@@ -86,6 +86,10 @@ var rootTypes = []tsRootSpec{
 		typ: reflect.TypeFor[settings.SetVisibleRequest](),
 	},
 	{
+		doc: "Payload reporting whether the user is actively interacting with Obsidian.",
+		typ: reflect.TypeFor[settings.SetUserActiveRequest](),
+	},
+	{
 		doc: "Optional filter for hydrating LogView from Go's ring buffer.",
 		typ: reflect.TypeFor[settings.GetLogsRequest](),
 	},

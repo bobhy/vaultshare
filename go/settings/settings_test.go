@@ -259,3 +259,68 @@ func TestSanitizeDriveFolderName(t *testing.T) {
 		})
 	}
 }
+
+func TestPresenceTypesAndLegacyKeyIgnore(t *testing.T) {
+	t.Run("SyncStatusSnapshot with Presence round-trips JSON", func(t *testing.T) {
+		want := SyncStatusSnapshot{
+			Presence: PresenceStatus{
+				LocalActive:        true,
+				PeerMode:           PeerModeOverlap,
+				PollIntervalSec:    10,
+				QuietDelaySec:      10,
+				StreamCapSec:       15,
+				VisiblePaths:       []string{"Notes/a.md"},
+				RootVersion:        42,
+				SelfPresentOnDrive: true,
+				Entries: []PresencePeerEntry{
+					{
+						ClientKey:    "vsp_abcd1234",
+						IsSelf:       true,
+						UpdatedAtSec: 1700000000,
+						AgeSec:       5,
+						Fresh:        true,
+						Views:        []string{"Notes/a.md"},
+					},
+				},
+			},
+		}
+		data, err := json.Marshal(want)
+		if err != nil {
+			t.Fatalf("json.Marshal snapshot: %v", err)
+		}
+		var got SyncStatusSnapshot
+		if err := json.Unmarshal(data, &got); err != nil {
+			t.Fatalf("json.Unmarshal snapshot: %v", err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("snapshot round-trip mismatch:\ngot  %+v\nwant %+v", got, want)
+		}
+	})
+
+	t.Run("SetUserActiveRequest round-trips JSON", func(t *testing.T) {
+		want := SetUserActiveRequest{Active: true}
+		data, err := json.Marshal(want)
+		if err != nil {
+			t.Fatalf("json.Marshal SetUserActiveRequest: %v", err)
+		}
+		var got SetUserActiveRequest
+		if err := json.Unmarshal(data, &got); err != nil {
+			t.Fatalf("json.Unmarshal SetUserActiveRequest: %v", err)
+		}
+		if got != want {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("PluginSettings ignores unknown legacy keys on unmarshal and normalize", func(t *testing.T) {
+		raw := []byte(`{"syncRootFolder":"MyVault","legacyUnknownKey":123,"oldMode":"foo"}`)
+		var cfg PluginSettings
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			t.Fatalf("json.Unmarshal with unknown keys failed: %v", err)
+		}
+		got := NormalizeSettings(cfg)
+		if got.SyncRootFolder != "MyVault" {
+			t.Fatalf("SyncRootFolder = %q, want %q", got.SyncRootFolder, "MyVault")
+		}
+	})
+}

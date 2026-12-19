@@ -170,6 +170,8 @@ describe('GoWasmBridge', () => {
 		await bridge.triggerEventSync({ reason: 'open', path: 'Notes/a.md' });
 		await bridge.setVisible(true);
 		await bridge.setVisible(true, true);
+		await bridge.setUserActive(true);
+		await bridge.setUserActive(false);
 
 		expect(invokeMock).toHaveBeenCalledWith(
 			'triggerEventSync',
@@ -177,6 +179,8 @@ describe('GoWasmBridge', () => {
 		);
 		expect(invokeMock).toHaveBeenCalledWith('setVisible', JSON.stringify({ visible: true }));
 		expect(invokeMock).toHaveBeenCalledWith('setVisible', JSON.stringify({ visible: true, longAbsence: true }));
+		expect(invokeMock).toHaveBeenCalledWith('setUserActive', JSON.stringify({ active: true }));
+		expect(invokeMock).toHaveBeenCalledWith('setUserActive', JSON.stringify({ active: false }));
 
 		invokeMock.mockResolvedValueOnce(
 			JSON.stringify({ localStatus: 'populated', driveStatus: 'scanning' }),

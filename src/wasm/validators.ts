@@ -18,6 +18,8 @@ import type {
 	InitialSyncSummary,
 	LatencyStats,
 	LogEntry,
+	PresencePeerEntry,
+	PresenceStatus,
 	QueueCounts,
 	ResolutionCounters,
 	SyncStatusSnapshot,
@@ -181,6 +183,52 @@ function parseConflictCounts(value: unknown): ConflictCounts {
 	};
 }
 
+function parseStringArray(value: unknown, label: string): string[] {
+	if (value === null || value === undefined) {
+		return [];
+	}
+	if (!Array.isArray(value)) {
+		throw new Error(`Expected array ${label}`);
+	}
+	return value.map((item) => {
+		if (typeof item !== 'string') {
+			throw new Error(`Expected string in ${label}`);
+		}
+		return item;
+	});
+}
+
+function parsePresencePeerEntry(value: unknown): PresencePeerEntry {
+	const rec = asRecord(value, 'PresencePeerEntry');
+	return {
+		clientKey: expectString(rec, 'clientKey', 'PresencePeerEntry'),
+		isSelf: expectBool(rec, 'isSelf', 'PresencePeerEntry'),
+		updatedAtSec: expectNumber(rec, 'updatedAtSec', 'PresencePeerEntry'),
+		ageSec: expectNumber(rec, 'ageSec', 'PresencePeerEntry'),
+		fresh: expectBool(rec, 'fresh', 'PresencePeerEntry'),
+		views: parseStringArray(rec.views, 'PresencePeerEntry.views'),
+	};
+}
+
+function parsePresenceStatus(value: unknown): PresenceStatus {
+	const rec = asRecord(value, 'PresenceStatus');
+	const rawEntries = rec.entries === null || rec.entries === undefined ? [] : rec.entries;
+	if (!Array.isArray(rawEntries)) {
+		throw new Error('Expected array PresenceStatus.entries');
+	}
+	return {
+		localActive: expectBool(rec, 'localActive', 'PresenceStatus'),
+		peerMode: expectString(rec, 'peerMode', 'PresenceStatus'),
+		pollIntervalSec: expectNumber(rec, 'pollIntervalSec', 'PresenceStatus'),
+		quietDelaySec: expectNumber(rec, 'quietDelaySec', 'PresenceStatus'),
+		streamCapSec: expectNumber(rec, 'streamCapSec', 'PresenceStatus'),
+		visiblePaths: parseStringArray(rec.visiblePaths, 'PresenceStatus.visiblePaths'),
+		rootVersion: expectNumber(rec, 'rootVersion', 'PresenceStatus'),
+		selfPresentOnDrive: expectBool(rec, 'selfPresentOnDrive', 'PresenceStatus'),
+		entries: rawEntries.map((entry) => parsePresencePeerEntry(entry)),
+	};
+}
+
 /** Validates and returns a `SyncStatusSnapshot`. */
 export function parseSyncStatusSnapshot(value: unknown): SyncStatusSnapshot {
 	const rec = asRecord(value, 'SyncStatusSnapshot');
@@ -196,6 +244,7 @@ export function parseSyncStatusSnapshot(value: unknown): SyncStatusSnapshot {
 		startupCatchUp: parseCatchUpStatus(rec.startupCatchUp),
 		sessionResolutions: parseResolutionCounters(rec.sessionResolutions),
 		conflicts: parseConflictCounts(rec.conflicts),
+		presence: parsePresenceStatus(rec.presence),
 	};
 }
 
