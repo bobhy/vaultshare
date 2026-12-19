@@ -904,3 +904,307 @@ func TestPresenceRootFeedEntryIsolation(t *testing.T) {
 		}
 	})
 }
+
+func TestPresenceHiddenStartupWritesNoPresence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		var patches atomic.Int32
+		var polls atomic.Int32
+		drive := newFakeDrive()
+		drive.recordFeed = true
+		drive.beforePatchAppProps = func(string, map[string]*string) error {
+			patches.Add(1)
+			return nil
+		}
+		drive.beforeListChanges = func(string) error {
+			polls.Add(1)
+			return nil
+		}
+		vault := newFakeVault()
+		eng := NewEngine(EngineDeps{
+			Vault: vault, Drive: drive, Auth: &fakeAuth{token: "refresh-tok"},
+			Store: syncstate.NewMemoryStore(), Sink: &fakeSink{}, Now: time.Now, WorkerCount: 1,
+		})
+		t.Cleanup(eng.Close)
+		if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", true); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		eng.SetVisible(false)
+		synctest.Wait()
+
+		pollsAfterStart := polls.Load()
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		if patches.Load() != 0 {
+			t.Fatalf("hidden startup emitted %d presence PATCHes over 5m, want 0", patches.Load())
+		}
+		if polls.Load() != pollsAfterStart {
+			t.Fatalf("hidden startup ran periodic polls (%d -> %d)", pollsAfterStart, polls.Load())
+		}
+
+		// First visible report writes presence immediately and starts polling.
+		eng.SetVisible(true)
+		synctest.Wait()
+		if patches.Load() != 1 {
+			t.Fatalf("expected 1 presence PATCH on becoming visible, got %d", patches.Load())
+		}
+		if polls.Load() <= pollsAfterStart {
+			t.Fatalf("expected immediate poll on becoming visible (%d -> %d)", pollsAfterStart, polls.Load())
+		}
+	})
+}
+
+func TestPresenceInactiveExitFlushOptionBHoldAndWake(t *testing.T) {
+	cases := []struct {
+		name  string
+		sleep func(eng *Engine)
+		wake  func(eng *Engine)
+	}{
+		{
+			name:  "idle via SetUserActive(false) -> SetUserActive(true)",
+			sleep: func(eng *Engine) { eng.SetUserActive(false) },
+			wake:  func(eng *Engine) { eng.SetUserActive(true) },
+		},
+		{
+			name:  "hidden via SetVisible(false) -> SetVisible(true)",
+			sleep: func(eng *Engine) { eng.SetVisible(false) },
+			wake:  func(eng *Engine) { eng.SetVisible(true) },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				var patches atomic.Int32
+				var polls atomic.Int32
+				eng, drive, vault, _ := virtualEngine(t, settings.DefaultSettings(), func(d *fakeDrive) {
+					d.beforePatchAppProps = func(string, map[string]*string) error {
+						patches.Add(1)
+						return nil
+					}
+					d.beforeListChanges = func(string) error {
+						polls.Add(1)
+						return nil
+					}
+				})
+				myKey := presenceKey(eng.cache.ClientID().ID)
+
+				// Buffer a visible edit while Active (Alone quiet=60s), and let
+				// SetOpenPaths' triggered poll settle before entering Inactive.
+				eng.SetOpenPaths([]string{"pre.md"}, "pre.md")
+				time.Sleep(minPollSpacing + time.Second)
+				synctest.Wait()
+				localEdit(t, eng, vault, "pre.md", "before-inactive", "create")
+
+				// Transition to Inactive -> pre.md flushes immediately and own vsp_* key clears.
+				tc.sleep(eng)
+				synctest.Wait()
+				if !driveHasFile(drive, "pre.md", "before-inactive") {
+					t.Fatal("expected pre.md flushed immediately on entering Inactive")
+				}
+				meta, _, _ := drive.GetFileMeta(ctx, drive.rootID)
+				if _, present := meta.AppProperties[myKey]; present {
+					t.Fatalf("own presence key %s was not cleared on Inactive", myKey)
+				}
+
+				patchesWhileInactive := patches.Load()
+				pollsWhileInactive := polls.Load()
+
+				// Option B: new edits (both visible and non-visible) made while Inactive are held.
+				localEdit(t, eng, vault, "vis-inactive.md", "held-vis", "create")
+				localEdit(t, eng, vault, "bg-inactive.md", "held-bg", "create")
+				time.Sleep(5 * time.Minute)
+				synctest.Wait()
+
+				if driveHasFile(drive, "vis-inactive.md", "held-vis") || driveHasFile(drive, "bg-inactive.md", "held-bg") {
+					t.Fatal("Option B violation: local edits uploaded while Inactive")
+				}
+				if patches.Load() != patchesWhileInactive {
+					t.Fatalf("unexpected renewal PATCH while Inactive (%d -> %d)", patchesWhileInactive, patches.Load())
+				}
+				if polls.Load() != pollsWhileInactive {
+					t.Fatalf("unexpected periodic poll while Inactive (%d -> %d)", pollsWhileInactive, polls.Load())
+				}
+
+				// Wake -> writes presence ASAP, polls ASAP, and flushes held edits.
+				tc.wake(eng)
+				synctest.Wait()
+				if patches.Load() != patchesWhileInactive+1 {
+					t.Fatalf("expected immediate presence PATCH on wake (%d -> %d)", patchesWhileInactive, patches.Load())
+				}
+				if polls.Load() <= pollsWhileInactive {
+					t.Fatalf("expected immediate poll on wake (%d -> %d)", pollsWhileInactive, polls.Load())
+				}
+				if !driveHasFile(drive, "vis-inactive.md", "held-vis") || !driveHasFile(drive, "bg-inactive.md", "held-bg") {
+					t.Fatal("held edits did not flush on returning Active")
+				}
+			})
+		})
+	}
+}
+
+func TestPresenceOverlapToPeerDeescalation(t *testing.T) {
+	t.Run("local switches away from shared view", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := context.Background()
+			eng, drive, _, _ := virtualEngine(t, settings.DefaultSettings(), nil)
+			df := drive.SeedFile(drive.rootID, "shared.md", "s", time.Now().UnixMilli(), "")
+			if err := eng.cache.PutFile(ctx, syncstate.FileRecord{
+				Path:       "shared.md",
+				LastSynced: &syncstate.SyncedBaseline{DriveFileID: df.ID, LastSyncedRevisionID: df.HeadRevisionID},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			eng.SetOpenPaths([]string{"shared.md"}, "shared.md")
+			seedPeerPresence(t, eng, drive, "vsp_ovpeer1", time.Now(), syncstate.ViewHash(df.ID))
+			if snap := eng.GetStatusSnapshot().Presence; snap.PeerMode != settings.PeerModeOverlap {
+				t.Fatalf("setup: PeerMode = %q, want overlap", snap.PeerMode)
+			}
+
+			eng.SetOpenPaths([]string{"other.md"}, "other.md")
+			synctest.Wait()
+			snap := eng.GetStatusSnapshot().Presence
+			if snap.PeerMode != settings.PeerModePeer || snap.PollIntervalSec != 30 || snap.QuietDelaySec != 15 || snap.StreamCapSec != 30 {
+				t.Fatalf("expected Peer (30/15/30) after local left shared.md, got %+v", snap)
+			}
+		})
+	})
+
+	t.Run("remote peer switches away while staying active", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := context.Background()
+			eng, drive, _, _ := virtualEngine(t, settings.DefaultSettings(), nil)
+			dfShared := drive.SeedFile(drive.rootID, "shared.md", "s", time.Now().UnixMilli(), "")
+			dfOther := drive.SeedFile(drive.rootID, "other.md", "o", time.Now().UnixMilli(), "")
+			if err := eng.cache.PutFile(ctx, syncstate.FileRecord{
+				Path:       "shared.md",
+				LastSynced: &syncstate.SyncedBaseline{DriveFileID: dfShared.ID, LastSyncedRevisionID: dfShared.HeadRevisionID},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			eng.SetOpenPaths([]string{"shared.md"}, "shared.md")
+			seedPeerPresence(t, eng, drive, "vsp_ovpeer2", time.Now(), syncstate.ViewHash(dfShared.ID))
+			if snap := eng.GetStatusSnapshot().Presence; snap.PeerMode != settings.PeerModeOverlap {
+				t.Fatalf("setup: PeerMode = %q, want overlap", snap.PeerMode)
+			}
+
+			// Peer remains fresh but switches view hash from shared.md to other.md.
+			seedPeerPresence(t, eng, drive, "vsp_ovpeer2", time.Now(), syncstate.ViewHash(dfOther.ID))
+			snap := eng.GetStatusSnapshot().Presence
+			if snap.PeerMode != settings.PeerModePeer || snap.PollIntervalSec != 30 || snap.QuietDelaySec != 15 || snap.StreamCapSec != 30 {
+				t.Fatalf("expected Peer (30/15/30) after peer left shared.md, got %+v", snap)
+			}
+		})
+	})
+}
+
+func TestPresenceMultiPeerStaggeredLeaseExpiry(t *testing.T) {
+	t.Run("two peers staggered expiry (Overlap -> Peer -> Alone)", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := context.Background()
+			eng, drive, _, _ := virtualEngine(t, settings.DefaultSettings(), nil)
+			df := drive.SeedFile(drive.rootID, "shared.md", "s", time.Now().UnixMilli(), "")
+			if err := eng.cache.PutFile(ctx, syncstate.FileRecord{
+				Path:       "shared.md",
+				LastSynced: &syncstate.SyncedBaseline{DriveFileID: df.ID, LastSyncedRevisionID: df.HeadRevisionID},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			eng.SetOpenPaths([]string{"shared.md"}, "shared.md")
+			now := time.Now()
+			// Peer 1 (overlapping) expires in ~1m; Peer 2 (non-overlapping) expires in ~3m.
+			seedPeerPresence(t, eng, drive, "vsp_peerexp1", now.Add(-4*time.Minute), syncstate.ViewHash(df.ID))
+			seedPeerPresence(t, eng, drive, "vsp_peerexp2", now.Add(-2*time.Minute), "zzzzzz")
+			if snap := eng.GetStatusSnapshot().Presence; snap.PeerMode != settings.PeerModeOverlap || snap.PollIntervalSec != 10 {
+				t.Fatalf("initial expected Overlap (10s), got %+v", snap)
+			}
+
+			// Peer 1 expires; Peer 2 remains fresh -> Peer (30s).
+			time.Sleep(65 * time.Second)
+			synctest.Wait()
+			if snap := eng.GetStatusSnapshot().Presence; snap.PeerMode != settings.PeerModePeer || snap.PollIntervalSec != 30 {
+				t.Fatalf("after Peer 1 expiry expected Peer (30s), got %+v", snap)
+			}
+
+			// Peer 2 expires -> Alone (60s).
+			time.Sleep(2*time.Minute + 5*time.Second)
+			synctest.Wait()
+			if snap := eng.GetStatusSnapshot().Presence; snap.PeerMode != settings.PeerModeAlone || snap.PollIntervalSec != 60 {
+				t.Fatalf("after Peer 2 expiry expected Alone (60s), got %+v", snap)
+			}
+		})
+	})
+
+	t.Run("single overlapping peer lease expiry (Overlap -> Alone direct)", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := context.Background()
+			eng, drive, _, _ := virtualEngine(t, settings.DefaultSettings(), nil)
+			df := drive.SeedFile(drive.rootID, "shared.md", "s", time.Now().UnixMilli(), "")
+			if err := eng.cache.PutFile(ctx, syncstate.FileRecord{
+				Path:       "shared.md",
+				LastSynced: &syncstate.SyncedBaseline{DriveFileID: df.ID, LastSyncedRevisionID: df.HeadRevisionID},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			eng.SetOpenPaths([]string{"shared.md"}, "shared.md")
+			seedPeerPresence(t, eng, drive, "vsp_ovexp", time.Now().Add(-4*time.Minute), syncstate.ViewHash(df.ID))
+			if snap := eng.GetStatusSnapshot().Presence; snap.PeerMode != settings.PeerModeOverlap {
+				t.Fatalf("setup: PeerMode = %q, want overlap", snap.PeerMode)
+			}
+
+			time.Sleep(65 * time.Second)
+			synctest.Wait()
+			if snap := eng.GetStatusSnapshot().Presence; snap.PeerMode != settings.PeerModeAlone || snap.PollIntervalSec != 60 {
+				t.Fatalf("expected direct Overlap -> Alone (60s) on lease expiry, got %+v", snap)
+			}
+		})
+	})
+}
+
+func TestPresenceAwaitingInitialSyncHold(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		var patches atomic.Int32
+		drive := newFakeDrive()
+		drive.recordFeed = true
+		drive.SeedFile(drive.rootID, "remote.md", "from drive", time.Now().UnixMilli(), "")
+		drive.beforePatchAppProps = func(string, map[string]*string) error {
+			patches.Add(1)
+			return nil
+		}
+		vault := newFakeVault()
+		if _, err := vault.WriteText(ctx, "local.md", "from local"); err != nil {
+			t.Fatal(err)
+		}
+		eng := NewEngine(EngineDeps{
+			Vault: vault, Drive: drive, Auth: &fakeAuth{token: "refresh-tok"},
+			Store: syncstate.NewMemoryStore(), Sink: &fakeSink{}, Now: time.Now, WorkerCount: 1,
+		})
+		t.Cleanup(eng.Close)
+		if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", true); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		eng.SetVisible(true)
+		synctest.Wait()
+
+		if !eng.GlobalStatus().AwaitingInitialSync {
+			t.Fatal("setup: expected AwaitingInitialSync=true when both local and Drive are populated")
+		}
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		if patches.Load() != 0 {
+			t.Fatalf("presence PATCH ran while awaitingInitialSync (count=%d)", patches.Load())
+		}
+
+		if err := eng.ConfirmInitialSync(ctx, settings.ConfirmInitialSyncRequest{Policy: syncstate.InitialPolicyMerge}); err != nil {
+			t.Fatalf("ConfirmInitialSync: %v", err)
+		}
+		synctest.Wait()
+		if patches.Load() < 1 {
+			t.Fatalf("expected presence PATCH immediately after ConfirmInitialSync, got %d", patches.Load())
+		}
+		if snap := eng.GetStatusSnapshot().Presence; !snap.SelfPresentOnDrive {
+			t.Fatalf("expected SelfPresentOnDrive=true after ConfirmInitialSync, got %+v", snap)
+		}
+	})
+}

@@ -125,8 +125,9 @@ type coState struct {
 	initialDeleteSide       string
 
 	// Poll cadence inputs (dev-docs/sync-engine-design.md §2).
-	hidden          bool      // window hidden: no timer polls or periodic scans
-	lastPollAt      time.Time // when the last poll was handed out
+	hidden             bool      // window hidden: starts true until SetVisible reports visibility
+	visibilityReported bool      // true after the first SetVisible call
+	lastPollAt         time.Time // when the last poll was handed out
 	pollTimerDue    time.Time // when the armed poll timer fires
 	pollIsTriggered bool      // true when pollTimer holds an explicit triggered poll
 
@@ -161,6 +162,7 @@ func newCoordinatorState(e *Engine) *coState {
 		openPaths:     make(map[string]bool),
 		retries:       make(map[string]*retryEntry),
 		rootTrashHeld: make(map[string]bool),
+		hidden:        true,
 		local:         newLocalState(),
 		presence:      newPresenceState(),
 	}
@@ -504,6 +506,8 @@ func (c *coState) handle(m any) {
 	case msgRequestPoll:
 		c.requestPoll()
 	case msgSetVisible:
+		firstReport := !c.visibilityReported
+		c.visibilityReported = true
 		wasActive := c.localActive()
 		c.hidden = !m.visible
 		if m.visible {
@@ -532,7 +536,9 @@ func (c *coState) handle(m any) {
 				c.sys.startupDue = true
 			}
 			c.armScanTimer(true)
-			c.requestPoll()
+			if !firstReport {
+				c.requestPoll()
+			}
 			if !wasActive && nowActive {
 				c.onBecameLocalActive()
 			}

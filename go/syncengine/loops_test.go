@@ -36,6 +36,7 @@ func liveEngine(t *testing.T) (*Engine, *fakeVault, *fakeDrive) {
 	if err := eng.Start(context.Background(), cfg, "MyVault", true); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
+	eng.SetVisible(true)
 	synctest.Wait()
 	return eng, v, d
 }
@@ -135,6 +136,7 @@ func TestLoopsStopAndCloseShutDown(t *testing.T) {
 		if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", true); err != nil {
 			t.Fatalf("restart: %v", err)
 		}
+		eng.SetVisible(true)
 		synctest.Wait()
 		if !driveHasFile(d, "after.md", "x") {
 			t.Fatalf("the queued task did not run after restart")

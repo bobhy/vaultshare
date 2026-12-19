@@ -84,7 +84,9 @@ describe('SyncStatusView', () => {
 		expect(getStatusSnapshot).toHaveBeenCalledTimes(1);
 		expect(view.contentEl.textContent).toContain('Sync status');
 		expect(view.contentEl.textContent).not.toContain('Collaboration mode:');
-		expect(view.contentEl.textContent).toContain('Local: Active • Peers: Alone');
+		expect(view.contentEl.textContent).not.toContain('Local: Active');
+		expect(view.contentEl.textContent).not.toContain('Local: Inactive');
+		expect(view.contentEl.textContent).toContain('Peers: Alone');
 		expect(view.contentEl.textContent).toContain(
 			'Drive poll: 60 s • Local publish: 60 s quiet / 300 s max',
 		);
@@ -152,7 +154,7 @@ describe('SyncStatusView', () => {
 		await view.onClose();
 	});
 
-	it('renders decomposed Presence card with mismatch warning and Drive presence table', async () => {
+	it('renders decomposed Presence card and Drive presence table without local-active alert banner', async () => {
 		let snapshot: SyncStatusSnapshot = {
 			...sampleSnapshot,
 			presence: {
@@ -202,15 +204,15 @@ describe('SyncStatusView', () => {
 		const view = new SyncStatusView({} as WorkspaceLeaf, plugin);
 		await view.onOpen();
 
-		expect(view.contentEl.textContent).toContain('Local: Active • Peers: View overlap');
+		expect(view.contentEl.textContent).toContain('Peers: View overlap');
+		expect(view.contentEl.textContent).not.toContain('Local: Active');
+		expect(view.contentEl.textContent).not.toContain('Local: Inactive');
+		expect(view.contentEl.querySelector('.vaultshare-presence-mismatch')).toBeNull();
 		expect(view.contentEl.textContent).toContain(
 			'Drive poll: 10 s • Local publish: 10 s quiet / 15 s max',
 		);
 		expect(view.contentEl.textContent).toContain('Visible views: Notes/a.md, Notes/b.md');
 		expect(view.contentEl.textContent).toContain('Root version: 17');
-
-		const mismatchEl = view.contentEl.querySelector('.vaultshare-presence-mismatch');
-		expect(mismatchEl?.classList.contains('is-hidden')).toBe(false);
 
 		const rows = [...view.contentEl.querySelectorAll('.vaultshare-presence-row')];
 		expect(rows).toHaveLength(3);
@@ -230,26 +232,15 @@ describe('SyncStatusView', () => {
 		expect(rows[2]?.textContent).toContain('2 m ago');
 		expect(rows[2]?.textContent).toContain('No open views');
 
-		// When selfPresentOnDrive is true, mismatch warning is hidden.
-		snapshot = {
-			...snapshot,
-			presence: {
-				...snapshot.presence,
-				selfPresentOnDrive: true,
-			},
-		};
-		await vi.advanceTimersByTimeAsync(2000);
-		expect(mismatchEl?.classList.contains('is-hidden')).toBe(true);
-
-		// When locally inactive with no entries and pollIntervalSec === 0, show Off, empty state, and no mismatch.
+		// When locally inactive with pollIntervalSec=0 and quietDelaySec=0, show Off / Off and empty state.
 		snapshot = {
 			...sampleSnapshot,
 			presence: {
 				localActive: false,
 				peerMode: 'alone',
 				pollIntervalSec: 0,
-				quietDelaySec: 60,
-				streamCapSec: 300,
+				quietDelaySec: 0,
+				streamCapSec: 0,
 				visiblePaths: [],
 				rootVersion: 18,
 				selfPresentOnDrive: false,
@@ -257,11 +248,18 @@ describe('SyncStatusView', () => {
 			},
 		};
 		await vi.advanceTimersByTimeAsync(2000);
-		expect(view.contentEl.textContent).toContain('Local: Inactive • Peers: Alone');
-		expect(view.contentEl.textContent).toContain('Drive poll: Off');
+		expect(view.contentEl.textContent).toContain('Peers: Alone');
+		expect(view.contentEl.textContent).toContain('Drive poll: Off • Local publish: Off');
 		expect(view.contentEl.textContent).toContain('Visible views: none');
 		expect(view.contentEl.textContent).toContain('No devices recorded on Drive.');
-		expect(mismatchEl?.classList.contains('is-hidden')).toBe(true);
+
+		// When held (e.g. paused), show Local publish: Paused instead of 0 s quiet / 0 s max.
+		snapshot = {
+			...snapshot,
+			paused: true,
+		};
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(view.contentEl.textContent).toContain('Drive poll: Off • Local publish: Paused');
 
 		await view.onClose();
 	});

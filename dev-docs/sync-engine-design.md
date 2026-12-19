@@ -251,7 +251,7 @@ Active devices advertise presence in `appProperties` on the Drive sync root fold
 
 | State | `changes.list` poll | Visible edit quiet pause (`T_quiet`) | Visible continuous-typing cap (`T_stream`) | Non-visible edit |
 | :--- | :--- | :--- | :--- | :--- |
-| **Inactive** (`hidden` / `quit` / `T_idle`) | **Off** (poll ASAP on wake) | Flushed on blur/hidden/quit | N/A | Flushed |
+| **Inactive** (`hidden` / `quit` / `T_idle`) | **Off** (poll ASAP on wake, coalesced by `minPollSpacing = 5 s`) | Exit flush on blur/hidden/quit/idle; new edits while `Inactive` held in `dirtyLocal` until `Active` | Held until `Active` | Held until `Active` |
 | **Active: Alone** (0 live peers) | `60 s` (`30 s` while dirty) | `60 s` | `300 s` | `2 s` |
 | **Active: Peer** (>= 1 live peer, no view match) | `30 s` | `15 s` | `30 s` | `2 s` |
 | **Active: Overlap** (>= 1 live peer shares a visible view) | `10 s` | `10 s` | `15 s` | `2 s` |
@@ -271,6 +271,7 @@ Active devices advertise presence in `appProperties` on the Drive sync root fold
                 any user input while idle            │  T_idle (5m no input while visible)
                   ──► PATCH own vsp_<id> ASAP        │    ──► flush dirty edits
                   ──► changes.list poll ASAP         │    ──► PATCH {"vsp_<id>": nil}
+                      (coalesced, minPollSpacing=5s) │    ──► hold new edits until Active
                                                      ▼
    ┌───────────────────────────────────────────────────────────────────────────────────┐
    │                                      ACTIVE                                       │
@@ -300,7 +301,7 @@ Active devices advertise presence in `appProperties` on the Drive sync root fold
    └───────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-*(Presence writes and timer polling are suppressed while `Paused`, `NeedsLogin`, `awaitingInitialSync`, or `Offline`; resuming/logging in/coming online re-enters `Active` with an immediate presence write + poll.)*
+*(The engine starts hidden until `reportVisibility()` reports the window state, so launching Obsidian hidden emits no active presence `PATCH`. While `Inactive`, new local edits stay buffered in `dirtyLocal` until returning `Active` — no one-way sync without polling. Presence writes, renewals, and timer polling are suppressed while `Paused`, `NeedsLogin`, `awaitingInitialSync`, or `Offline` without sending a `nil` clear `PATCH`, so any existing lease expires naturally after `T_lease = 5 min`; resuming/logging in/coming online re-enters `Active` with an immediate presence write + poll.)*
 
 #### Prune race & clobber recovery
 - **Guard band (`T_lease = 5 min` vs `T_prune = 10 min`)**: Peers stop treating a key as active at `age > 5 min`, but only `nil`-prune it in their next scheduled `PATCH` once `age > 10 min` (unless total keys `>= 25`, in which case the oldest key `> 5 min` may be pruned to stay under the 30-key cap). Per V7 #6c, prune + insert runs atomically in one `PATCH`.
@@ -308,8 +309,8 @@ Active devices advertise presence in `appProperties` on the Drive sync root fold
 
 #### Sync Status telemetry (`SyncStatusSnapshot.Presence`)
 Decomposed into two distinct views so discrepancies are obvious during debugging and use:
-1. **Local judgement**: `localActive` (`bool`), `peerMode` (`"alone" | "peer" | "overlap"`), `pollIntervalSec`, `quietDelaySec`, `streamCapSec`, and `visiblePaths`.
-2. **Raw Drive presence table**: every `vsp_*` key last observed on the sync root folder (`clientKey`, `isSelf`, `updatedAtSec`, `ageSec`, `fresh`, `views` decoded to vault paths or raw 6-char hashes), plus `rootVersion` and `selfPresentOnDrive` (which can show absent/expired even while `localActive` is true).
+1. **Local judgement**: `peerMode` (`"alone" | "peer" | "overlap"`), `pollIntervalSec`, `quietDelaySec`, `streamCapSec`, and `visiblePaths` (the UI does not repeat a local active/inactive line or raise an alert if this device is absent/expired on Drive; `localActive` and `selfPresentOnDrive` remain in the snapshot payload for diagnostics/tests).
+2. **Raw Drive presence table**: every `vsp_*` key last observed on the sync root folder (`clientKey`, `isSelf`, `updatedAtSec`, `ageSec`, `fresh`, `views` decoded to vault paths or raw 6-char hashes), plus `rootVersion`. Absence or expiry of this device's own entry is shown directly in the table without alert styling.
 
 ## 3. Two-Lane Priority Queue, Worker Pool & Lifecycle
 

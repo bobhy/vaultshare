@@ -133,6 +133,7 @@ func TestStartupJobStoppedQuietly(t *testing.T) {
 		if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", true); err != nil {
 			t.Fatalf("Start: %v", err)
 		}
+		eng.SetVisible(true)
 		synctest.Wait() // wait until the startup job blocks on the lease
 		eng.Stop()      // cancels the startup job's wait
 		release()

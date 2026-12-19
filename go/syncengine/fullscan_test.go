@@ -65,6 +65,7 @@ func liveInBubble(t *testing.T, store syncstate.Store, drainDelay time.Duration)
 	if err := eng.Start(context.Background(), settings.DefaultSettings(), "MyVault", true); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
+	eng.SetVisible(true)
 	return eng, calls
 }
 

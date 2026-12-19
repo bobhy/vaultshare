@@ -20,8 +20,8 @@ Note: `manifest.json` has `minAppVersion: "1.13.0"` and `isDesktopOnly: false` (
      - On `hidden`: record `hiddenAt = Date.now()`, call `bridge.setVisible(false)` first (never after the flush, so a newer visible
        state is never overwritten), then save dirty open editors (`saveOpenEditors`) before calling `bridge.flushPending({ poll: false })`.
      - On `visible`: compute `longAbsence = hiddenAt > 0 && Date.now() - hiddenAt >= 300_000` (5 min), reset `hiddenAt`, and call
-       `bridge.setVisible(true, longAbsence)` (flushes buffered local edits and wakes failed retries; writes presence and requests a poll). Right after `bridge.start`, call `reportVisibility` once because the engine assumes
-       visible and a hide during startup reached no engine.
+       `bridge.setVisible(true, longAbsence)` (flushes buffered local edits and wakes failed retries; writes presence and requests a poll). Right after `bridge.start`, call `reportVisibility` once because the engine starts
+       hidden until `reportVisibility` authoritatively reports the actual window visibility.
      - On desktop `blur`: start a 10 s settle timer that calls `saveOpenEditors` + `bridge.flushPending({ poll: false })`, cancelled if `focus`,
        `visible`, or unload occurs first (Option B: flushes dirty edits without clearing presence while the window remains visible).
      - On `quit`: save open editors and run bounded `flushPending({ poll: true, timeoutMs })`, clearing this device's Drive presence entry (`nil`) within `quitFlushTimeoutSec`.
@@ -134,8 +134,8 @@ All three workspace views (**Sync status**, **Sync log**, and **Reconcile confli
 - **Live updates**: Subscribes to `globalStatus` events and polls `bridge.getStatusSnapshot()` every 2 s via `registerInterval` (stops in
   `onClose()`), updating values and progress in place without a **Refresh** button or DOM rebuilds.
 - **Displays**: Full Scan status + progress bar + `files/s`; High & Bulk queue counts + In-flight count; High-pri latency (`EWMA`, `Last`, `Max` tooltip); session resolution counters; conflict counts by kind (`Markers`, `Versions`, `Missing`); plus a decomposed **Presence** card:
-  - **(a) Local judgement**: local active state, peer mode (`Alone` / `Peer` / `Overlap`), effective `changes.list` poll interval and publish cadence (`T_quiet` / `T_stream`), and locally tracked visible views.
-  - **(b) Presence table (Drive)**: every `vsp_*` entry last observed on the sync root folder (marking `(this device)`, showing whether this device is absent or expired on Drive even while locally active, server-adjusted age, freshness, and decoded view paths or raw 6-char hashes).
+  - **(a) Local judgement**: peer mode (`Alone` / `Peer active` / `View overlap`), effective `changes.list` poll interval (`Off` when `0`) and publish cadence (`quiet` / `max`, or `Paused` / `Off` when `0`), and locally tracked visible views (no redundant local active/inactive line or mismatch alert).
+  - **(b) Presence table (Drive)**: every `vsp_*` entry last observed on the sync root folder (marking `(this device)`, `rootVersion`, server-adjusted age, freshness, and decoded view paths or raw 6-char hashes; absence or expiry on Drive is shown directly without alert styling).
 
 ### `LogView` (`src/ui/log-view.ts`)
 - Ported from `../vault-share` log UI + severity filter (`DEBUG` / `INFO` / `WARNING` / `ERROR`), **Clear**, and synced **Pause / Resume**.

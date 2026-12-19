@@ -84,6 +84,7 @@ func virtualEngineOnDrive(t *testing.T, drive *fakeDrive, cfg settings.PluginSet
 	if err := eng.Start(context.Background(), cfg, "MyVault", true); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
+	eng.SetVisible(true)
 	synctest.Wait()
 	return eng, vault, sink
 }
@@ -348,6 +349,7 @@ func TestMobileWakeFlushesExpiredDirtyAndWakesRetries(t *testing.T) {
 			if err := eng.Start(context.Background(), settings.DefaultSettings(), "MyVault", true); err != nil {
 				t.Fatalf("Start: %v", err)
 			}
+			eng.SetVisible(true)
 			synctest.Wait()
 
 			eng.SetOpenPaths([]string{"mobile.md"}, "mobile.md")
@@ -430,6 +432,7 @@ func TestFailedPathRetriedAfterBackoff(t *testing.T) {
 		if err := eng.Start(context.Background(), settings.DefaultSettings(), "MyVault", true); err != nil {
 			t.Fatalf("Start: %v", err)
 		}
+		eng.SetVisible(true)
 		synctest.Wait()
 		drive.mu.Lock()
 		df := drive.seedFileLocked(drive.rootID, "flaky.md", []byte("from drive"), 1_700_000_000_100, "")
@@ -484,6 +487,7 @@ func TestPeriodicFullScanTimer(t *testing.T) {
 		if err := eng.Start(ctx, cfg, "MyVault", true); err != nil {
 			t.Fatalf("Start: %v", err)
 		}
+		eng.SetVisible(true)
 		synctest.Wait()
 
 		time.Sleep(8 * time.Minute)
@@ -526,6 +530,7 @@ func TestHeartbeatPausesWhileHidden(t *testing.T) {
 		if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", true); err != nil {
 			t.Fatalf("Start: %v", err)
 		}
+		eng.SetVisible(true)
 		t.Cleanup(eng.Close)
 		synctest.Wait()
 

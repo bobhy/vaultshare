@@ -451,7 +451,7 @@ func (c *coState) scheduleDebounce(path, source string) {
 // deadline has already elapsed.
 func (c *coState) rearmDirtyLocalTimer() {
 	l := &c.local
-	if len(l.dirtyLocal) == 0 {
+	if len(l.dirtyLocal) == 0 || !c.localActive() {
 		if l.idleFlushTimer != nil {
 			l.idleFlushTimer.Stop()
 			l.idleFlushTimer = nil

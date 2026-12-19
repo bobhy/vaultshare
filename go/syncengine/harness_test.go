@@ -151,6 +151,7 @@ func (h *harness) AddDevice(name string) *device {
 	if err := dev.eng.Start(h.ctx, settings.DefaultSettings(), harnessVaultName, false); err != nil {
 		h.t.Fatalf("%s: Start: %v", name, err)
 	}
+	dev.eng.SetVisible(true)
 	h.t.Cleanup(dev.eng.Close)
 	h.Step(dev) // the first drain opens the gate
 	if dev.eng.gateClosedForTest() {

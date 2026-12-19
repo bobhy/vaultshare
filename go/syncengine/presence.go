@@ -259,6 +259,7 @@ func (c *coState) handlePresence(m any) bool {
 		p.userActive = m.active
 		nowActive := c.localActive()
 		if !wasActive && nowActive {
+			c.rearmDirtyLocalTimer()
 			c.onBecameLocalActive()
 			c.requestPoll()
 			c.adjustPollTimer()
@@ -588,6 +589,7 @@ func (c *coState) onPresenceHoldEntered() {
 
 func (c *coState) onPresenceBecameEligible() {
 	if c.localActive() && c.presenceCanWrite() && !c.presence.lastWrittenActive {
+		c.presence.stopClobber()
 		c.presence.pendingWrite = true
 		c.dispatchPresence()
 	}
@@ -791,6 +793,7 @@ func (c *coState) presenceJobDone(job *presenceJob, version int64, appProps map[
 			p.rootAppProperties = maps.Clone(appProps)
 		}
 		if job.active {
+			p.stopClobber()
 			p.lastWrittenActive = true
 			p.lastWrittenHashes = job.hashes
 			p.lastWriteAt = c.now()

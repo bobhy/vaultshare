@@ -33,7 +33,6 @@ interface StatusDomRefs {
 	presenceSummaryEl: HTMLElement;
 	presenceCadenceEl: HTMLElement;
 	presenceVisibleEl: HTMLElement;
-	presenceMismatchEl: HTMLElement;
 	presenceRootVersionEl: HTMLElement;
 	presenceTableEl: HTMLElement;
 	conflictsCountsEl: HTMLElement;
@@ -221,10 +220,6 @@ export class SyncStatusView extends ItemView {
 		const presenceSummaryEl = localSection.createDiv({ cls: 'vaultshare-status-primary' });
 		const presenceCadenceEl = localSection.createDiv({ cls: 'vaultshare-muted' });
 		const presenceVisibleEl = localSection.createDiv({ cls: 'vaultshare-muted' });
-		const presenceMismatchEl = localSection.createDiv({
-			cls: 'vaultshare-warning vaultshare-presence-mismatch is-hidden',
-			text: 'Locally active, but this device is absent or expired in the Drive presence table.',
-		});
 
 		const tableSection = presenceCard.createDiv({ cls: 'vaultshare-presence-section' });
 		const tableHeader = tableSection.createDiv({ cls: 'vaultshare-row' });
@@ -274,7 +269,6 @@ export class SyncStatusView extends ItemView {
 			presenceSummaryEl,
 			presenceCadenceEl,
 			presenceVisibleEl,
-			presenceMismatchEl,
 			presenceRootVersionEl,
 			presenceTableEl,
 			conflictsCountsEl,
@@ -396,19 +390,23 @@ export class SyncStatusView extends ItemView {
 
 		// Presence (local judgement + Drive presence table).
 		const p = snap.presence;
-		const localStateLabel = p.localActive ? 'Active' : 'Inactive';
 		const peerModeLabel = PEER_MODE_LABELS[p.peerMode] ?? p.peerMode;
-		r.presenceSummaryEl.setText(`Local: ${localStateLabel} • Peers: ${peerModeLabel}`);
+		r.presenceSummaryEl.setText(`Peers: ${peerModeLabel}`);
 		const pollText = p.pollIntervalSec > 0 ? `${p.pollIntervalSec} s` : 'Off';
+		const publishText =
+			p.quietDelaySec > 0
+				? `${p.quietDelaySec} s quiet / ${p.streamCapSec} s max`
+				: snap.paused || snap.needsLogin || snap.awaitingInitialSync
+					? 'Paused'
+					: 'Off';
 		r.presenceCadenceEl.setText(
-			`Drive poll: ${pollText} • Local publish: ${p.quietDelaySec} s quiet / ${p.streamCapSec} s max`,
+			`Drive poll: ${pollText} • Local publish: ${publishText}`,
 		);
 		r.presenceVisibleEl.setText(
 			p.visiblePaths.length > 0
 				? `Visible views: ${p.visiblePaths.join(', ')}`
 				: 'Visible views: none',
 		);
-		r.presenceMismatchEl.toggleClass('is-hidden', !(p.localActive && !p.selfPresentOnDrive));
 
 		r.presenceRootVersionEl.setText(`Root version: ${p.rootVersion}`);
 		r.presenceTableEl.empty();

@@ -24,6 +24,7 @@ func startedEngine(t *testing.T, cfg settings.PluginSettings) (*Engine, *fakeVau
 	if err := eng.Start(context.Background(), cfg, "MyVault", false); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
+	eng.SetVisible(true)
 	return eng, v, d, s
 }
 

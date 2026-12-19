@@ -429,8 +429,8 @@ export function takePreviousQuitLogs(app: App): LogEntry[] {
 }
 
 /**
- * Tells a just-started engine whether the window is visible now: the engine
- * assumes visible, and a hide during startup reached no engine.
+ * Authoritatively reports the window visibility to a just-started engine: the
+ * engine starts hidden until this call tells it whether the window is visible.
  */
 export async function reportVisibility(engine: SyncTriggerTarget): Promise<void> {
 	await engine.setVisible(activeDocument.visibilityState === 'visible');
