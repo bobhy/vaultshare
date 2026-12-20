@@ -1,4 +1,12 @@
 # Changelog
+## [unreleased]
+### Changed
+- **View Status Page**: "simplifications"
+  - Move Full Sync to bottom of page
+  - relabel Peers: alone, active, conflict -> Notification mode: slow, normal, fast
+  - remove Flush and Sync button - available on sync icon at bottom of each page
+  - simplify registered peers table
+  
 ## [2.3.3] - 2026-12-18
 - **bug fix: sync status showing local client inactive, couldn't be awakened by mouse/kbd activity**: problem was plugin accidentally registered window event listeners on settings (non-main-Obsidian) window, 
 had no active listeners when settings window closed.

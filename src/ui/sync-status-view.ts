@@ -41,9 +41,9 @@ interface StatusDomRefs {
 }
 
 const PEER_MODE_LABELS: Record<string, string> = {
-	alone: 'Alone',
-	peer: 'Peer active',
-	overlap: 'View overlap',
+	alone: 'Slow - no peers detected',
+	peer: 'Normal - peer(s) detected',
+	overlap: 'Fast - sharing same view(s)',
 };
 
 function formatPresenceAge(ageSec: number): string {
@@ -183,49 +183,28 @@ export class SyncStatusView extends ItemView {
 				}
 			});
 
-		// Full scan card (Scan now button at top right).
-		const scanCard = cardsEl.createDiv({ cls: 'vaultshare-card' });
-		const scanHeader = scanCard.createDiv({ cls: 'vaultshare-row' });
-		scanHeader.createSpan({ cls: 'vaultshare-card-heading', text: 'Full scan' });
-		new ButtonComponent(scanHeader)
-			.setButtonText('Scan now')
-			.onClick(() => {
-				void this.plugin.startFullScan().then(() => this.refreshSnapshot());
-			});
-		const scanProgressEl = scanCard.createEl('progress');
-		scanProgressEl.max = 100;
-		scanProgressEl.value = 0;
-		const scanLabelEl = scanCard.createDiv({ cls: 'vaultshare-muted', text: 'Idle' });
-
 		// Queues and latency card (Flush and sync now button at top right).
 		const queueCard = cardsEl.createDiv({ cls: 'vaultshare-card' });
 		const queueHeader = queueCard.createDiv({ cls: 'vaultshare-row' });
-		queueHeader.createSpan({ cls: 'vaultshare-card-heading', text: 'Queues and latency' });
-		new ButtonComponent(queueHeader)
-			.setButtonText('Flush and sync now')
-			.setCta()
-			.onClick(() => {
-				void this.plugin.syncChanges().then(() => this.refreshSnapshot());
-			});
+		queueHeader.createSpan({ cls: 'vaultshare-card-heading', text: 'Backlog and latency' });
+		
 		const queueCountsEl = queueCard.createDiv({ cls: 'vaultshare-status-primary' });
 		const latencyEl = queueCard.createDiv({ cls: 'vaultshare-muted' });
 		const catchUpEl = queueCard.createDiv({ cls: 'vaultshare-muted' });
 
 		// Presence card (decomposed: local judgement + Drive presence table).
 		const presenceCard = cardsEl.createDiv({ cls: 'vaultshare-card' });
-		presenceCard.createSpan({ cls: 'vaultshare-card-heading', text: 'Presence' });
-
-		const localSection = presenceCard.createDiv({ cls: 'vaultshare-presence-section' });
-		localSection.createDiv({ cls: 'vaultshare-presence-subheading', text: 'Local judgement' });
-		const presenceSummaryEl = localSection.createDiv({ cls: 'vaultshare-status-primary' });
-		const presenceCadenceEl = localSection.createDiv({ cls: 'vaultshare-muted' });
-		const presenceVisibleEl = localSection.createDiv({ cls: 'vaultshare-muted' });
+		presenceCard.createSpan({ cls: 'vaultshare-card-heading', text: 'Peer Devices' });
 
 		const tableSection = presenceCard.createDiv({ cls: 'vaultshare-presence-section' });
 		const tableHeader = tableSection.createDiv({ cls: 'vaultshare-row' });
-		tableHeader.createDiv({ cls: 'vaultshare-presence-subheading', text: 'Drive presence table' });
 		const presenceRootVersionEl = tableHeader.createSpan({ cls: 'vaultshare-muted' });
 		const presenceTableEl = tableSection.createDiv({ cls: 'vaultshare-presence-table' });
+
+		const localSection = presenceCard.createDiv({ cls: 'vaultshare-presence-section' });
+		const presenceSummaryEl = localSection.createDiv({ cls: 'vaultshare-status-primary' });
+		const presenceCadenceEl = localSection.createDiv({ cls: 'vaultshare-muted' });
+		const presenceVisibleEl = localSection.createDiv({ cls: 'vaultshare-muted' });
 
 		// Conflicts card (Reconcile button at top right when conflicts > 0).
 		const confCard = cardsEl.createDiv({ cls: 'vaultshare-card' });
@@ -251,6 +230,21 @@ export class SyncStatusView extends ItemView {
 			const valEl = cell.createSpan({ cls: 'vaultshare-status-primary', text: '0' });
 			metricCountEls.set(key, valEl);
 		}
+
+		// Full scan card (Scan now button at top right).
+		const scanCard = cardsEl.createDiv({ cls: 'vaultshare-card' });
+		const scanHeader = scanCard.createDiv({ cls: 'vaultshare-row' });
+		scanHeader.createSpan({ cls: 'vaultshare-card-heading', text: 'Full scan' });
+		new ButtonComponent(scanHeader)
+			.setButtonText('Scan now')
+			.onClick(() => {
+				void this.plugin.startFullScan().then(() => this.refreshSnapshot());
+			});
+		const scanProgressEl = scanCard.createEl('progress');
+		scanProgressEl.max = 100;
+		scanProgressEl.value = 0;
+		const scanLabelEl = scanCard.createDiv({ cls: 'vaultshare-muted', text: 'Idle' });
+
 
 		return {
 			errorEl,
@@ -336,21 +330,22 @@ export class SyncStatusView extends ItemView {
 		}
 
 		// Engine state & primary button.
+		const elLabel = 'Engine';
 		if (snap.needsLogin) {
 			this.engineActionMode = 'login';
-			r.stateBadgeEl.setText('Authorization required');
+			r.stateBadgeEl.setText(`${elLabel}: Authorization required`);
 			r.stateActionBtn.setButtonText('Log in').setCta();
 		} else if (snap.awaitingInitialSync) {
 			this.engineActionMode = 'initialSync';
-			r.stateBadgeEl.setText('Initial sync setup required');
+			r.stateBadgeEl.setText(`${elLabel}: Initial sync setup required`);
 			r.stateActionBtn.setButtonText('Choose initial sync').setCta();
 		} else if (snap.paused) {
 			this.engineActionMode = 'resume';
-			r.stateBadgeEl.setText('Paused');
+			r.stateBadgeEl.setText(`${elLabel}: Paused`);
 			r.stateActionBtn.setButtonText('Resume').setCta();
 		} else {
 			this.engineActionMode = 'pause';
-			r.stateBadgeEl.setText('Running');
+			r.stateBadgeEl.setText(`${elLabel}: Running`);
 			r.stateActionBtn.setButtonText('Pause').removeCta();
 		}
 
@@ -369,7 +364,7 @@ export class SyncStatusView extends ItemView {
 
 		// Queues & latency.
 		r.queueCountsEl.setText(
-			`High: ${snap.queued.high} • Bulk: ${snap.queued.bulk} • In flight: ${snap.inFlight}`,
+			`Files in flight: ${snap.inFlight} • Queued: High priority: ${snap.queued.high} • Normal: ${snap.queued.bulk}`,
 		);
 		r.latencyEl.setText(`High-priority latency EWMA: ${snap.highPriLatencyMs.ewma.toFixed(1)} ms`);
 		r.latencyEl.setAttribute(
@@ -390,30 +385,13 @@ export class SyncStatusView extends ItemView {
 
 		// Presence (local judgement + Drive presence table).
 		const p = snap.presence;
-		const peerModeLabel = PEER_MODE_LABELS[p.peerMode] ?? p.peerMode;
-		r.presenceSummaryEl.setText(`Peers: ${peerModeLabel}`);
-		const pollText = p.pollIntervalSec > 0 ? `${p.pollIntervalSec} s` : 'Off';
-		const publishText =
-			p.quietDelaySec > 0
-				? `${p.quietDelaySec} s quiet / ${p.streamCapSec} s max`
-				: snap.paused || snap.needsLogin || snap.awaitingInitialSync
-					? 'Paused'
-					: 'Off';
-		r.presenceCadenceEl.setText(
-			`Drive poll: ${pollText} • Local publish: ${publishText}`,
-		);
-		r.presenceVisibleEl.setText(
-			p.visiblePaths.length > 0
-				? `Visible views: ${p.visiblePaths.join(', ')}`
-				: 'Visible views: none',
-		);
 
-		r.presenceRootVersionEl.setText(`Root version: ${p.rootVersion}`);
+		//r.presenceRootVersionEl.setText(`Root version: ${p.rootVersion}`);
 		r.presenceTableEl.empty();
 		if (p.entries.length === 0) {
 			r.presenceTableEl.createDiv({
 				cls: 'vaultshare-muted',
-				text: 'No devices recorded on Drive.',
+				text: 'None found.',
 			});
 		} else {
 			for (const entry of p.entries) {
@@ -437,6 +415,24 @@ export class SyncStatusView extends ItemView {
 				});
 			}
 		}
+
+		const peerModeLabel = PEER_MODE_LABELS[p.peerMode] ?? p.peerMode;
+		r.presenceSummaryEl.setText(`Notification mode: ${peerModeLabel}`);
+		const pollText = p.pollIntervalSec > 0 ? `${p.pollIntervalSec} s` : 'Off';
+		const publishText =
+			p.quietDelaySec > 0
+				? `${p.quietDelaySec} s quiet / ${p.streamCapSec} s max`
+				: snap.paused || snap.needsLogin || snap.awaitingInitialSync
+					? 'Paused'
+					: 'Off';
+		r.presenceCadenceEl.setText(
+			`Drive poll: ${pollText} • Local publish: ${publishText}`,
+		);
+		r.presenceVisibleEl.setText(
+			p.visiblePaths.length > 0
+				? `Visible views: ${p.visiblePaths.join(', ')}`
+				: 'Visible views: none',
+		);
 
 		// Conflicts.
 		r.conflictsCountsEl.setText(
