@@ -186,13 +186,22 @@ export class ReconcileView extends ItemView {
 		card.createDiv({ cls: 'vaultshare-muted', text: item.summary });
 
 		if (item.kind === 'markers') {
-			const markerActions = card.createDiv({ cls: 'vaultshare-toolbar' });
-			new ButtonComponent(markerActions)
-				.setButtonText('Open in editor')
-				.setCta()
-				.onClick(() => {
-					void this.openMarkerInEditor(item.path);
+			const isMarkdown = item.path.toLowerCase().endsWith('.md');
+			if (!isMarkdown) {
+				card.createDiv({
+					cls: 'vaultshare-warning',
+					text: 'Obsidian cannot edit non-Markdown text files directly. Resolve the conflict markers in an external editor, then click Mark resolved.',
 				});
+			}
+			const markerActions = card.createDiv({ cls: 'vaultshare-toolbar' });
+			if (isMarkdown) {
+				new ButtonComponent(markerActions)
+					.setButtonText('Open in editor')
+					.setCta()
+					.onClick(() => {
+						void this.openMarkerInEditor(item.path);
+					});
+			}
 			new ButtonComponent(markerActions)
 				.setButtonText('Mark resolved')
 				.onClick(() => {
