@@ -139,7 +139,7 @@ type EventSink interface {
 ### Local Vault Events (`src/main.ts` → Go)
 - **`TriggerEventSync(ctx, reason, path)`** (`file-open`, `active-leaf-change`, `layout-change` tab close, desktop `focus`, `online`): drains `eventCh`, flushes all `dirtyLocal`/debounced paths to `PriorityHigh`, and requests a coalesced `changes.list` poll (§2), relying on the feed + `pendingRemote` to pull any Drive change at `PriorityInteractive` (with 1b early locking for the active file, §7). On `reason == "open"` during `session.State == "running"`, immediately enqueues an untouched (`LastSynced == nil` and not `postStartLocal`) `path` at `PriorityInteractive` (with `EarlyLock` for `"merge"` / `"preferDrive"`, never for `"preferLocal"`). (`OnVaultEvent` covers filesystem mutations `"create"|"modify"|"delete"|"rename"` only.) `OpenPathsTracker` (`src/ui/open-paths.ts`) pushes `SetOpenPaths` after each open/layout change.
 - **`SetOpenPaths(paths, active)`**: the files currently **visible** in workspace views (ordered active-first, excluding hidden background tabs) and the active file, pushed by TypeScript
-  (`src/ui/open-paths.ts`) at engine start, on `layout-change`, and on `file-open`. The coordinator keeps the list as `openPaths`
+  (`src/ui/open-paths.ts`) at engine start, on `layout-change`, on `active-leaf-change`, and on `file-open`. The coordinator keeps the list as `openPaths`
   (and `visiblePaths` for presence hashing) and promotes any entry also in `pendingRemote` to `PriorityInteractive`.
 - **`OnLocalRename(oldPath, newPath)`** (`vault.on('rename')`): authoritative in-Obsidian rename (for `TFolder`, walks all tracked descendant paths
   in `Cache`). Suppresses follow-up echo, mirrors via `DrivePort.MoveRenameFile` + `Cache.MigrateFilePath` (preserving `LastSyncedRevisionID`),
@@ -310,7 +310,7 @@ Active devices advertise presence in `appProperties` on the Drive sync root fold
 #### Sync Status telemetry (`SyncStatusSnapshot.Presence`)
 Decomposed into two distinct views so discrepancies are obvious during debugging and use:
 1. **Local judgement**: `peerMode` (`"alone" | "peer" | "overlap"`), `pollIntervalSec`, `quietDelaySec`, `streamCapSec`, and `visiblePaths` (the UI does not repeat a local active/inactive line or raise an alert if this device is absent/expired on Drive; `localActive` and `selfPresentOnDrive` remain in the snapshot payload for diagnostics/tests).
-2. **Raw Drive presence table**: every `vsp_*` key last observed on the sync root folder (`clientKey`, `isSelf`, `updatedAtSec`, `ageSec`, `fresh`, `views` decoded to vault paths or raw 6-char hashes), plus `rootVersion`. Absence or expiry of this device's own entry is shown directly in the table without alert styling.
+2. **Raw Drive presence table**: every `vsp_*` key last observed on the sync root folder (`clientKey`, `isSelf`, `updatedAtSec`, `ageSec`, `fresh`, `views` decoded to vault paths or raw 6-char hashes). Absence or expiry of this device's own entry is shown directly in the table without alert styling. (`rootVersion` remains in the snapshot payload for diagnostics/tests and is not displayed in the Sync status UI, matching `localActive` and `selfPresentOnDrive`.)
 
 ## 3. Two-Lane Priority Queue, Worker Pool & Lifecycle
 

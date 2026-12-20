@@ -47,7 +47,7 @@ When the plugin first starts up, it determines whether it is resuming an existin
   - If the local vault has no files, the configured Google Drive root folder does not exist, or the Drive root folder is empty, initialization proceeds silently assuming **merge local and Drive** without opening a dialog (and skips Full Scan entirely if both sides are empty).
   - If **both** the local vault and the Drive root folder are populated—or whenever the user manually invokes **Reset sync history** (in Settings or via the **Reset sync history and run initial sync** command)—VaultShare holds sync and opens the Initial Sync dialog immediately.
 - **Initial Sync dialog**:
-  - Shows qualitative status (`Empty` or `Populated`) for the local vault immediately and for Google Drive progressively (`Scanning...` live-updating up to a cap to `Not created yet`, `Empty`, or `Populated`).
+  - Shows qualitative status (`Empty` or `Populated`) for the local vault immediately and for Google Drive progressively (`Scanning…` live-updating up to a cap to `Not created yet`, `Empty`, or `Populated`).
   - Offers three policies, and lets the user click **Start sync** immediately without waiting for Drive scanning to finish (or **Cancel** to keep sync on hold):
     1. **Merge local and Drive** — conflicting files present in both stores are resolved per configured [](#sync-resolution-operations).
     2. **Prefer Drive** — Drive files overwrite any local file at the same path regardless of normal sync resolution (Drive duplicates at one path fall back to normal sync resolution/manual). For local-only files, the user chooses whether to **keep** them (sync up to Drive) or **move them to trash** (mirroring Drive).
@@ -137,7 +137,7 @@ User's options:
 - conflicting versions of a file: review a list of the available versions, possibly view the individual contents as well, 
 then decide which one to keep and which other(s) to discard. ((different from vault-share: since conflicts are not renamed, no particular need
 to offer a way to rename result file here.))
-- skip it for later.
+- leave it for later (no warning is needed if the user leaves reconciliation without having reviewed all conflicts).
 
 (see [](#command-reconcile-conflicts))
 
@@ -293,19 +293,19 @@ Full Scan has no separate pause control, but automatically pauses whenever confl
 ### Command: Reconcile conflicts
 
 Primary command **Reconcile conflicts** opens or focuses a dedicated non-modal workspace tab (`ItemView` via `workspace.getLeaf('tab')`)
-that steps through all files flagged for manual intervention in the Sync State DB (`Conflict 1 of N`, with `Previous`, `Next`, and `Skip`).
+that steps through all files flagged for manual intervention in the Sync State DB (`Conflict 1 of N`, with `Previous` and `Next`; leaving reconciliation without reviewing all conflicts requires no warning).
 Additional editor commands **Find next conflict** and **Find previous conflict** navigate markers inside an open file.
 
 If the conflict is a merged text file containing conflict markers, VaultShare opens the note in a normal editor tab and uses a
-CodeMirror 6 editor extension to highlight conflict regions and float a panel with per-segment resolution buttons (`base`, `A1`, `A2`, …, `Next`, `Prev`), clearing the conflict flag in the Sync State DB once no conflict markers remain.
+CodeMirror 6 editor extension to highlight conflict regions and float a panel with per-segment resolution buttons (`base`, `A1`, `A2`, …, plus previous/next chevron icon buttons and close), clearing the conflict flag in the Sync State DB once no conflict markers remain.
 
 If the conflict involves multiple conflicting versions of the file, the non-modal tab shows:
 - a list of candidate versions with metadata (Local vs. Drive, Drive file ID for duplicates, modified time, size),
-- a non-modal "View" / side-by-side preview action for inspecting individual versions,
-- a "Keep this version" action to choose the winner and discard the rest (no rename control needed),
+- a non-modal **Preview** action for inspecting individual versions,
+- **Keep local** / **Keep Drive** actions to choose the winner and discard the rest (no rename control needed),
 - for a text file, **Merge all versions**: combines every version into one (if they overlap, nothing changes and the conflict stays),
 - **Delete everywhere**, and
-- leaving the conflict for later: moving on or closing the tab keeps it listed.
+- leaving the conflict for later: moving on or closing the tab keeps it listed without a warning.
 
 ### Global conflict indicator
 A single compact status bar item on desktop (`addStatusBarItem()`), mirrored by a floating pill and ribbon icons on mobile (where the status bar is hidden),
@@ -323,9 +323,9 @@ Might have Pause/Resume button.
 
 ### Side window: Sync Status
 
-Shows current state and statistics for all sync operations and includes controls for managing them, updating live while open. Surfaces multi-device presence decomposed into:
-- **(a) Local judgement**: whether this device considers itself active or inactive, its peer mode (**Alone** / **Peer** / **Overlap**), current effective `changes.list` poll interval and publish cadence, and locally tracked visible views.
-- **(b) Presence table from Drive**: every `vsp_*` entry last observed on the sync root folder (including this device's own Drive entry, which can lag behind or show absent/expired even while the local client is active), with server-adjusted age, freshness, and decoded view paths (or raw hash).
+Shows current state and statistics for all sync operations and includes controls for managing them, updating live while open. Surfaces multi-device presence in the **Peer Devices** card, decomposed with **(a) Presence table from Drive** above **(b) Local judgement**:
+- **(a) Presence table from Drive**: every `vsp_*` entry last observed on the sync root folder (including this device's own Drive entry, which can lag behind or show absent/expired even while the local client is active), with server-adjusted age, freshness, and decoded view paths (or raw hash).
+- **(b) Local judgement**: notification mode (**Slow - no peers detected** / **Normal - peer(s) detected** / **Fast - sharing same view(s)**), current effective `changes.list` poll interval and publish cadence, and locally tracked visible views.
 
 ### Updating an open file, file locking
 A sync event or Full Scan may need to update a file while the user has it open.  When that happens, the open file view will display an overlay with text "Synchronizing..." that prevents user changes to the file.  
@@ -340,7 +340,7 @@ the user from working.
 
 The one exception: when opening or activating a file with a pending Drive change (discovered via `changes.list` or during initial sync), the file shows the `"Synchronizing..."` overlay before the user can type while the new version is fetched; the overlay is removed as soon as the file is up to date.
 
-The wait is limited by the **Open file wait limit** setting, counted from when the sync wait begins. If the new version has not arrived in that time (slow network), the overlay is removed and the user can edit the version they have; when the Drive version does arrive, it is reconciled with their edits in the usual way. Offline, paused, or signed out, the file opens normally.
+The wait is limited by the **Drive file open limit (seconds)** setting, counted from when the sync wait begins. If the new version has not arrived in that time (slow network), the overlay is removed and the user can edit the version they have; when the Drive version does arrive, it is reconciled with their edits in the usual way. Offline, paused, or signed out, the file opens normally.
 
 Right after Obsidian starts, the plugin catches up in the background: it checks local changes made while closed (unless awaiting initial sync) and drains what changed in Google Drive (the **Sync status** view shows how long catch-up took). During an active initial sync, opening an untouched file prioritizes syncing it immediately under the active initial policy (showing the `"Synchronizing..."` overlay for `"merge"` and `"prefer Drive"`).
 
@@ -357,7 +357,7 @@ Drive, and only then sends its own changes. A never overwrites a change it has n
 ### Picking up a note another device was editing
 The user edits a note on device B, then opens it on device A. A checks Drive when the note is opened and shows B's version before the
 user types, with the "Synchronizing..." overlay in the meantime (see [Opening a file that is out of date](#opening-a-file-that-is-out-of-date)).
-If B's version arrives only after the user started typing (B hadn't sent it yet, or the **Open file wait limit** ran out), both sets of
+If B's version arrives only after the user started typing (B hadn't sent it yet, or the **Drive file open limit (seconds)** ran out), both sets of
 edits are kept and reconciled; neither is dropped.
 
 ### Both devices change the same note at the same moment

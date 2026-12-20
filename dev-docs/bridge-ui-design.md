@@ -29,7 +29,7 @@ Note: `manifest.json` has `minAppVersion: "1.13.0"` and `isDesktopOnly: false` (
      - On `file-open`, `active-leaf-change`, or `layout-change` (when leaving/closing an active file): save dirty editors for the previous file (`saveFileEditors`), push `setOpenPaths(...)`, and call a single RPC `bridge.triggerEventSync({ reason: 'open', path })` (on `file-open`) or `bridge.triggerEventSync({ reason: 'focus' })` (on `active-leaf-change` / `layout-change`).
    - Also register `window` `online` and desktop `window` `focus` (`src/sync-triggers.ts`), calling `bridge.triggerEventSync({ reason: 'online' | 'focus' })`.
      All use `this.registerDomEvent` / `this.registerEvent`, and do nothing until the engine has started (a trigger never starts Wasm).
-   - Call `bridge.setOpenPaths(...)` once after `bridge.start`, on every `workspace.on('layout-change')`, and on `workspace.on('file-open')`
+   - Call `bridge.setOpenPaths(...)` once after `bridge.start`, on every `workspace.on('layout-change')`, on `workspace.on('active-leaf-change')`, and on `workspace.on('file-open')`
      (`src/ui/open-paths.ts`, filtering to currently visible leaves via `view.containerEl.isShown()`, active first; see the RPC table).
 3. `onunload()`:
    - Call `bridge.unload()` (`__vaultshare.shutdown()`), closing IDB, canceling Go goroutines, releasing `js.Func` callbacks, deleting globals.
@@ -42,14 +42,14 @@ Runtime validators in `src/wasm/validators.ts` narrow parsed JSON without `any`.
 
 | Method | Payload → Result | Notes |
 | :--- | :--- | :--- |
-| `start` | `PluginSettings` → `GlobalStatusEvent` | Loads IDB + refresh token; runs startup stat diff (when `session.State == "done"`); starts engine/poller. |
-| `updateSettings` | `PluginSettings` → `{}` | Reconfigures timers, `MaxPendingRequests`, `SyncResolution` live. |
+| `start` | `PluginSettings & { prevQuitLogs?, pluginVersion? }` → `GlobalStatusEvent` | Loads IDB + refresh token; runs startup stat diff (when `session.State == "done"`); starts engine/poller. |
+| `updateSettings` | `PluginSettings` → `GlobalStatusEvent` | Reconfigures timers, `MaxPendingRequests`, `SyncResolution` live. |
 | `setRefreshToken` | `{token}` → `GlobalStatusEvent` | Stores in `SecretStorage`, clears `NeedsLogin`, triggers immediate sync. |
 | `logout` | `{}` → `GlobalStatusEvent` | Clears local SecretStorage secret (no Google `/revoke`), enters `NeedsLogin`. |
 | `clearAllState` | `{}` → `GlobalStatusEvent` | Halts workers under epoch barrier, clears sync state via `ClearAll` (retaining `driveAccount`, setting `session = {State: "pending", ForcePrompt: true}`), and restarts in `awaitingInitialSync` state so the Initial Sync modal opens. |
 | `onVaultEvent` | `VaultEventPayload` → `{}` | `kind`: `"create"\|"modify"\|"delete"\|"rename"` (filesystem mutations only). |
 | `triggerEventSync` | `{reason, path?}` → `{}` | `reason`: `"open"\|"focus"\|"online"`. Drains `eventCh`, flushes all `dirtyLocal`/debounced paths to `PriorityHigh`, and requests a coalesced `changes.list` poll (`minPollSpacing = 5 s`), returning at once. Optional `path` on `"open"` prioritizes an untouched file at `PriorityInteractive` during `session.State == "running"` (with `EarlyLock` for `"merge"` / `"preferDrive"`). |
-| `flushPending` | `{poll, timeoutMs?}` → `{drained: bool, driveCheck: string}` | Drains `eventCh`, flushes all `dirtyLocal`/debounces/held deletes, and blocks until `PriorityHigh` drains (bounded by `timeoutMs` when set). `poll: false` is used on `hidden` and desktop `blur` (`driveCheck: ""`). `poll: true` is **Sync changes** (command, **Sync** indicator, Sync status page, `quit`): requests a `changes.list` poll first and waits for it (or returns `driveCheck: "deferred"` behind a running Full Scan, flushing local work only). TS saves open editors first; when paused, signed out, or `awaitingInitialSync`, a notice explains why; otherwise one notice on failed check, undrained work, or deferred check, none on success. Go: `Engine.FlushPending`. |
+| `flushPending` | `{poll, timeoutMs?}` → `{drained: bool, driveCheck: string}` | Drains `eventCh`, flushes all `dirtyLocal`/debounces/held deletes, and blocks until `PriorityHigh` drains (bounded by `timeoutMs` when set). `poll: false` is used on `hidden` and desktop `blur` (`driveCheck: ""`). `poll: true` is **Sync changes** (command, **Sync** indicator, `quit`): requests a `changes.list` poll first and waits for it (or returns `driveCheck: "deferred"` behind a running Full Scan, flushing local work only). TS saves open editors first; when paused, signed out, or `awaitingInitialSync`, a notice explains why; otherwise one notice on failed check, undrained work, or deferred check, none on success. Go: `Engine.FlushPending`. |
 | `setVisible` | `{visible, longAbsence?}` → `{}` | Window visibility: while hidden no timer polls run and own Drive presence is cleared; `true` calls `ReturnToForeground(ctx, longAbsence)` (flushes buffered local edits + wakes retries, writes presence + polls immediately, and when `longAbsence` is true and `session.State == "done"`, also runs `StartupLocalDiff` and closes the drain gate). Go: `Engine.SetVisible` / `Engine.ReturnToForeground`. |
 | `setUserActive` | `{active}` → `{}` | User input activity (`true` immediately on pointer/key/wheel/touch input after idle; `false` after `5 min` without input). `false` clears Drive presence and stops timer polling; `true` writes presence and polls immediately. Go: `Engine.SetUserActive`. |
 | `getInitialSyncSummary` | `{}` → `InitialSyncSummary` | Returns qualitative local status (`"empty"\|"populated"`) and progressive Drive status (`"scanning"\|"notCreated"\|"empty"\|"populated"`), starting/polling the bounded BFS Drive probe up to its cap. |
@@ -61,7 +61,7 @@ Runtime validators in `src/wasm/validators.ts` narrow parsed JSON without `any`.
 | `setOpenPaths` | `{paths, active}` → `{}` | Replaces Go's `openPaths` set in one call (never one call per path): currently visible view paths (`view.containerEl.isShown()`, active first) and the active file (`src/ui/open-paths.ts`). |
 | `getLogs` / `setLogStream` | `{minSeverity}` / `{enabled}` | Hydrates ring buffer on `LogView` open; toggles live `logEntry` pushes. |
 | `listConflicts` | `{}` → `ConflictItem[]` | Lists all flagged `markers`, `versions`, and `missing` files. `mergeable` (set by Go: a text file in a `versions` or `missing` conflict, with a live Drive copy and at least two live versions in all) says whether to offer `merge`. |
-| `getConflictContent` | `{path, source, fileId?}` → `{text?, binary?, mime, size}` | Lazy preview for non-modal `ReconcileView`. |
+| `getConflictContent` | `{path, source, fileId?}` → `{text?, isBinary, mimeType, size}` | Lazy preview for non-modal `ReconcileView`. |
 | `resolveVersionConflict` | `{path, winner, driveFileId?}` → `{}` | `winner` is `local`, `drive`, `merge` (text only; merges the local file with every live Drive copy) or `delete`: keeps the chosen version, merges, or deletes everywhere (see sync-engine-design.md, Manual Resolution). `ReconcileView` offers `merge` when `ConflictItem.mergeable`. On an error the conflict stays listed. A failed `drive` may already have restored the Drive version from the trash; a failed `delete` may have trashed some Drive copies but leaves the local file when a Drive trash fails. |
 | `clearMarkerConflict` | `{path}` → `{}` | Verifies no conflict markers remain and clears `Conflict` flag. |
 
@@ -121,21 +121,18 @@ All three workspace views (**Sync status**, **Sync log**, and **Reconcile confli
 
 ### Initial Sync Modal (`src/ui/initial-sync-modal.ts`)
 - Opens automatically when `GlobalStatusEvent.awaitingInitialSync` transitions to `true` (and on demand via **Sync** / engine indicator click, `SyncStatusView`, or the **Reset sync history and run initial sync** command).
-- Displays qualitative status for both stores (`Empty` / `Populated` for Local immediately; `Scanning...` → `Not created yet` / `Empty` / `Populated` for Drive via `getInitialSyncSummary` polling while open, bounded up to a cap).
+- Displays qualitative status for both stores (`Empty` / `Populated` for Local immediately; `Scanning…` → `Not created yet` / `Empty` / `Populated` for Drive via `getInitialSyncSummary` polling while open, bounded up to a cap).
 - Policy choices: **Merge local and Drive**, **Prefer Drive** (with `Keep local-only files` / `Move local-only files to trash`), and **Prefer local** (with `Keep Drive-only files` / `Move Drive-only files to trash`).
 - **Start sync** is enabled immediately (clicking cancels any ongoing Drive inventory scan and calls `confirmInitialSync`); **Cancel** leaves sync on hold (`awaitingInitialSync: true`).
 
 ### `SyncStatusView` (`src/ui/sync-status-view.ts`)
-- **Layout**: Settings-matched typography (`--font-interface`, `--font-ui-medium`, `--font-ui-small`, `--background-secondary` cards), with
-  each action button placed at the top right of its card: **Pause / Resume / Log in / Choose initial sync** (Engine), **Scan now** (Full scan), **Flush and sync
-  now** (Queues and latency — saves open editors and calls `flushPending({ poll: true })`), and
-  **Reconcile (N)** (Conflicts, when `total > 0`).
+- **Layout**: Settings-matched typography (`--font-interface`, `--font-ui-medium`, `--font-ui-small`, `--background-secondary` cards). Cards appear in order: **Engine**, **Backlog and latency** (no **Flush and sync now** button; flushing lives on the **Sync** indicator and command), **Peer Devices**, **Conflicts**, **Session resolutions**, and **Full scan** (at the bottom). Each action button sits at the top right of its card: **Pause / Resume / Log in / Choose initial sync** (Engine), **Reconcile (N)** (Conflicts, when `total > 0`), and **Scan now** (Full scan).
 - **Initial-sync mass-deletion guard banner**: When `pendingInitialDeletes` is present (`>20` unmatched files awaiting confirmation), displays the count `N` and side (`local` / `Drive`) with **Move N files to trash** and **Keep files instead** (`resolveInitialDeleteGuard`).
 - **Live updates**: Subscribes to `globalStatus` events and polls `bridge.getStatusSnapshot()` every 2 s via `registerInterval` (stops in
   `onClose()`), updating values and progress in place without a **Refresh** button or DOM rebuilds.
-- **Displays**: Full Scan status + progress bar + `files/s`; High & Bulk queue counts + In-flight count; High-pri latency (`EWMA`, `Last`, `Max` tooltip); session resolution counters; conflict counts by kind (`Markers`, `Versions`, `Missing`); plus a decomposed **Presence** card:
-  - **(a) Local judgement**: peer mode (`Alone` / `Peer active` / `View overlap`), effective `changes.list` poll interval (`Off` when `0`) and publish cadence (`quiet` / `max`, or `Paused` / `Off` when `0`), and locally tracked visible views (no redundant local active/inactive line or mismatch alert).
-  - **(b) Presence table (Drive)**: every `vsp_*` entry last observed on the sync root folder (marking `(this device)`, `rootVersion`, server-adjusted age, freshness, and decoded view paths or raw 6-char hashes; absence or expiry on Drive is shown directly without alert styling).
+- **Displays**: Full Scan status + progress bar + `files/s`; High & Bulk queue counts + In-flight count; High-pri latency (`EWMA`, `Last`, `Max` tooltip); session resolution counters; conflict counts by kind (`Markers`, `Versions`, `Missing`); plus a decomposed **Peer Devices** card (table above local judgement):
+  - **(a) Presence table (Drive)**: every `vsp_*` entry last observed on the sync root folder (marking `(this device)`, server-adjusted age, freshness, and decoded view paths or raw 6-char hashes; `rootVersion` is not displayed; absence or expiry on Drive is shown directly without alert styling).
+  - **(b) Local judgement**: `Notification mode: Slow - no peers detected` / `Normal - peer(s) detected` / `Fast - sharing same view(s)`, effective `changes.list` poll interval (`Off` when `0`) and publish cadence (`quiet` / `max`, or `Paused` / `Off` when `0`), and locally tracked visible views (no redundant local active/inactive line or mismatch alert).
 
 ### `LogView` (`src/ui/log-view.ts`)
 - Ported from `../vault-share` log UI + severity filter (`DEBUG` / `INFO` / `WARNING` / `ERROR`), **Clear**, and synced **Pause / Resume**.
@@ -143,15 +140,15 @@ All three workspace views (**Sync status**, **Sync log**, and **Reconcile confli
 
 ### `ReconcileView` & Editor Marker Extension (`src/ui/reconcile-view.ts`, `src/ui/conflict-marker-navigator.ts`)
 - **Primary command (`Reconcile conflicts`)**: Opens/focuses a **non-modal** main-panel tab (`workspace.getLeaf('tab')`) stepping through
-  flagged conflicts (`Conflict 1 of N`, `Previous`, `Next`, `Skip`).
+  flagged conflicts (`Conflict 1 of N`, `Previous`, `Next` when more than one conflict is listed).
 - **Multi-version / missing conflicts**: Lists candidate versions (`Local` vs. `Drive`, `DriveFileID` for duplicates, `ModifiedTime`, `Size`,
   trashed/missing flag), non-modal **Preview** (lazy-fetched via `getConflictContent`), and **Keep local** / **Keep Drive** per candidate (no
   rename control). Below the candidates: **Merge all versions** when `ConflictItem.mergeable`, and **Delete everywhere**. Leaving the item
-  (**Next**, **Skip**, closing the tab) defers it: it stays listed.
+  (**Next** or closing the tab) defers it with no warning needed if conflicts remain unreviewed: it stays listed.
 - **Text marker conflicts**: For `.md` notes, opens in an editor tab and jumps to the first marker via **Find next conflict**. For non-`.md`
   text files (which Obsidian does not open natively in `MarkdownView`), `ReconcileView` renders an inline segment chooser for plain markers.
 - **CM6 extension** (ported from `../vault-share/src/ui/conflict-marker-navigator.ts`): Highlights conflict regions and floats a CM6 panel (top
-  on desktop, bottom on mobile) with per-segment buttons (`base`, `A1`, `A2`, ..., `Next`, `Prev`). Commands: **Reconcile conflicts**,
+  on desktop, bottom on mobile) with per-segment buttons (`base`, `A1`, `A2`, ..., plus Lucide `chevron-up`/`chevron-down` icon buttons with `aria-label="Previous conflict"` / `"Next conflict"` and `×` close). Commands: **Reconcile conflicts**,
   **Find next conflict**, **Find previous conflict**.
 
 ## 6. Declarative Settings Tab (`src/settings.ts`)
