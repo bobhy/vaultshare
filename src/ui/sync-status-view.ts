@@ -33,7 +33,6 @@ interface StatusDomRefs {
 	presenceSummaryEl: HTMLElement;
 	presenceCadenceEl: HTMLElement;
 	presenceVisibleEl: HTMLElement;
-	presenceRootVersionEl: HTMLElement;
 	presenceTableEl: HTMLElement;
 	conflictsCountsEl: HTMLElement;
 	reconcileBtn: ButtonComponent;
@@ -183,7 +182,7 @@ export class SyncStatusView extends ItemView {
 				}
 			});
 
-		// Queues and latency card (Flush and sync now button at top right).
+		// Backlog and latency card.
 		const queueCard = cardsEl.createDiv({ cls: 'vaultshare-card' });
 		const queueHeader = queueCard.createDiv({ cls: 'vaultshare-row' });
 		queueHeader.createSpan({ cls: 'vaultshare-card-heading', text: 'Backlog and latency' });
@@ -197,8 +196,6 @@ export class SyncStatusView extends ItemView {
 		presenceCard.createSpan({ cls: 'vaultshare-card-heading', text: 'Peer Devices' });
 
 		const tableSection = presenceCard.createDiv({ cls: 'vaultshare-presence-section' });
-		const tableHeader = tableSection.createDiv({ cls: 'vaultshare-row' });
-		const presenceRootVersionEl = tableHeader.createSpan({ cls: 'vaultshare-muted' });
 		const presenceTableEl = tableSection.createDiv({ cls: 'vaultshare-presence-table' });
 
 		const localSection = presenceCard.createDiv({ cls: 'vaultshare-presence-section' });
@@ -263,7 +260,6 @@ export class SyncStatusView extends ItemView {
 			presenceSummaryEl,
 			presenceCadenceEl,
 			presenceVisibleEl,
-			presenceRootVersionEl,
 			presenceTableEl,
 			conflictsCountsEl,
 			reconcileBtn,
@@ -331,6 +327,11 @@ export class SyncStatusView extends ItemView {
 
 		// Engine state & primary button.
 		const elLabel = 'Engine';
+		const isWindowIdle =
+			!snap.needsLogin &&
+			!snap.awaitingInitialSync &&
+			!snap.paused &&
+			!snap.presence.localActive;
 		if (snap.needsLogin) {
 			this.engineActionMode = 'login';
 			r.stateBadgeEl.setText(`${elLabel}: Authorization required`);
@@ -343,6 +344,10 @@ export class SyncStatusView extends ItemView {
 			this.engineActionMode = 'resume';
 			r.stateBadgeEl.setText(`${elLabel}: Paused`);
 			r.stateActionBtn.setButtonText('Resume').setCta();
+		} else if (isWindowIdle) {
+			this.engineActionMode = 'pause';
+			r.stateBadgeEl.setText(`${elLabel}: Idle`);
+			r.stateActionBtn.setButtonText('Pause').removeCta();
 		} else {
 			this.engineActionMode = 'pause';
 			r.stateBadgeEl.setText(`${elLabel}: Running`);
@@ -383,12 +388,16 @@ export class SyncStatusView extends ItemView {
 					: `Startup catch-up: ${(cu.lastMs / 1000).toFixed(1)} s (longest ${(cu.maxMs / 1000).toFixed(1)} s)`,
 		);
 
-		// Presence (local judgement + Drive presence table).
+		// Presence (Drive presence table + local judgement).
 		const p = snap.presence;
 
-		//r.presenceRootVersionEl.setText(`Root version: ${p.rootVersion}`);
 		r.presenceTableEl.empty();
-		if (p.entries.length === 0) {
+		if (isWindowIdle) {
+			r.presenceTableEl.createDiv({
+				cls: 'vaultshare-muted',
+				text: 'Not checking for peers while idle.',
+			});
+		} else if (p.entries.length === 0) {
 			r.presenceTableEl.createDiv({
 				cls: 'vaultshare-muted',
 				text: 'None found.',
@@ -416,7 +425,9 @@ export class SyncStatusView extends ItemView {
 			}
 		}
 
-		const peerModeLabel = PEER_MODE_LABELS[p.peerMode] ?? p.peerMode;
+		const peerModeLabel = isWindowIdle
+			? 'Off — window idle'
+			: (PEER_MODE_LABELS[p.peerMode] ?? p.peerMode);
 		r.presenceSummaryEl.setText(`Notification mode: ${peerModeLabel}`);
 		const pollText = p.pollIntervalSec > 0 ? `${p.pollIntervalSec} s` : 'Off';
 		const publishText =

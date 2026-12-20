@@ -131,7 +131,7 @@ All three workspace views (**Sync status**, **Sync log**, and **Reconcile confli
 - **Live updates**: Subscribes to `globalStatus` events and polls `bridge.getStatusSnapshot()` every 2 s via `registerInterval` (stops in
   `onClose()`), updating values and progress in place without a **Refresh** button or DOM rebuilds.
 - **Displays**: Full Scan status + progress bar + `files/s`; High & Bulk queue counts + In-flight count; High-pri latency (`EWMA`, `Last`, `Max` tooltip); session resolution counters; conflict counts by kind (`Markers`, `Versions`, `Missing`); plus a decomposed **Peer Devices** card (table above local judgement):
-  - **(a) Presence table (Drive)**: every `vsp_*` entry last observed on the sync root folder (marking `(this device)`, server-adjusted age, freshness, and decoded view paths or raw 6-char hashes; `rootVersion` is not displayed; absence or expiry on Drive is shown directly without alert styling).
+  - **(a) Presence table (Drive)**: every `vsp_*` entry last observed on the sync root folder (marking `(this device)`, server-adjusted age, freshness, and decoded view paths or raw 6-char hashes; `rootVersion` is not displayed; absence or expiry on Drive is shown directly without alert styling). When `!snap.presence.localActive` and not paused/signed-out/awaiting setup, Engine shows **Engine: Idle** (button remains **Pause**), the table shows `Not checking for peers while idle.`, and the notification line shows `Notification mode: Off — window idle`.
   - **(b) Local judgement**: `Notification mode: Slow - no peers detected` / `Normal - peer(s) detected` / `Fast - sharing same view(s)`, effective `changes.list` poll interval (`Off` when `0`) and publish cadence (`quiet` / `max`, or `Paused` / `Off` when `0`), and locally tracked visible views (no redundant local active/inactive line or mismatch alert).
 
 ### `LogView` (`src/ui/log-view.ts`)
@@ -146,7 +146,7 @@ All three workspace views (**Sync status**, **Sync log**, and **Reconcile confli
   rename control). Below the candidates: **Merge all versions** when `ConflictItem.mergeable`, and **Delete everywhere**. Leaving the item
   (**Next** or closing the tab) defers it with no warning needed if conflicts remain unreviewed: it stays listed.
 - **Text marker conflicts**: For `.md` notes, opens in an editor tab and jumps to the first marker via **Find next conflict**. For non-`.md`
-  text files (which Obsidian does not open natively in `MarkdownView`), `ReconcileView` renders an inline segment chooser for plain markers.
+  text files (which Obsidian does not open natively in `MarkdownView`), `ReconcileView` omits **Open in editor**, shows a warning that the conflict markers must be resolved in an external editor, and keeps **Mark resolved**.
 - **CM6 extension** (ported from `../vault-share/src/ui/conflict-marker-navigator.ts`): Highlights conflict regions and floats a CM6 panel (top
   on desktop, bottom on mobile) with per-segment buttons (`base`, `A1`, `A2`, ..., plus Lucide `chevron-up`/`chevron-down` icon buttons with `aria-label="Previous conflict"` / `"Next conflict"` and `×` close). Commands: **Reconcile conflicts**,
   **Find next conflict**, **Find previous conflict**.

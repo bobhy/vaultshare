@@ -217,7 +217,7 @@ describe('SyncStatusView', () => {
 		expect(rows[2]?.textContent).toContain('2 m ago');
 		expect(rows[2]?.textContent).toContain('No open views');
 
-		// When locally inactive with pollIntervalSec=0 and quietDelaySec=0, show Off / Off and empty state.
+		// When locally inactive with pollIntervalSec=0 and quietDelaySec=0, show Idle UI.
 		snapshot = {
 			...sampleSnapshot,
 			presence: {
@@ -233,19 +233,118 @@ describe('SyncStatusView', () => {
 			},
 		};
 		await vi.advanceTimersByTimeAsync(2000);
-		expect(view.contentEl.textContent).toContain('Notification mode: Slow');
+		expect(view.contentEl.textContent).toContain('Engine: Idle');
+		expect(view.contentEl.textContent).toContain('Notification mode: Off — window idle');
+		expect(view.contentEl.textContent).toContain('Not checking for peers while idle.');
 		expect(view.contentEl.textContent).toContain('Drive poll: Off • Local publish: Off');
 		expect(view.contentEl.textContent).toContain('Visible views: none');
-		expect(view.contentEl.textContent).toContain('None found.');
 
-		// When held (e.g. paused), show Local publish: Paused instead of 0 s quiet / 0 s max.
+		// When held (e.g. paused), show Engine: Paused and Local publish: Paused instead of Idle UI.
 		snapshot = {
 			...snapshot,
 			paused: true,
 		};
 		await vi.advanceTimersByTimeAsync(2000);
+		expect(view.contentEl.textContent).toContain('Engine: Paused');
+		expect(view.contentEl.textContent).toContain('Notification mode: Slow');
 		expect(view.contentEl.textContent).toContain('Drive poll: Off • Local publish: Paused');
+		expect(view.contentEl.textContent).toContain('None found.');
 
 		await view.onClose();
+	});
+
+	it('stops 2s polling on unload and handles globalStatus refresh, card states, and Keep files instead', async () => {
+		const events = new Events();
+		let snapshot: SyncStatusSnapshot = {
+			...sampleSnapshot,
+			fullScan: { active: true, scanned: 5, total: 10, filesPerSec: 2.5 },
+			startupCatchUp: { running: true, lastMs: 0, maxMs: 0 },
+			conflicts: { markers: 1, versions: 2, missing: 1, total: 4 },
+			sessionResolutions: {
+				...sampleSnapshot.sessionResolutions,
+				merged: 3,
+				pushed: 7,
+				manualFlagged: 2,
+			},
+			pendingInitialDeletes: { count: 25, side: 'drive' },
+		};
+		const getStatusSnapshot = vi.fn(() => Promise.resolve(snapshot));
+		const resolveInitialDeleteGuard = vi.fn(() => Promise.resolve());
+		const pauseSync = vi.fn(() => Promise.resolve());
+		const resumeSync = vi.fn(() => Promise.resolve());
+		const startGoogleLogin = vi.fn();
+		const openReconcileView = vi.fn(() => Promise.resolve());
+
+		const plugin = {
+			getBridge: () => ({
+				on: (name: string, cb: (...data: unknown[]) => unknown) => events.on(name, cb),
+				getStatusSnapshot,
+				resolveInitialDeleteGuard,
+			}),
+			startFullScan: vi.fn(() => Promise.resolve()),
+			openInitialSyncModal: vi.fn(),
+			pauseSync,
+			resumeSync,
+			startGoogleLogin,
+			openReconcileView,
+		} as unknown as VaultSharePlugin;
+
+		const view = new SyncStatusView({} as WorkspaceLeaf, plugin);
+		await view.onOpen();
+
+		// Active full scan, startup catch-up, latency tooltip, conflicts, session counters.
+		expect(view.contentEl.textContent).toContain('5 / 10 (2.5 files/s)');
+		expect(view.contentEl.querySelector('progress')?.value).toBe(50);
+		expect(view.contentEl.textContent).toContain('Startup catch-up: running…');
+		expect(view.contentEl.textContent).toContain('Markers: 1 • Versions: 2 • Missing: 1');
+		expect(view.contentEl.textContent).toContain('25 unmatched Google Drive files');
+
+		const latencyEl = [...view.contentEl.querySelectorAll('.vaultshare-muted')].find((el) =>
+			el.textContent?.includes('High-priority latency EWMA:'),
+		);
+		expect(latencyEl?.getAttribute('title')).toBe('Last: 12.0 ms • Max: 25.0 ms');
+
+		const buttons = () => [...view.contentEl.querySelectorAll<HTMLButtonElement>('button')];
+		buttons().find((b) => b.textContent === 'Reconcile (4)')?.click();
+		expect(openReconcileView).toHaveBeenCalledTimes(1);
+
+		buttons().find((b) => b.textContent === 'Keep files instead')?.click();
+		await Promise.resolve();
+		expect(resolveInitialDeleteGuard).toHaveBeenCalledWith(false);
+
+		buttons().find((b) => b.textContent === 'Pause')?.click();
+		await Promise.resolve();
+		expect(pauseSync).toHaveBeenCalledTimes(1);
+
+		// globalStatus event triggers an immediate refresh.
+		const callsBeforeEvent = getStatusSnapshot.mock.calls.length;
+		snapshot = {
+			...sampleSnapshot,
+			paused: true,
+			startupCatchUp: { running: false, lastMs: 0, maxMs: 0 },
+		};
+		events.trigger('globalStatus');
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(getStatusSnapshot.mock.calls.length).toBe(callsBeforeEvent + 1);
+		expect(view.contentEl.textContent).toContain('Startup catch-up: not run yet');
+
+		buttons().find((b) => b.textContent === 'Resume')?.click();
+		await Promise.resolve();
+		expect(resumeSync).toHaveBeenCalledTimes(1);
+
+		// needsLogin state routes button to startGoogleLogin.
+		snapshot = { ...sampleSnapshot, needsLogin: true };
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(view.contentEl.textContent).toContain('Engine: Authorization required');
+		buttons().find((b) => b.textContent === 'Log in')?.click();
+		expect(startGoogleLogin).toHaveBeenCalledTimes(1);
+
+		// Interval stops when the view is unloaded.
+		await view.onClose();
+		view.unload();
+		const callsAfterUnload = getStatusSnapshot.mock.calls.length;
+		await vi.advanceTimersByTimeAsync(6000);
+		expect(getStatusSnapshot.mock.calls.length).toBe(callsAfterUnload);
 	});
 });

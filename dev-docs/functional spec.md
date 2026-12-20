@@ -296,8 +296,8 @@ Primary command **Reconcile conflicts** opens or focuses a dedicated non-modal w
 that steps through all files flagged for manual intervention in the Sync State DB (`Conflict 1 of N`, with `Previous` and `Next`; leaving reconciliation without reviewing all conflicts requires no warning).
 Additional editor commands **Find next conflict** and **Find previous conflict** navigate markers inside an open file.
 
-If the conflict is a merged text file containing conflict markers, VaultShare opens the note in a normal editor tab and uses a
-CodeMirror 6 editor extension to highlight conflict regions and float a panel with per-segment resolution buttons (`base`, `A1`, `A2`, …, plus previous/next chevron icon buttons and close), clearing the conflict flag in the Sync State DB once no conflict markers remain.
+If the conflict is a merged `.md` text file containing conflict markers, VaultShare opens the note in a normal editor tab and uses a
+CodeMirror 6 editor extension to highlight conflict regions and float a panel with per-segment resolution buttons (`base`, `A1`, `A2`, …, plus previous/next chevron icon buttons and close), clearing the conflict flag in the Sync State DB once no conflict markers remain. For non-`.md` text files (which Obsidian does not edit natively), **Reconcile conflicts** shows a warning to resolve the markers in an external editor and keeps **Mark resolved**.
 
 If the conflict involves multiple conflicting versions of the file, the non-modal tab shows:
 - a list of candidate versions with metadata (Local vs. Drive, Drive file ID for duplicates, modified time, size),
@@ -325,7 +325,7 @@ Might have Pause/Resume button.
 
 Shows current state and statistics for all sync operations and includes controls for managing them, updating live while open. Surfaces multi-device presence in the **Peer Devices** card, decomposed with **(a) Presence table from Drive** above **(b) Local judgement**:
 - **(a) Presence table from Drive**: every `vsp_*` entry last observed on the sync root folder (including this device's own Drive entry, which can lag behind or show absent/expired even while the local client is active), with server-adjusted age, freshness, and decoded view paths (or raw hash).
-- **(b) Local judgement**: notification mode (**Slow - no peers detected** / **Normal - peer(s) detected** / **Fast - sharing same view(s)**), current effective `changes.list` poll interval and publish cadence, and locally tracked visible views.
+- **(b) Local judgement**: notification mode (**Slow - no peers detected** / **Normal - peer(s) detected** / **Fast - sharing same view(s)**), current effective `changes.list` poll interval and publish cadence, and locally tracked visible views. When the window is idle on desktop, Engine shows **Idle** and **Peer Devices** shows **Not checking for peers while idle.** and **Notification mode: Off — window idle**.
 
 ### Updating an open file, file locking
 A sync event or Full Scan may need to update a file while the user has it open.  When that happens, the open file view will display an overlay with text "Synchronizing..." that prevents user changes to the file.  
