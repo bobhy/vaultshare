@@ -29,6 +29,32 @@
 	min-height: 28px;
 }
 
+.vaultshare-mobile-pill.has-conflict-banner {
+	max-width: calc(100vw - 24px);
+	border-radius: var(--radius-m, 8px);
+	padding: 6px 8px;
+}
+
+.vaultshare-mobile-pill.has-conflict-banner > .vaultshare-status-btn,
+.vaultshare-mobile-pill.has-conflict-banner > .vaultshare-pending,
+.vaultshare-mobile-pill.has-conflict-banner > .vaultshare-conflict-pill {
+	display: none;
+}
+
+.vaultshare-mobile-pill-banner.is-hidden {
+	display: none;
+}
+
+.vaultshare-mobile-pill-banner .vaultshare-conflict-banner {
+	padding: 0;
+	background: transparent;
+	border-bottom: none;
+}
+
+.vaultshare-mobile-pill-banner .vaultshare-conflict-banner button {
+	min-height: 32px;
+}
+
 .is-phone .vaultshare-mobile-pill {
 	bottom: calc(var(--safe-area-inset-bottom, 0px) + 72px);
 }

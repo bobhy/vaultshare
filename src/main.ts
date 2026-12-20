@@ -73,13 +73,16 @@ export default class VaultSharePlugin extends Plugin {
 		this.wasmBridge = new GoWasmBridge(this.app, (path, fn) =>
 			locker.withLock(path, fn),
 		);
-		this.markerNavigator = new ConflictMarkerNavigator((filePath) => {
-			if (this.wasmBridge) {
-				void this.wasmBridge.clearMarkerConflict(filePath).catch(() => {
-					// File may still contain markers or not yet be saved.
-				});
-			}
-		});
+		this.markerNavigator = new ConflictMarkerNavigator(
+			(filePath) => {
+				if (this.wasmBridge) {
+					void this.wasmBridge.clearMarkerConflict(filePath).catch(() => {
+						// File may still contain markers or not yet be saved.
+					});
+				}
+			},
+			(bannerDom) => this.statusIndicator?.setConflictBanner(bannerDom) ?? false,
+		);
 
 		this.registerEditorExtension([
 			openFileLockExtension,

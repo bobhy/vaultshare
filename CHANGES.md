@@ -13,6 +13,11 @@
 - **Improved test coverage for typscript modules**: Did a thorough review of TS code and tests,
 added a bunch of missing test cases, also cleaned up the design docs where they had gone stale. Enabled code coverage reporting.
 
+### Fixed
+- **Conflict choices obscured on mobile**: When manually reconciling text file conflicts, the choice buttons "base", "A1", "A2"... 
+were sometimes obscured by the keyboard or by other UI elements, making it difficult to actually reconcile the file.  
+Fixed by moving the choice buttons from their own container to the UI pill element that contains the sync and flush icons.
+
 ## [2.3.3] - 2026-12-18
 - **bug fix: sync status showing local client inactive, couldn't be awakened by mouse/kbd activity**: problem was plugin accidentally registered window event listeners on settings (non-main-Obsidian) window, 
 had no active listeners when settings window closed.

@@ -147,8 +147,7 @@ All three workspace views (**Sync status**, **Sync log**, and **Reconcile confli
   (**Next** or closing the tab) defers it with no warning needed if conflicts remain unreviewed: it stays listed.
 - **Text marker conflicts**: For `.md` notes, opens in an editor tab and jumps to the first marker via **Find next conflict**. For non-`.md`
   text files (which Obsidian does not open natively in `MarkdownView`), `ReconcileView` omits **Open in editor**, shows a warning that the conflict markers must be resolved in an external editor, and keeps **Mark resolved**.
-- **CM6 extension** (ported from `../vault-share/src/ui/conflict-marker-navigator.ts`): Highlights conflict regions and floats a CM6 panel (top
-  on desktop, bottom on mobile) with per-segment buttons (`base`, `A1`, `A2`, ..., plus Lucide `chevron-up`/`chevron-down` icon buttons with `aria-label="Previous conflict"` / `"Next conflict"` and `×` close). Commands: **Reconcile conflicts**,
+- **CM6 extension** (ported from `../vault-share/src/ui/conflict-marker-navigator.ts`): Highlights conflict regions and floats a CM6 panel at the top on desktop; on mobile, mounts the same panel controls inside the floating sync pill (`GlobalStatusIndicator.setConflictBanner`) instead of at the bottom of the editor so the pill never covers them. Panel buttons: (`base`, `A1`, `A2`, ..., plus Lucide `chevron-up`/`chevron-down` icon buttons with `aria-label="Previous conflict"` / `"Next conflict"` and `×` close). Commands: **Reconcile conflicts**,
   **Find next conflict**, **Find previous conflict**.
 
 ## 6. Declarative Settings Tab (`src/settings.ts`)

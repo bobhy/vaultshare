@@ -45,6 +45,8 @@ export class GlobalStatusIndicator {
 	private conflictBadgeEl: HTMLElement | null = null;
 	private mobileRibbonEl: HTMLElement | null = null;
 	private mobilePendingRibbonEl: HTMLElement | null = null;
+	private mobilePillEl: HTMLElement | null = null;
+	private mobileBannerSlotEl: HTMLElement | null = null;
 	private pendingEl: HTMLElement | null = null;
 	private currentState: GlobalStatusEvent = { ...INITIAL_GLOBAL_STATUS };
 
@@ -81,8 +83,12 @@ export class GlobalStatusIndicator {
 				plugin.app?.workspace?.containerEl;
 			if (hostEl) {
 				const pill = hostEl.createDiv({ cls: 'vaultshare-status-bar vaultshare-mobile-pill' });
+				this.mobilePillEl = pill;
 				this.mountButtons(pill);
+				this.mobileBannerSlotEl = pill.createDiv({ cls: 'vaultshare-mobile-pill-banner is-hidden' });
 				plugin.register(() => {
+					this.mobilePillEl = null;
+					this.mobileBannerSlotEl = null;
 					pill.remove();
 				});
 			}
@@ -129,6 +135,28 @@ export class GlobalStatusIndicator {
 		this.conflictBadgeEl.addEventListener('click', () => {
 			this.callbacks.onOpenReconcile();
 		});
+	}
+
+	/**
+	 * Shows conflict-region resolution controls inside the mobile floating pill
+	 * (replacing the normal status buttons) when `bannerDom` is non-null, or
+	 * restores the normal pill buttons when `bannerDom` is `null`.
+	 * Returns `true` if the banner was mounted on mobile, `false` on desktop.
+	 */
+	setConflictBanner(bannerDom: HTMLElement | null): boolean {
+		if (!this.mobilePillEl || !this.mobileBannerSlotEl) {
+			return false;
+		}
+		this.mobileBannerSlotEl.empty();
+		if (bannerDom) {
+			this.mobileBannerSlotEl.appendChild(bannerDom);
+			this.mobileBannerSlotEl.removeClass('is-hidden');
+			this.mobilePillEl.addClass('has-conflict-banner');
+			return true;
+		}
+		this.mobileBannerSlotEl.addClass('is-hidden');
+		this.mobilePillEl.removeClass('has-conflict-banner');
+		return true;
 	}
 
 	/** Updates indicator icons, tooltips, and conflict pill visibility from `GlobalStatusEvent`. */

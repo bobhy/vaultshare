@@ -4,8 +4,9 @@
  * @packageDocumentation
  */
 
-import type { Editor } from 'obsidian';
-import { describe, expect, it, vi } from 'vitest';
+import type { Editor, MarkdownView } from 'obsidian';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setPlatformMode } from '../test-helpers';
 import {
 	buildConflictBanner,
 	ConflictMarkerNavigator,
@@ -185,5 +186,60 @@ describe('buildConflictBanner (desktop vs mobile)', () => {
 
 		panel.dom.querySelector<HTMLButtonElement>('button[aria-label="Close"]')?.click();
 		expect(onClose).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe('ConflictMarkerNavigator mobile pill routing', () => {
+	afterEach(() => {
+		setPlatformMode('desktop');
+	});
+
+	it('mounts conflict banner in mobile pill handler instead of CM6 bottom panel and clears on close', () => {
+		setPlatformMode('mobile');
+		const mounted: Array<HTMLElement | null> = [];
+		const onMobileBanner = vi.fn((dom: HTMLElement | null) => {
+			mounted.push(dom);
+			return true;
+		});
+		const lines = [
+			'`<<<<< conflict`',
+			'`===== A1`',
+			'local line',
+			'`===== A2`',
+			'drive line',
+			'`>>>>> conflict`',
+		];
+		const dispatch = vi.fn();
+		const editor = {
+			lineCount: () => lines.length,
+			getLine: (n: number) => lines[n] ?? '',
+			getCursor: () => ({ line: 0, ch: 0 }),
+			setCursor: vi.fn(),
+			scrollIntoView: vi.fn(),
+			replaceRange: vi.fn(),
+			cm: {
+				dispatch,
+				state: {
+					doc: {
+						lines: lines.length,
+						line: (n: number) => ({ from: (n - 1) * 10 }),
+					},
+				},
+			},
+		} as unknown as Editor;
+		const view = { file: { path: 'notes/a.md' } } as unknown as MarkdownView;
+
+		const nav = new ConflictMarkerNavigator(undefined, onMobileBanner);
+		nav.navigateForward(editor, view);
+
+		// Only the highlight dispatch hits CM6; panel goes to the mobile pill.
+		expect(dispatch).toHaveBeenCalledTimes(1);
+		expect(mounted).toHaveLength(1);
+		expect(mounted[0]?.textContent).toContain('Conflict 1 of 1');
+		expect(mounted[0]?.textContent).toContain('A1');
+		expect(mounted[0]?.textContent).toContain('A2');
+
+		mounted[0]?.querySelector<HTMLButtonElement>('button[aria-label="Close"]')?.click();
+		expect(mounted[mounted.length - 1]).toBeNull();
 	});
 });

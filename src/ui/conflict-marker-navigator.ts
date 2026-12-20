@@ -161,11 +161,20 @@ export function parseConflictBlocks(
  */
 export class ConflictMarkerNavigator {
 	private activeEditorView: EditorView | null = null;
+	private mobileBannerActive = false;
 	private readonly onAllResolved?: (filePath: string) => void;
+	private readonly onMobileBanner?: (dom: HTMLElement | null) => boolean;
 
-	/** Creates a navigator with an optional hook invoked when all blocks in a file are resolved. */
-	constructor(onAllResolved?: (filePath: string) => void) {
+	/**
+	 * Creates a navigator with optional hooks invoked when all blocks in a file
+	 * are resolved or to mount/unmount the resolution banner in the mobile pill.
+	 */
+	constructor(
+		onAllResolved?: (filePath: string) => void,
+		onMobileBanner?: (dom: HTMLElement | null) => boolean,
+	) {
 		this.onAllResolved = onAllResolved;
+		this.onMobileBanner = onMobileBanner;
 	}
 
 	/** Jumps to the next conflict block after the cursor (wrapping at EOF). */
@@ -231,34 +240,37 @@ export class ConflictMarkerNavigator {
 		this.activeEditorView = cm;
 
 		const isMobile = Platform.isMobile || Platform.isIosApp;
-		cm.dispatch({
-			effects: setConflictPanel.of(() =>
-				buildConflictBanner(block, index, total, isMobile, {
-					onResolve: (lines) => {
-						this.applyResolution(editor, block, lines);
-						const remaining = parseConflictBlocks(editor.lineCount(), (n) =>
-							editor.getLine(n),
-						);
-						if (remaining.length === 0) {
-							this.dismissBanner();
-							new Notice('All conflicts resolved.');
-							const filePath = view.file?.path;
-							if (filePath && this.onAllResolved) {
-								this.onAllResolved(filePath);
-							}
-						} else {
-							this.navigate(editor, 'forward', view);
-						}
-					},
-					onNavigate: (dir) => {
-						this.navigate(editor, dir, view);
-					},
-					onClose: () => {
+		const bannerFactory = () =>
+			buildConflictBanner(block, index, total, isMobile, {
+				onResolve: (lines) => {
+					this.applyResolution(editor, block, lines);
+					const remaining = parseConflictBlocks(editor.lineCount(), (n) =>
+						editor.getLine(n),
+					);
+					if (remaining.length === 0) {
 						this.dismissBanner();
-					},
-				}),
-			),
-		});
+						new Notice('All conflicts resolved.');
+						const filePath = view.file?.path;
+						if (filePath && this.onAllResolved) {
+							this.onAllResolved(filePath);
+						}
+					} else {
+						this.navigate(editor, 'forward', view);
+					}
+				},
+				onNavigate: (dir) => {
+					this.navigate(editor, dir, view);
+				},
+				onClose: () => {
+					this.dismissBanner();
+				},
+			});
+
+		if (isMobile && this.onMobileBanner?.(bannerFactory().dom)) {
+			this.mobileBannerActive = true;
+			return;
+		}
+		cm.dispatch({ effects: setConflictPanel.of(bannerFactory) });
 	}
 
 	private setHighlight(editor: Editor, block: ConflictBlock): void {
@@ -289,6 +301,10 @@ export class ConflictMarkerNavigator {
 	}
 
 	private dismissBanner(): void {
+		if (this.mobileBannerActive) {
+			this.onMobileBanner?.(null);
+			this.mobileBannerActive = false;
+		}
 		if (this.activeEditorView) {
 			this.activeEditorView.dispatch({
 				effects: [setConflictPanel.of(null), setConflictHighlight.of(null)],

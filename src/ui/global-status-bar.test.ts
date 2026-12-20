@@ -177,4 +177,54 @@ describe('GlobalStatusIndicator', () => {
 		cleanups[0]?.();
 		expect(document.body.querySelector('.vaultshare-mobile-pill')).toBeNull();
 	});
+
+	it('swaps mobile floating pill contents with conflict banner and restores buttons when cleared', () => {
+		setPlatformMode('mobile');
+		vi.stubGlobal('activeDocument', document);
+		const plugin = {
+			app: { workspace: { containerEl: document.createElement('div') } },
+			register: vi.fn(),
+			addStatusBarItem: vi.fn(),
+			addRibbonIcon: () => document.createElement('div'),
+		} as unknown as Plugin;
+		const indicator = new GlobalStatusIndicator(plugin, {
+			onOpenStatus: vi.fn(),
+			onOpenSettings: vi.fn(),
+			onOpenInitialSync: vi.fn(),
+			onOpenReconcile: vi.fn(),
+			onFlush: vi.fn(),
+		});
+
+		const pill = document.body.querySelector('.vaultshare-mobile-pill')!;
+		const bannerSlot = pill.querySelector('.vaultshare-mobile-pill-banner')!;
+		expect(pill.classList.contains('has-conflict-banner')).toBe(false);
+		expect(bannerSlot.classList.contains('is-hidden')).toBe(true);
+
+		const banner = document.createElement('div');
+		banner.textContent = 'Conflict 1 of 2';
+		expect(indicator.setConflictBanner(banner)).toBe(true);
+		expect(pill.classList.contains('has-conflict-banner')).toBe(true);
+		expect(bannerSlot.classList.contains('is-hidden')).toBe(false);
+		expect(bannerSlot.textContent).toBe('Conflict 1 of 2');
+
+		expect(indicator.setConflictBanner(null)).toBe(true);
+		expect(pill.classList.contains('has-conflict-banner')).toBe(false);
+		expect(bannerSlot.classList.contains('is-hidden')).toBe(true);
+		expect(bannerSlot.textContent).toBe('');
+	});
+
+	it('returns false from setConflictBanner on desktop', () => {
+		setPlatformMode('desktop');
+		const statusBar = document.createElement('div');
+		const plugin = { addStatusBarItem: () => statusBar } as unknown as Plugin;
+		const indicator = new GlobalStatusIndicator(plugin, {
+			onOpenStatus: vi.fn(),
+			onOpenSettings: vi.fn(),
+			onOpenInitialSync: vi.fn(),
+			onOpenReconcile: vi.fn(),
+			onFlush: vi.fn(),
+		});
+
+		expect(indicator.setConflictBanner(document.createElement('div'))).toBe(false);
+	});
 });
