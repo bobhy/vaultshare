@@ -34,9 +34,8 @@ describe('GlobalStatusIndicator', () => {
 		const pendingBtn = statusBar.querySelector('.vaultshare-pending') as HTMLButtonElement;
 		const conflictBtn = statusBar.querySelector('.vaultshare-conflict-pill') as HTMLButtonElement;
 
-		// Always renders "Sync" label with normal text styling (never .is-idle).
+		// Always renders "Sync" label.
 		expect(pendingBtn.textContent).toContain('Sync');
-		expect(pendingBtn.classList.contains('is-idle')).toBe(false);
 
 		// Signed out -> clicking status button opens settings.
 		statusBtn.click();

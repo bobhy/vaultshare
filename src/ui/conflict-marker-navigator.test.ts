@@ -5,8 +5,7 @@
  */
 
 import type { Editor } from 'obsidian';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { setPlatformMode } from '../test-helpers';
+import { describe, expect, it, vi } from 'vitest';
 import {
 	buildConflictBanner,
 	ConflictMarkerNavigator,
@@ -145,10 +144,6 @@ describe('ConflictMarkerNavigator & parser', () => {
 });
 
 describe('buildConflictBanner (desktop vs mobile)', () => {
-	afterEach(() => {
-		setPlatformMode('desktop');
-	});
-
 	const sampleBlock = {
 		startLine: 1,
 		endLine: 6,

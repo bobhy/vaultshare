@@ -1,5 +1,5 @@
 /**
- * Unit tests for log severity ordering and single-line log formatting helpers.
+ * Unit tests for `LogView` and its log severity ordering and single-line formatting helpers.
  *
  * @packageDocumentation
  */

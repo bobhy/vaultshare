@@ -8,7 +8,6 @@
 import type { App } from 'obsidian';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GlobalStatusEvent, InitialSyncSummary } from '../settings.generated';
-import { resetRecordedNotices } from '../test-helpers';
 import type { GoWasmBridge } from '../wasm/bridge';
 import { INITIAL_GLOBAL_STATUS } from './global-status-bar';
 import { InitialSyncModal } from './initial-sync-modal';
@@ -23,7 +22,6 @@ async function flushMicrotasks(): Promise<void> {
 describe('InitialSyncModal', () => {
 	beforeEach(() => {
 		vi.useFakeTimers();
-		resetRecordedNotices();
 		document.body.innerHTML = '';
 	});
 

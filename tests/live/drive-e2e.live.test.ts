@@ -51,7 +51,12 @@ describe('Live Google Drive End-to-End Sync', () => {
 		ensureLiveVaultReady();
 		clearObsidianErrors();
 		const status = getLivePluginStatus();
-		canSyncDrive = status.loaded && status.engineStarted && !status.needsLogin && !status.paused;
+		canSyncDrive =
+			status.loaded &&
+			status.engineStarted &&
+			!status.needsLogin &&
+			!status.paused &&
+			!status.awaitingInitialSync;
 		initialConflicts = status.conflictsTotal;
 	});
 

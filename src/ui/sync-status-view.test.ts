@@ -60,7 +60,6 @@ describe('SyncStatusView', () => {
 		let snapshot = { ...sampleSnapshot };
 		const getStatusSnapshot = vi.fn(() => Promise.resolve(snapshot));
 		const startFullScan = vi.fn(() => Promise.resolve());
-		const syncChanges = vi.fn(() => Promise.resolve());
 		const openInitialSyncModal = vi.fn();
 		const resolveInitialDeleteGuard = vi.fn(() => Promise.resolve());
 		const plugin = {
@@ -70,7 +69,6 @@ describe('SyncStatusView', () => {
 				resolveInitialDeleteGuard,
 			}),
 			startFullScan,
-			syncChanges,
 			openInitialSyncModal,
 			pauseSync: vi.fn(() => Promise.resolve()),
 			resumeSync: vi.fn(() => Promise.resolve()),
@@ -88,7 +86,7 @@ describe('SyncStatusView', () => {
 			'Drive poll: 60 s • Local publish: 60 s quiet / 300 s max',
 		);
 		
-		// Verify Scan now is inside Full scan card and Flush and sync now is inside Queues and latency card.
+		// Verify Scan now is inside Full scan card.
 		const cards = [...view.contentEl.querySelectorAll('.vaultshare-card')];
 		const scanCard = cards.find((c) => c.textContent?.includes('Full scan'));
 		const scanBtn = scanCard?.querySelector<HTMLButtonElement>('button');
@@ -109,7 +107,6 @@ describe('SyncStatusView', () => {
 		scanBtn?.click();
 		await Promise.resolve();
 		expect(startFullScan).toHaveBeenCalledTimes(1);
-		expect(syncChanges).toHaveBeenCalledTimes(0);
 
 		// Awaiting initial sync & delete-guard confirmation banner updates.
 		snapshot = {
@@ -146,7 +143,7 @@ describe('SyncStatusView', () => {
 		await view.onClose();
 	});
 
-	it('renders decomposed Presence card and Drive presence table', async () => {
+	it('renders decomposed Peer Devices card and Drive presence table', async () => {
 		let snapshot: SyncStatusSnapshot = {
 			...sampleSnapshot,
 			presence: {

@@ -169,7 +169,7 @@ describe('registerSyncTriggers', () => {
 		expect(save).not.toHaveBeenCalled();
 		expect(calls).toEqual(['triggerEventSync(focus)']);
 
-		// Sustained blur (>= LONG_ABSENCE_MS): flushes after delay without polling or clearing presence;
+		// Sustained blur: flushes after delay without polling or clearing presence;
 		// crossing USER_IDLE_TIMEOUT_MS transitions idle; focus restores active + longAbsence return.
 		calls.length = 0;
 		await fire('blur');
@@ -177,7 +177,7 @@ describe('registerSyncTriggers', () => {
 		expect(save).toHaveBeenCalledTimes(1);
 		expect(calls).toEqual(['flushPending(poll=false)']);
 
-		vi.advanceTimersByTime(LONG_ABSENCE_MS);
+		vi.advanceTimersByTime(USER_IDLE_TIMEOUT_MS);
 		expect(calls).toEqual(['flushPending(poll=false)', 'setUserActive(false)']);
 
 		await fire('focus');
