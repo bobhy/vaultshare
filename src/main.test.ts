@@ -329,3 +329,166 @@ describe('VaultSharePlugin single-instance view focusing', () => {
 	});
 });
 
+describe('VaultSharePlugin engine wiring and state transitions', () => {
+	beforeEach(() => {
+		resetRecordedNotices();
+		document.body.innerHTML = '';
+		vi.stubGlobal('activeDocument', document);
+		vi.stubGlobal('activeWindow', window);
+	});
+
+	afterEach(() => {
+		vi.unstubAllGlobals();
+	});
+
+	it('auto-closes InitialSyncModal when awaitingInitialSync transitions from true to false', () => {
+		const { plugin } = makeWorkspaceTestHarness();
+		Object.assign(plugin, {
+			wasmBridge: {
+				getInitialSyncSummary: vi.fn(() =>
+					Promise.resolve({ localStatus: 'populated', driveStatus: 'populated' }),
+				),
+				confirmInitialSync: vi.fn(),
+				unload: vi.fn(),
+			},
+		});
+
+		const apply = (plugin as unknown as { applyGlobalStatus: (ev: unknown) => void }).applyGlobalStatus.bind(plugin);
+		apply({
+			paused: false,
+			needsLogin: false,
+			awaitingInitialSync: true,
+			conflictsTotal: 0,
+			pendingWork: 0,
+			catchingUp: false,
+		});
+		expect(document.body.querySelectorAll('.vaultshare-initial-sync-modal')).toHaveLength(1);
+
+		apply({
+			paused: false,
+			needsLogin: false,
+			awaitingInitialSync: false,
+			conflictsTotal: 0,
+			pendingWork: 0,
+			catchingUp: false,
+		});
+		expect(document.body.querySelectorAll('.vaultshare-initial-sync-modal')).toHaveLength(0);
+	});
+
+	it('forwards vault create, modify, delete, and rename events to bridge.onVaultEvent', async () => {
+		const vaultHandlers = new Map<string, Array<(...args: unknown[]) => void>>();
+		const onVaultEvent = vi.fn(() => Promise.resolve());
+		const workspace = {
+			getLeavesOfType: vi.fn(() => []),
+			iterateAllLeaves: vi.fn(),
+			getActiveFile: vi.fn(() => null),
+			on: vi.fn(() => ({})),
+		};
+		const vault = {
+			configDir: '.obsidian',
+			getName: () => 'TestVault',
+			adapter: { exists: vi.fn(() => Promise.resolve(false)), read: vi.fn(() => Promise.resolve('[]')) },
+			on: vi.fn((name: string, cb: (...args: unknown[]) => void) => {
+				const list = vaultHandlers.get(name) ?? [];
+				list.push(cb);
+				vaultHandlers.set(name, list);
+				return {};
+			}),
+		};
+		const app = { workspace, vault } as unknown as App;
+		const plugin = new VaultSharePlugin(app, { id: 'vaultshare', version: '2.3.3' } as PluginManifest);
+		Object.assign(plugin, {
+			wasmBridge: { onVaultEvent, setOpenPaths: vi.fn(() => Promise.resolve()) },
+			registerEvent: vi.fn(),
+		});
+
+		(plugin as unknown as { registerVaultWatchers: () => void }).registerVaultWatchers();
+		const file = makeTFile('notes/new.md');
+		vaultHandlers.get('create')?.forEach((cb) => cb(file));
+		vaultHandlers.get('modify')?.forEach((cb) => cb(file));
+		vaultHandlers.get('delete')?.forEach((cb) => cb(file));
+		vaultHandlers.get('rename')?.forEach((cb) => cb(file, 'notes/old.md'));
+		await Promise.resolve();
+
+		expect(onVaultEvent).toHaveBeenCalledTimes(4);
+		expect(onVaultEvent).toHaveBeenNthCalledWith(1, expect.objectContaining({ kind: 'create', path: 'notes/new.md' }));
+		expect(onVaultEvent).toHaveBeenNthCalledWith(2, expect.objectContaining({ kind: 'modify', path: 'notes/new.md' }));
+		expect(onVaultEvent).toHaveBeenNthCalledWith(3, expect.objectContaining({ kind: 'delete', path: 'notes/new.md' }));
+		expect(onVaultEvent).toHaveBeenNthCalledWith(
+			4,
+			expect.objectContaining({ kind: 'rename', path: 'notes/new.md', oldPath: 'notes/old.md' }),
+		);
+	});
+
+	it('wires saveSettings to updateSettings and logoutFromGoogle to bridge.logout', async () => {
+		const { plugin } = makeWorkspaceTestHarness();
+		const updateSettings = vi.fn(() =>
+			Promise.resolve({
+				paused: false,
+				needsLogin: false,
+				awaitingInitialSync: false,
+				conflictsTotal: 0,
+				pendingWork: 0,
+				catchingUp: false,
+			}),
+		);
+		const logout = vi.fn(() =>
+			Promise.resolve({
+				paused: false,
+				needsLogin: true,
+				awaitingInitialSync: false,
+				conflictsTotal: 0,
+				pendingWork: 0,
+				catchingUp: false,
+			}),
+		);
+		const saveData = vi.fn(() => Promise.resolve());
+		Object.assign(plugin, {
+			saveData,
+			wasmBridge: { updateSettings, logout },
+		});
+
+		await plugin.saveSettings();
+		expect(saveData).toHaveBeenCalledTimes(1);
+		expect(updateSettings).toHaveBeenCalledTimes(1);
+
+		await plugin.logoutFromGoogle();
+		expect(logout).toHaveBeenCalledTimes(1);
+	});
+
+	it('registers all 10 plugin commands', async () => {
+		const { plugin } = makeWorkspaceTestHarness();
+		const commands: string[] = [];
+		Object.assign(plugin, {
+			loadData: () => Promise.resolve({}),
+			registerView: vi.fn(),
+			addCommand: vi.fn((cmd: { id: string }) => commands.push(cmd.id)),
+			addSettingTab: vi.fn(),
+			registerEditorExtension: vi.fn(),
+			addStatusBarItem: vi.fn(() => document.createElement('div')),
+			addRibbonIcon: vi.fn(() => document.createElement('div')),
+			registerObsidianProtocolHandler: vi.fn(),
+			registerEvent: vi.fn(),
+			registerDomEvent: vi.fn(),
+			register: vi.fn(),
+		});
+
+		await plugin.onload();
+		expect(commands).toHaveLength(10);
+		expect(commands).toEqual(
+			expect.arrayContaining([
+				'open-sync-status',
+				'open-sync-log',
+				'reconcile-conflicts',
+				'find-next-conflict',
+				'find-previous-conflict',
+				'run-full-scan',
+				'pause-sync',
+				'resume-sync',
+				'flush-pending-sync',
+				'reset-sync-history',
+			]),
+		);
+	});
+});
+

@@ -174,4 +174,76 @@ describe('InitialSyncModal', () => {
 		expect(onClosed).toHaveBeenCalledTimes(1);
 		expect(getInitialSyncSummary).toHaveBeenCalledTimes(1);
 	});
+
+	it('cancels scanning poll when Start sync is clicked immediately and supports merge/preferLocal', async () => {
+		const getInitialSyncSummary = vi.fn(() =>
+			Promise.resolve({ localStatus: 'populated', driveStatus: 'scanning' } satisfies InitialSyncSummary),
+		);
+		const confirmInitialSync = vi.fn(() =>
+			Promise.resolve({ ...INITIAL_GLOBAL_STATUS, awaitingInitialSync: false }),
+		);
+		const bridge = {
+			getInitialSyncSummary,
+			confirmInitialSync,
+		} as unknown as GoWasmBridge;
+
+		const modal = new InitialSyncModal({} as App, bridge, { onConfirmed: vi.fn() });
+		modal.open();
+		await flushMicrotasks();
+
+		const startBtn = Array.from(modal.contentEl.querySelectorAll('button')).find(
+			(b) => b.textContent === 'Start sync',
+		);
+		startBtn!.click();
+		await flushMicrotasks();
+		expect(confirmInitialSync).toHaveBeenCalledWith({ policy: 'merge', deleteUnmatched: false });
+
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(getInitialSyncSummary).toHaveBeenCalledTimes(1);
+
+		// preferLocal with deleteUnmatched=true.
+		const modal2 = new InitialSyncModal({} as App, bridge, { onConfirmed: vi.fn() });
+		modal2.open();
+		await flushMicrotasks();
+		const preferLocalRadio = modal2.contentEl.querySelector<HTMLInputElement>(
+			'input[name="vaultshare-initial-policy"][value="preferLocal"]',
+		);
+		preferLocalRadio!.checked = true;
+		preferLocalRadio!.dispatchEvent(new Event('change'));
+		const localTrashRadios = modal2.contentEl.querySelectorAll<HTMLInputElement>(
+			'input[name="preferLocalDelete"]',
+		);
+		localTrashRadios[1]!.checked = true;
+		localTrashRadios[1]!.dispatchEvent(new Event('change'));
+		Array.from(modal2.contentEl.querySelectorAll('button'))
+			.find((b) => b.textContent === 'Start sync')!
+			.click();
+		await flushMicrotasks();
+		expect(confirmInitialSync).toHaveBeenLastCalledWith({ policy: 'preferLocal', deleteUnmatched: true });
+	});
+
+	it('re-enables Start sync and shows persistent Notice when confirmInitialSync rejects', async () => {
+		const { getRecordedNotices, resetRecordedNotices } = await import('../test-helpers');
+		resetRecordedNotices();
+		const bridge = {
+			getInitialSyncSummary: vi.fn(() =>
+				Promise.resolve({ localStatus: 'populated', driveStatus: 'populated' } satisfies InitialSyncSummary),
+			),
+			confirmInitialSync: vi.fn(() => Promise.reject(new Error('network down'))),
+		} as unknown as GoWasmBridge;
+
+		const modal = new InitialSyncModal({} as App, bridge, { onConfirmed: vi.fn() });
+		modal.open();
+		await flushMicrotasks();
+
+		const startBtn = Array.from(modal.contentEl.querySelectorAll('button')).find(
+			(b) => b.textContent === 'Start sync',
+		)!;
+		startBtn.click();
+		await flushMicrotasks();
+
+		expect(startBtn.disabled).toBe(false);
+		expect(getRecordedNotices().some((n) => n.message.includes('network down') && n.duration === 0)).toBe(true);
+		modal.close();
+	});
 });

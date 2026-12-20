@@ -301,4 +301,224 @@ describe('GoWasmBridge', () => {
 		await expect(bridge.pause()).rejects.toThrow(/DecompressionStream API is unavailable/);
 		expect(instantiateSpy).not.toHaveBeenCalled();
 	});
+
+	it('updates the lock handler via setOpenFileLockHandler', async () => {
+		invokeMock.mockResolvedValue(JSON.stringify({}));
+		const first = vi.fn((_p: string, fn: () => Promise<void>) => fn());
+		const second = vi.fn((_p: string, fn: () => Promise<void>) => fn());
+		const bridge = new GoWasmBridge({} as App, first);
+		bridge.setOpenFileLockHandler(second);
+		await bridge.startFullScan();
+		await fakeWindow.__vaultshareHost?.withOpenFileLock('note.md', () => Promise.resolve());
+		expect(first).not.toHaveBeenCalled();
+		expect(second).toHaveBeenCalledTimes(1);
+	});
+
+	it('treats an unexpected clean go.run() resolve as a stop and notifies', async () => {
+		const statusPayload = {
+			paused: false,
+			needsLogin: true,
+			awaitingInitialSync: false,
+			conflictsTotal: 0,
+			pendingWork: 0,
+			catchingUp: false,
+		};
+		invokeMock.mockResolvedValue(JSON.stringify(statusPayload));
+		const bridge = new GoWasmBridge({} as App);
+		expect(await bridge.pause()).toEqual(statusPayload);
+
+		resolveRun();
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(getRecordedNotices()).toEqual([
+			{
+				message: 'VaultShare sync engine stopped unexpectedly. Reload the plugin to restart.',
+				duration: 0,
+			},
+		]);
+		expect(fakeWindow.__vaultshareHost).toBeUndefined();
+	});
+
+	const needsLoginStatus = {
+		paused: false,
+		needsLogin: true,
+		awaitingInitialSync: false,
+		conflictsTotal: 0,
+		pendingWork: 0,
+		catchingUp: false,
+	};
+	const sampleSettings = {
+		syncRootFolder: 'Vault',
+		maxPendingRequests: 4,
+		syncResolution: ['merge', 'newest', 'manual'],
+		openLockTimeoutSec: 5,
+		quitFlushTimeoutSec: 5,
+		fullScanIntervalMin: 1440,
+		logMinSeverity: 'INFO' as const,
+		logHorizon: 500,
+	};
+	const sampleSnapshot = {
+		paused: false,
+		needsLogin: false,
+		awaitingInitialSync: false,
+		fullScan: { active: false, scanned: 0, total: 0, filesPerSec: 0 },
+		queued: { high: 0, bulk: 0 },
+		inFlight: 0,
+		highPriLatencyMs: { ewma: 0, last: 0, max: 0 },
+		startupCatchUp: { running: false, lastMs: 0, maxMs: 0 },
+		sessionResolutions: {
+			merged: 0,
+			keptNewer: 0,
+			keptOlder: 0,
+			keptLocal: 0,
+			keptDrive: 0,
+			pushed: 0,
+			pulled: 0,
+			trashed: 0,
+			renamed: 0,
+			manualFlagged: 0,
+		},
+		conflicts: { markers: 0, versions: 0, missing: 0, total: 0 },
+		presence: {
+			localActive: true,
+			peerMode: 'alone',
+			pollIntervalSec: 60,
+			quietDelaySec: 60,
+			streamCapSec: 300,
+			visiblePaths: [],
+			rootVersion: 1,
+			selfPresentOnDrive: false,
+			entries: [],
+		},
+	};
+
+	it.each([
+		{
+			name: 'start',
+			response: needsLoginStatus,
+			call: (b: GoWasmBridge) => b.start(sampleSettings, { pluginVersion: '2.3.3', prevQuitLogs: [] }),
+			method: 'start',
+			payload: { ...sampleSettings, pluginVersion: '2.3.3', prevQuitLogs: [] },
+			want: needsLoginStatus,
+		},
+		{
+			name: 'updateSettings',
+			response: needsLoginStatus,
+			call: (b: GoWasmBridge) => b.updateSettings(sampleSettings),
+			method: 'updateSettings',
+			payload: sampleSettings,
+			want: needsLoginStatus,
+		},
+		{
+			name: 'setRefreshToken',
+			response: needsLoginStatus,
+			call: (b: GoWasmBridge) => b.setRefreshToken('tok-123'),
+			method: 'setRefreshToken',
+			payload: { token: 'tok-123' },
+			want: needsLoginStatus,
+		},
+		{
+			name: 'logout',
+			response: needsLoginStatus,
+			call: (b: GoWasmBridge) => b.logout(),
+			method: 'logout',
+			payload: {},
+			want: needsLoginStatus,
+		},
+		{
+			name: 'clearAllState',
+			response: { ...needsLoginStatus, awaitingInitialSync: true },
+			call: (b: GoWasmBridge) => b.clearAllState(),
+			method: 'clearAllState',
+			payload: {},
+			want: { ...needsLoginStatus, awaitingInitialSync: true },
+		},
+		{
+			name: 'onVaultEvent',
+			response: {},
+			call: (b: GoWasmBridge) => b.onVaultEvent({ kind: 'modify', path: 'a.md', isFolder: false, mtimeMs: 1, size: 2 }),
+			method: 'onVaultEvent',
+			payload: { kind: 'modify', path: 'a.md', isFolder: false, mtimeMs: 1, size: 2 },
+			want: undefined,
+		},
+		{
+			name: 'startFullScan',
+			response: {},
+			call: (b: GoWasmBridge) => b.startFullScan(),
+			method: 'startFullScan',
+			payload: {},
+			want: undefined,
+		},
+		{
+			name: 'getStatusSnapshot',
+			response: sampleSnapshot,
+			call: (b: GoWasmBridge) => b.getStatusSnapshot(),
+			method: 'getStatusSnapshot',
+			payload: {},
+			want: sampleSnapshot,
+		},
+		{
+			name: 'setOpenPaths',
+			response: {},
+			call: (b: GoWasmBridge) => b.setOpenPaths(['a.md', 'b.md'], 'a.md'),
+			method: 'setOpenPaths',
+			payload: { paths: ['a.md', 'b.md'], active: 'a.md' },
+			want: undefined,
+		},
+		{
+			name: 'getLogs',
+			response: [{ timestampMs: 1, severity: 'INFO', message: 'hi' }],
+			call: (b: GoWasmBridge) => b.getLogs('INFO'),
+			method: 'getLogs',
+			payload: { minSeverity: 'INFO' },
+			want: [{ timestampMs: 1, severity: 'INFO', message: 'hi' }],
+		},
+		{
+			name: 'setLogStream',
+			response: {},
+			call: (b: GoWasmBridge) => b.setLogStream(true),
+			method: 'setLogStream',
+			payload: { enabled: true },
+			want: undefined,
+		},
+		{
+			name: 'listConflicts',
+			response: [],
+			call: (b: GoWasmBridge) => b.listConflicts(),
+			method: 'listConflicts',
+			payload: {},
+			want: [],
+		},
+		{
+			name: 'getConflictContent',
+			response: { text: 'body', isBinary: false, mimeType: 'text/markdown', size: 4 },
+			call: (b: GoWasmBridge) => b.getConflictContent({ path: 'a.md', source: 'local' }),
+			method: 'getConflictContent',
+			payload: { path: 'a.md', source: 'local' },
+			want: { text: 'body', isBinary: false, mimeType: 'text/markdown', size: 4 },
+		},
+		{
+			name: 'resolveVersionConflict',
+			response: {},
+			call: (b: GoWasmBridge) => b.resolveVersionConflict({ path: 'a.md', winner: 'local' }),
+			method: 'resolveVersionConflict',
+			payload: { path: 'a.md', winner: 'local' },
+			want: undefined,
+		},
+		{
+			name: 'clearMarkerConflict',
+			response: {},
+			call: (b: GoWasmBridge) => b.clearMarkerConflict('a.md'),
+			method: 'clearMarkerConflict',
+			payload: { path: 'a.md' },
+			want: undefined,
+		},
+	])('marshals RPC $name', async ({ response, call, method, payload, want }) => {
+		invokeMock.mockResolvedValueOnce(JSON.stringify(response));
+		const bridge = new GoWasmBridge({} as App);
+		const result = await call(bridge);
+		expect(invokeMock).toHaveBeenCalledWith(method, JSON.stringify(payload));
+		expect(result).toEqual(want);
+	});
 });

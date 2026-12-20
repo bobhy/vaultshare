@@ -36,7 +36,7 @@ export const INITIAL_GLOBAL_STATUS: Readonly<GlobalStatusEvent> = {
 };
 
 /**
- * Renders the two-part VaultShare global status indicator on desktop and mirrors
+ * Renders the three-part VaultShare global status indicator on desktop and mirrors
  * status + conflict notifications on mobile where the status bar is hidden.
  */
 export class GlobalStatusIndicator {

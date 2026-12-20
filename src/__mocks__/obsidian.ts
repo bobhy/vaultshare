@@ -134,6 +134,8 @@ export class Events {
 
 /** Minimal `Component` lifecycle base class. */
 export class Component {
+	private readonly intervals: number[] = [];
+
 	/** Registers a cleanup callback. */
 	register(_cb: () => unknown): void {
 		// no-op in unit tests
@@ -151,7 +153,15 @@ export class Component {
 
 	/** Registers an interval handle for cleanup. */
 	registerInterval(id: number): number {
+		this.intervals.push(id);
 		return id;
+	}
+
+	/** Clears all intervals registered via `registerInterval`. */
+	unload(): void {
+		for (const id of this.intervals.splice(0)) {
+			clearInterval(id);
+		}
 	}
 }
 

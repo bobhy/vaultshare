@@ -133,6 +133,84 @@ describe('OpenFileLocker', () => {
 		expect(shownOverlays(second)).toBe(0);
 	});
 
+	it('locks and shows Synchronizing... overlay before view.save() and fn(), leaving unrelated leaves untouched', async () => {
+		const order: string[] = [];
+		const overlayClasses: string[] = [];
+		const overlayTexts: string[] = [];
+		const dispatch = vi.fn(() => {
+			order.push('lock-dispatch');
+		});
+		const save = vi.fn(() => {
+			order.push('save');
+			return Promise.resolve();
+		});
+		const overlayEl = (opts?: { cls?: string }): HTMLElement => {
+			if (opts?.cls) {
+				overlayClasses.push(opts.cls);
+			}
+			const el = {
+				createDiv: (childOpts?: { cls?: string; text?: string }) => {
+					if (childOpts?.cls) {
+						overlayClasses.push(childOpts.cls);
+					}
+					if (childOpts?.text) {
+						overlayTexts.push(childOpts.text);
+					}
+					return el;
+				},
+				createSpan: (childOpts?: { cls?: string; text?: string }) => {
+					if (childOpts?.cls) {
+						overlayClasses.push(childOpts.cls);
+					}
+					if (childOpts?.text) {
+						overlayTexts.push(childOpts.text);
+					}
+					return el;
+				},
+				remove: vi.fn(),
+			};
+			return el as unknown as HTMLElement;
+		};
+		const makePane = (path: string, paneSave: () => Promise<void>, paneDispatch: () => void) =>
+			makeTextFileView({
+				path,
+				save: paneSave,
+				extra: {
+					containerEl: { createDiv: overlayEl, ownerDocument: { body: {}, activeElement: null }, contains: () => false },
+					editor: { cm: { dispatch: paneDispatch, focus: vi.fn() } },
+				},
+			});
+		const splitSave = vi.fn(() => {
+			order.push('split-save');
+			return Promise.resolve();
+		});
+		const splitDispatch = vi.fn(() => {
+			order.push('split-dispatch');
+		});
+		const unrelatedSave = vi.fn(() => Promise.resolve());
+		const unrelatedDispatch = vi.fn();
+		const target = makePane('a.md', save, dispatch);
+		const split = makePane('a.md', splitSave, splitDispatch);
+		const other = makePane('b.md', unrelatedSave, unrelatedDispatch);
+
+		const locker = new OpenFileLocker(
+			makeWorkspaceApp({ getViews: () => [target, split, other], getActiveView: () => null }),
+		);
+		await locker.withLock('a.md', () => {
+			order.push('fn');
+			return Promise.resolve();
+		});
+
+		expect(overlayTexts).toContain('Synchronizing...');
+		expect(overlayClasses.some((c) => c.includes('spinner'))).toBe(true);
+		expect(order.indexOf('lock-dispatch')).toBeLessThan(order.indexOf('save'));
+		expect(order.indexOf('split-dispatch')).toBeLessThan(order.indexOf('split-save'));
+		expect(order.indexOf('save')).toBeLessThan(order.indexOf('fn'));
+		expect(order.indexOf('split-save')).toBeLessThan(order.indexOf('fn'));
+		expect(unrelatedSave).not.toHaveBeenCalled();
+		expect(unrelatedDispatch).not.toHaveBeenCalled();
+	});
+
 	it('runs a nested holder only after the first flush finishes', async () => {
 		let finishFlush: () => void = () => undefined;
 		const flush = new Promise<void>((resolve) => {

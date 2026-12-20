@@ -148,6 +148,7 @@ describe('buildConflictBanner (desktop vs mobile)', () => {
 		startLine: 1,
 		endLine: 6,
 		segments: [
+			{ label: 'base', lines: ['orig'] },
 			{ label: 'A1', lines: ['local'] },
 			{ label: 'A2', lines: ['drive'] },
 		],
@@ -169,8 +170,14 @@ describe('buildConflictBanner (desktop vs mobile)', () => {
 		expect(panel.dom.textContent).toContain('Conflict 1 of 2');
 
 		const buttons = Array.from(panel.dom.querySelectorAll('button'));
+		buttons.find((b) => b.textContent === 'base')?.click();
+		expect(onResolve).toHaveBeenCalledWith(['orig']);
 		buttons.find((b) => b.textContent === 'A2')?.click();
 		expect(onResolve).toHaveBeenCalledWith(['drive']);
+
+		const prevBtn = panel.dom.querySelector('button[aria-label="Previous conflict"]');
+		prevBtn?.dispatchEvent(new Event('click', { cancelable: true }));
+		expect(onNavigate).toHaveBeenCalledWith('backward');
 
 		const nextBtn = panel.dom.querySelector('button[aria-label="Next conflict"]');
 		nextBtn?.dispatchEvent(new Event('touchend', { cancelable: true }));

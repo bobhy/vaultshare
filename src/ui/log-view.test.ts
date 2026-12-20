@@ -89,4 +89,88 @@ describe('LogView', () => {
 		await view.onClose();
 		expect(setLogStream).toHaveBeenCalledWith(false);
 	});
+
+	it('supports severity dropdown change, Clear, and synced Pause/Resume buttons', async () => {
+		const events = new Events();
+		const pauseSync = vi.fn(() => Promise.resolve());
+		const resumeSync = vi.fn(() => Promise.resolve());
+		const getLogs = vi.fn(() =>
+			Promise.resolve([
+				{ timestampMs: 1, severity: 'DEBUG', message: 'debug line' },
+				{ timestampMs: 2, severity: 'INFO', message: 'info line' },
+			]),
+		);
+		let paused = false;
+		const plugin = {
+			isEngineStarted: () => true,
+			getCurrentStatus: () => ({ paused, needsLogin: false, conflictsTotal: 0, pendingWork: 0, catchingUp: false }),
+			pauseSync,
+			resumeSync,
+			getBridge: () => ({
+				on: (name: string, cb: (...data: unknown[]) => unknown) => events.on(name, cb),
+				getStatusSnapshot: () => Promise.resolve({ paused }),
+				getLogs,
+				setLogStream: vi.fn(() => Promise.resolve()),
+			}),
+		} as unknown as VaultSharePlugin;
+
+		const view = new LogView({} as WorkspaceLeaf, plugin);
+		await view.onOpen();
+
+		// Switching severity dropdown to DEBUG reveals debug entries.
+		const select = view.contentEl.querySelector('select');
+		expect(select).not.toBeNull();
+		select!.value = 'DEBUG';
+		select!.dispatchEvent(new Event('change'));
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(getLogs).toHaveBeenLastCalledWith('DEBUG');
+		expect(view.contentEl.textContent).toContain('debug line');
+
+		// Pause button calls pauseSync; updating status switches it to Resume.
+		const buttons = () => [...view.contentEl.querySelectorAll<HTMLButtonElement>('button')];
+		buttons().find((b) => b.textContent === 'Pause')?.click();
+		await Promise.resolve();
+		expect(pauseSync).toHaveBeenCalledTimes(1);
+
+		paused = true;
+		events.trigger('globalStatus', { paused: true, needsLogin: false, conflictsTotal: 0, pendingWork: 0, catchingUp: false });
+		buttons().find((b) => b.textContent === 'Resume')?.click();
+		await Promise.resolve();
+		expect(resumeSync).toHaveBeenCalledTimes(1);
+
+		// Clear empties displayed log entries.
+		buttons().find((b) => b.textContent === 'Clear')?.click();
+		expect(view.contentEl.textContent).not.toContain('debug line');
+		expect(view.contentEl.textContent).not.toContain('info line');
+
+		await view.onClose();
+	});
+
+	it('renders error and pre-start states cleanly', async () => {
+		const preStartPlugin = {
+			isEngineStarted: () => false,
+			getCurrentStatus: () => ({ paused: false, needsLogin: false, conflictsTotal: 0, pendingWork: 0, catchingUp: false }),
+			getBridge: () => null,
+		} as unknown as VaultSharePlugin;
+		const preStartView = new LogView({} as WorkspaceLeaf, preStartPlugin);
+		await preStartView.onOpen();
+		expect(preStartView.contentEl.textContent).toContain('Engine not started yet.');
+		await preStartView.onClose();
+
+		const errPlugin = {
+			isEngineStarted: () => true,
+			getCurrentStatus: () => ({ paused: false, needsLogin: false, conflictsTotal: 0, pendingWork: 0, catchingUp: false }),
+			getBridge: () => ({
+				on: () => ({}),
+				getStatusSnapshot: () => Promise.resolve({ paused: false }),
+				getLogs: () => Promise.reject(new Error('log read failed')),
+				setLogStream: vi.fn(() => Promise.resolve()),
+			}),
+		} as unknown as VaultSharePlugin;
+		const errView = new LogView({} as WorkspaceLeaf, errPlugin);
+		await errView.onOpen();
+		expect(errView.contentEl.textContent).toContain('log read failed');
+		await errView.onClose();
+	});
 });

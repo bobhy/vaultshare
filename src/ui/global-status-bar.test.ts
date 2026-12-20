@@ -66,7 +66,12 @@ describe('GlobalStatusIndicator', () => {
 		expect(pendingBtn.textContent).toContain('Sync');
 		expect(pendingBtn.textContent).toContain('1');
 		expect(conflictBtn.classList.contains('is-hidden')).toBe(false);
+		expect(conflictBtn.textContent).toContain('⚠');
 		expect(conflictBtn.textContent).toContain('2');
+
+		// Paused state shows paused aria-label/tooltip on engine status button.
+		indicator.update({ ...INITIAL_GLOBAL_STATUS, needsLogin: false, paused: true, conflictsTotal: 0 });
+		expect(statusBtn.getAttribute('aria-label')?.toLowerCase()).toContain('paused');
 	});
 
 	it('renders mobile floating pill and ribbon icons (no status bar), updates badges, and cleans up on unload', () => {
@@ -119,15 +124,25 @@ describe('GlobalStatusIndicator', () => {
 		expect(pill?.querySelector('.vaultshare-conflict-pill')?.textContent).toContain('3');
 		(pill?.querySelector('.vaultshare-conflict-pill') as HTMLButtonElement | null)?.click();
 		expect(callbacks.onOpenReconcile).toHaveBeenCalledTimes(1);
+		(pill?.querySelector('.vaultshare-status-btn') as HTMLButtonElement | null)?.click();
+		expect(callbacks.onOpenStatus).toHaveBeenCalledTimes(1);
+		(pill?.querySelector('.vaultshare-pending') as HTMLButtonElement | null)?.click();
+		expect(callbacks.onFlush).toHaveBeenCalledTimes(2);
 
 		ribbonCallbacks[1]?.();
 		expect(callbacks.onOpenReconcile).toHaveBeenCalledTimes(2);
+
+		// Awaiting initial sync on mobile routes ribbon clicks to onOpenInitialSync.
+		indicator.update({ ...INITIAL_GLOBAL_STATUS, needsLogin: false, awaitingInitialSync: true, conflictsTotal: 0 });
+		ribbonCallbacks[0]?.();
+		ribbonCallbacks[1]?.();
+		expect(callbacks.onOpenInitialSync).toHaveBeenCalledTimes(2);
 
 		indicator.update({ ...INITIAL_GLOBAL_STATUS, needsLogin: false, conflictsTotal: 0, pendingWork: 0 });
 		expect(ribbonEls[1]?.getAttribute('data-icon')).not.toBe('alert-triangle');
 		expect(pill?.querySelector('.vaultshare-conflict-pill')?.classList.contains('is-hidden')).toBe(true);
 		ribbonCallbacks[1]?.();
-		expect(callbacks.onOpenStatus).toHaveBeenCalledTimes(1);
+		expect(callbacks.onOpenStatus).toHaveBeenCalledTimes(2);
 
 		// Unload cleanup removes the floating mobile pill.
 		expect(cleanups).toHaveLength(1);
