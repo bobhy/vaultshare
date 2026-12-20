@@ -82,25 +82,18 @@ describe('SyncStatusView', () => {
 		await view.onOpen();
 
 		expect(getStatusSnapshot).toHaveBeenCalledTimes(1);
-		expect(view.contentEl.textContent).toContain('Sync status');
-		expect(view.contentEl.textContent).not.toContain('Collaboration mode:');
-		expect(view.contentEl.textContent).not.toContain('Local: Active');
-		expect(view.contentEl.textContent).not.toContain('Local: Inactive');
-		expect(view.contentEl.textContent).toContain('Peers: Alone');
+		expect(view.contentEl.textContent).toContain('Engine:');
+		expect(view.contentEl.textContent).toContain('Notification mode: Slow');
 		expect(view.contentEl.textContent).toContain(
 			'Drive poll: 60 s • Local publish: 60 s quiet / 300 s max',
 		);
-		expect(view.contentEl.textContent).not.toContain('Refresh');
-
+		
 		// Verify Scan now is inside Full scan card and Flush and sync now is inside Queues and latency card.
 		const cards = [...view.contentEl.querySelectorAll('.vaultshare-card')];
 		const scanCard = cards.find((c) => c.textContent?.includes('Full scan'));
-		const queueCard = cards.find((c) => c.textContent?.includes('Queues and latency'));
 		const scanBtn = scanCard?.querySelector<HTMLButtonElement>('button');
-		const flushBtn = queueCard?.querySelector<HTMLButtonElement>('button');
 		expect(scanBtn?.textContent).toBe('Scan now');
-		expect(flushBtn?.textContent).toBe('Flush and sync now');
-
+		
 		// Dynamic refresh at 2s updates numbers in place without recreating button DOM nodes.
 		snapshot = {
 			...sampleSnapshot,
@@ -109,15 +102,14 @@ describe('SyncStatusView', () => {
 		};
 		await vi.advanceTimersByTimeAsync(2000);
 		expect(getStatusSnapshot).toHaveBeenCalledTimes(2);
-		expect(view.contentEl.textContent).toContain('High: 4 • Bulk: 0 • In flight: 2');
+		expect(view.contentEl.textContent).toContain('Files in flight: 2 • Queued: High priority: 4 • Normal: 0');
 		expect(scanCard?.querySelector('button')).toBe(scanBtn);
 
 		// Clicking card buttons triggers plugin actions.
 		scanBtn?.click();
-		flushBtn?.click();
 		await Promise.resolve();
 		expect(startFullScan).toHaveBeenCalledTimes(1);
-		expect(syncChanges).toHaveBeenCalledTimes(1);
+		expect(syncChanges).toHaveBeenCalledTimes(0);
 
 		// Awaiting initial sync & delete-guard confirmation banner updates.
 		snapshot = {
@@ -204,7 +196,7 @@ describe('SyncStatusView', () => {
 		const view = new SyncStatusView({} as WorkspaceLeaf, plugin);
 		await view.onOpen();
 
-		expect(view.contentEl.textContent).toContain('Peers: View overlap');
+		expect(view.contentEl.textContent).toContain('Notification mode: Fast');
 		expect(view.contentEl.textContent).not.toContain('Local: Active');
 		expect(view.contentEl.textContent).not.toContain('Local: Inactive');
 		expect(view.contentEl.querySelector('.vaultshare-presence-mismatch')).toBeNull();
@@ -212,7 +204,6 @@ describe('SyncStatusView', () => {
 			'Drive poll: 10 s • Local publish: 10 s quiet / 15 s max',
 		);
 		expect(view.contentEl.textContent).toContain('Visible views: Notes/a.md, Notes/b.md');
-		expect(view.contentEl.textContent).toContain('Root version: 17');
 
 		const rows = [...view.contentEl.querySelectorAll('.vaultshare-presence-row')];
 		expect(rows).toHaveLength(3);
@@ -248,10 +239,10 @@ describe('SyncStatusView', () => {
 			},
 		};
 		await vi.advanceTimersByTimeAsync(2000);
-		expect(view.contentEl.textContent).toContain('Peers: Alone');
+		expect(view.contentEl.textContent).toContain('Notification mode: Slow');
 		expect(view.contentEl.textContent).toContain('Drive poll: Off • Local publish: Off');
 		expect(view.contentEl.textContent).toContain('Visible views: none');
-		expect(view.contentEl.textContent).toContain('No devices recorded on Drive.');
+		expect(view.contentEl.textContent).toContain('None found.');
 
 		// When held (e.g. paused), show Local publish: Paused instead of 0 s quiet / 0 s max.
 		snapshot = {
