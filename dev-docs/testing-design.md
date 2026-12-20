@@ -8,6 +8,7 @@ Compact reference for VaultShare's Go and TypeScript test suites (`go/**/*_test.
   - Go: `go test -race -count=1 ./go/...` (always race-clean; no `-race` flakes).
   - Go coverage (optional): `npm run test:go:cov` (writes `build/coverage-go.out` and `build/coverage-go.html`, prints per-function summary).
   - TypeScript: `npm test` (`vitest run`), plus `npm run build` (`tsc -noEmit`) and `npm run lint` (`eslint .`).
+  - TypeScript coverage (optional): `npm run test:cov` (writes `build/coverage-ts/` HTML report and prints summary via `@vitest/coverage-v8`).
 - **Subtests & parameterization**:
   - Go: group related scenarios under a topic `Test*` function using `t.Run(...)` or table-driven `cases := []struct{ name string; ... }`. Avoid bare `{ ... }` blocks or historical grab-bag files (`phase*_test.go`, `review*_test.go`).
   - TypeScript: use `describe(...)` + `it.each([...])('$name', ...)` for multi-case behaviors.

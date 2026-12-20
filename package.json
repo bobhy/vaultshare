@@ -12,6 +12,7 @@
 		"version": "node version-bump.mjs && git add manifest.json versions.json CHANGES.md",
 		"lint": "eslint .",
 		"test": "vitest run",
+		"test:cov": "vitest run --coverage",
 		"test:live": "vitest run --config vitest.live.config.ts",
 		"test:go": "go test ./go/...",
 		"test:go:cov": "mkdir -p build && go test -race -count=1 -coverprofile=build/coverage-go.out ./go/... && go tool cover -func=build/coverage-go.out && go tool cover -html=build/coverage-go.out -o build/coverage-go.html"
@@ -23,6 +24,7 @@
 		"@codemirror/view": "^6.36.7",
 		"@eslint/js": "^10.0.1",
 		"@types/node": "^26.6.6",
+		"@vitest/coverage-v8": "^5.1.2",
 		"esbuild": "^0.28.2",
 		"eslint": "^10.14.0",
 		"eslint-plugin-obsidianmd": "^0.5.1",

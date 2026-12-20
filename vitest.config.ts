@@ -37,5 +37,18 @@ export default defineConfig({
 		environment: 'happy-dom',
 		setupFiles: ['src/test-setup.ts'],
 		include: ['src/**/*.test.ts'],
+		coverage: {
+			provider: 'v8',
+			reportsDirectory: 'build/coverage-ts',
+			reporter: ['text', 'html'],
+			include: ['src/**/*.ts'],
+			exclude: [
+				'src/**/*.test.ts',
+				'src/__mocks__/**',
+				'src/test-helpers.ts',
+				'src/test-setup.ts',
+				'src/*.generated.ts',
+			],
+		},
 	},
 });
