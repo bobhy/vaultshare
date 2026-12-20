@@ -1,5 +1,5 @@
 # Changelog
-## [unreleased]
+## [2.3.4] - 2026-12-20
 ### Changed
 - **View Status Page**: "simplifications"
   - Move Full Sync to bottom of page
