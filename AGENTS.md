@@ -15,7 +15,7 @@ in the design docs below.
 | :--- | :--- |
 | User-facing behavior and scenarios | `dev-docs/functional spec.md` |
 | Compact, agent-oriented subsystem specs | `dev-docs/*-design.md`; each names its scope and source directories in its first lines |
-| Open work and deferred items | `dev-docs/backlog.md` |
+| Open work and deferred items | `dev-docs/backlog.md` (active until first public release; retired once deferred items move to GitHub Issues) |
 | In-flight multi-step work | `dev-docs/*-plan.md` (temporary; move to `archived/` once active items are done or moved to `dev-docs/backlog.md`) |
 | Retired plans, reviews, and reference files | `archived/` |
 | Human-readable design detail | Package godoc under `go/` (`doc.go` / `// Package ...`) and module TSDoc in `src/` |
@@ -105,6 +105,27 @@ standalone copy. See `.agents/README.md` for how to add skills and rules.
 - The GitHub release tag must equal `manifest.json`'s `version` exactly (no `v` prefix). Attach
   `manifest.json`, `main.js` and `styles.css`.
 - Pushing the tag triggers `.github/workflows/release.yml` to create a **draft** GitHub release; publish it on GitHub or with `gh release edit <version> --draft=false`.
+
+## Release, issues, and design standards
+
+- **GitHub Issues (post-release):** Code changes do **not** require a GitHub Issue until after the
+  first public release. Once released, track user-facing bugs and feature requests in GitHub Issues
+  and retire `dev-docs/backlog.md`. Always draft and get user confirmation before running
+  `gh issue create` or `gh issue comment`, and sanitize OAuth tokens, absolute paths, Drive file
+  IDs, and private note contents from public drafts.
+- **Canonical-design comparisons:** When discussing user-visible behavior changes, sync/merge
+  invariants, latency/backoff trade-offs, visible settings, or bug-report triage, include a brief
+  (2–5 line) comparison against well-known reference designs (e.g., Git, Syncthing, Dropbox,
+  Obsidian Sync, rclone, VS Code/Obsidian core): how the reference handles it, where VaultShare
+  matches or diverges, and why. Verify compatibility claims empirically before stating them; do
+  not overclaim exact compatibility (e.g., write "`zdiff3`-style", not "exact Git `zdiff3`").
+  Record accepted divergences briefly in the relevant `dev-docs/*-design.md`.
+- **SemVer & versioned schemas:** Use semantic versioning as the contract for allowed change
+  scope. Treat IndexedDB (`idbSchemaVersion`), `data.json` settings, Drive `appProperties` stamps
+  (`vsw`/`vsb`/`vst`/`vstb`/`vsp_*`), and conflict marker syntax as versioned contracts:
+  schema changes must either migrate existing state losslessly or preserve backward compatibility.
+- **Changelog:** Whenever a change alters user-visible behavior, add a concise entry under
+  `## [unreleased]` in `CHANGES.md` in the same change.
 
 ## References
 

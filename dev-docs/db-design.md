@@ -212,3 +212,14 @@ Run a shared behavioral test suite against `MemoryStore` + `Cache` covering:
   `AuthoredBy` is true only for a stamp naming the given client (false for `nil` and for another client); `clientId` is unchanged by
   `ResetSyncScope`; `Write` / `Trash` on `DriveVersionState` round-trip.
 - Meta persistence round-trip, `ResetSyncScope` (`SessionMeta{State: "pending", ForcePrompt: false}`), and `ClearAll` (`SessionMeta{State: "pending", ForcePrompt: true}`) for all 7 keys (`syncRoot`, `changeToken`, `engineState`, `clientId`, `session`, `driveAccount`, `retryPaths`).
+
+## 7. Persistent & Interchange Schema Inventory
+
+Baseline versions for the four persistent/interchange contracts (see `AGENTS.md` — **SemVer & versioned schemas**):
+
+| Surface | Source | Current Version / Keys | Upgrade Behavior Today |
+| :--- | :--- | :--- | :--- |
+| IndexedDB | `go/cmd/plugin/idb_store.go` | `idbSchemaVersion = 2` (`files`, `folders`, `meta`; indexes `byDriveFileId`, `byPath`) | Destructive drop-and-recreate on bump (release blocker `B3.7`) |
+| Settings (`data.json`) | `go/settings/settings.go`, `src/settings.ts` | No `schemaVersion` field yet *(adding `schemaVersion: 1` in Phase 2; may evolve pre-release without bumping)* | Missing keys get TS defaults; numeric values clamped |
+| Drive `appProperties` | `go/gdrive/stamp.go`, `go/syncengine/presence.go` | `vsw`, `vsb`, `vst`, `vstb`, `vsp_<8-char-client>` | Unknown keys ignored on read |
+| Conflict markers | `go/merge/nway.go` | Backtick-fenced (`.md`) / plain (other text), no version tag | Strict parser (`ParseConflictFile`) rejects unknown markers |
