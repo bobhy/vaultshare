@@ -1,4 +1,9 @@
 # Changelog
+## [unreleased]
+### Fixed
+- **Identical lines in both alternatives of text diff**: Previously, would only factor out lines shared by *base* and all alternatives. 
+Now, we factor lines out of the base that all alternatives agree have changed the same way.  This is similar to "zdiff3" merge in `git merge`, and tends to make the conflict alternatives as small as possible.
+
 ## [2.3.4] - 2026-12-20
 ### Changed
 - **View Status Page**: "simplifications"

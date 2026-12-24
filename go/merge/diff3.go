@@ -368,8 +368,9 @@ func patienceAnchors(a, b []int32) []matchPair {
 }
 
 // Diff3Merge performs a 3-way line merge of a (local) and b (remote) against o (base).
-// Minimizes conflict hunk by hoisting leading and trailing lines shared by all three sides
-// into adjacent OK regions.
+// Minimizes conflict hunks with zdiff3-style boundary trimming: leading and trailing
+// lines shared by both alternatives are hoisted into adjacent OK regions (and trimmed
+// from base when base matches them).
 func Diff3Merge(a, o, b []string) []MergeRegion {
 	hunksA := DiffIndices(o, a)
 	hunksB := DiffIndices(o, b)
@@ -472,13 +473,13 @@ func Diff3Merge(a, o, b []string) []MergeRegion {
 		case slices.Equal(aSlice, bSlice):
 			emitOK(aSlice)
 		default:
-			pre, suf, trimmed := trimCommonConflictBounds([][]string{oSlice, aSlice, bSlice})
+			pre, suf, trimmedBase, trimmedAlts := trimConflictAlternatives(oSlice, [][]string{aSlice, bSlice})
 			emitOK(pre)
 			regions = append(regions, MergeRegion{
 				Conflict: &ConflictHunk{
-					O: slices.Clone(trimmed[0]),
-					A: slices.Clone(trimmed[1]),
-					B: slices.Clone(trimmed[2]),
+					O: slices.Clone(trimmedBase),
+					A: slices.Clone(trimmedAlts[0]),
+					B: slices.Clone(trimmedAlts[1]),
 				},
 			})
 			emitOK(suf)
@@ -504,6 +505,22 @@ func hunksOverlap(spanStart, spanEnd, hStart, hEnd int) bool {
 		return spanStart <= hStart && hStart < spanEnd
 	}
 	return hStart < spanEnd && spanStart < hEnd
+}
+
+// trimConflictAlternatives hoists the longest prefix and suffix shared by every
+// slice in alts (zdiff3 style). If base starts with the hoisted prefix or ends
+// with the hoisted suffix, those matching lines are trimmed from base too so
+// base does not duplicate the hoisted text. Returned slices alias base and alts.
+func trimConflictAlternatives(base []string, alts [][]string) (prefix, suffix, trimmedBase []string, trimmedAlts [][]string) {
+	prefix, suffix, trimmedAlts = trimCommonConflictBounds(alts)
+	trimmedBase = base
+	if len(prefix) > 0 && len(trimmedBase) >= len(prefix) && slices.Equal(trimmedBase[:len(prefix)], prefix) {
+		trimmedBase = trimmedBase[len(prefix):]
+	}
+	if len(suffix) > 0 && len(trimmedBase) >= len(suffix) && slices.Equal(trimmedBase[len(trimmedBase)-len(suffix):], suffix) {
+		trimmedBase = trimmedBase[:len(trimmedBase)-len(suffix)]
+	}
+	return prefix, suffix, trimmedBase, trimmedAlts
 }
 
 // trimCommonConflictBounds finds the longest prefix and suffix shared by every

@@ -537,9 +537,8 @@ func mint(base, local, remote string, style MarkerStyle) ReconcileResult {
 // mintMulti simultaneously merges N >= 2 clean line slices against baseLines.
 // When emptyBase is true (2-way mode without an external base revision), conflict
 // regions emit an empty base segment and retain all distinct version slices.
-// Leading and trailing lines shared across all conflict segments (including base
-// when !emptyBase, or across all alternatives when emptyBase) are hoisted into
-// adjacent stable runs.
+// Leading and trailing lines shared across all alternatives are hoisted into
+// adjacent stable runs (zdiff3 style), and trimmed from base when base matches them.
 func mintMulti(baseLines []string, versions [][]string, emptyBase bool, style MarkerStyle) ReconcileResult {
 	k := len(versions)
 	hunks := make([][]DiffBlock, k)
@@ -650,13 +649,7 @@ func mintMulti(baseLines []string, versions [][]string, emptyBase bool, style Ma
 			if emptyBase {
 				pre, suf, alts = trimCommonConflictBounds(alts)
 			} else {
-				all := make([][]string, 0, len(alts)+1)
-				all = append(all, oSlice)
-				all = append(all, alts...)
-				var trimmed [][]string
-				pre, suf, trimmed = trimCommonConflictBounds(all)
-				oSlice = trimmed[0]
-				alts = trimmed[1:]
+				pre, suf, oSlice, alts = trimConflictAlternatives(oSlice, alts)
 			}
 			if len(pre) > 0 {
 				stable = append(stable, slices.Clone(pre)...)

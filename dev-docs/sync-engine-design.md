@@ -118,6 +118,11 @@ type EventSink interface {
   (`<<<<< conflict`, `===== base`, `>>>>> conflict`) for other text files.
 - Keep whole-line diff3 conflict regions and add iterative N-way folding across `N >= 2` versions (local + 1..K Drive duplicates) against the
   fetched `LastSyncedRevisionID` base (or 2-way N-way fallback when pruned/unseeded).
+- **Conflict minimization (`zdiff3`-style boundary trimming)**: leading and trailing lines shared by all alternatives (`A1..Ak`) are hoisted
+  outside the conflict region regardless of `base` (and trimmed from `base` when `base` matches them). This differs from classic `diff3` and
+  is inspired by Git's `zdiff3` (not full Git `zdiff3` compatibility, since VaultShare uses LCS/Patience/Hirschberg and N-way canonical
+  markers). When hoisting changes what `base` reconstructs to, `localizeClean` / `foldInto` fall back to re-expanding and re-merging from
+  the original `cleanBase`.
 - Line endings: **the engine relies on Obsidian for LF and doesn't normalize** (decided 2026-12-02, replacing the earlier "LF
   everywhere" option). Obsidian's editor (CodeMirror 6) keeps notes LF on all platforms and converts a CRLF note when it is opened or
   saved (community reports and plugins, 2026-12-02; no official Obsidian documentation), so CR line breaks come only from other apps

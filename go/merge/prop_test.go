@@ -85,6 +85,28 @@ func TestPropMerge(t *testing.T) {
 		}
 	}
 
+	hasSharedAltBounds := func(res ReconcileResult) bool {
+		if res.Kind != "folded" {
+			return false
+		}
+		parsed, ok := ParseConflictFileWith(res.Content, style)
+		if !ok {
+			return false
+		}
+		for _, reg := range regionsOf(parsed) {
+			var alts [][]string
+			for _, seg := range reg.Segments {
+				if seg.Label != BaseLabel {
+					alts = append(alts, seg.Lines)
+				}
+			}
+			if pre, suf, _ := trimCommonConflictBounds(alts); len(pre) > 0 || len(suf) > 0 {
+				return true
+			}
+		}
+		return false
+	}
+
 	for range propIterations {
 		base := randText(r, 2+r.IntN(8))
 		local := mutate(r, base, "L")
@@ -99,6 +121,9 @@ func TestPropMerge(t *testing.T) {
 
 		res := ReconcileVersions(base, true, []string{local, remote}, style)
 		addedLinesKept("3way-added-line-lost", res, base, local, remote)
+		if hasSharedAltBounds(res) {
+			note("3way-shared-alt-bounds", base, local, remote)
+		}
 		if res.Kind != "keepBoth" {
 			if again := ReconcileVersions(base, true, []string{res.Content, res.Content}, style); again.Content != res.Content {
 				note("self-merge-not-idempotent", base, local, remote)
@@ -116,6 +141,9 @@ func TestPropMerge(t *testing.T) {
 		}
 
 		res2 := ReconcileVersions("", false, []string{local, remote}, style)
+		if hasSharedAltBounds(res2) {
+			note("2way-shared-alt-bounds", "", local, remote)
+		}
 		if res2.Kind != "keepBoth" {
 			out2 := lineSet(res2.Content)
 			for _, v := range []string{local, remote} {
@@ -130,6 +158,9 @@ func TestPropMerge(t *testing.T) {
 		third := mutate(r, base, "T")
 		res3 := ReconcileVersions(base, true, []string{local, remote, third}, style)
 		addedLinesKept("nway3-added-line-lost", res3, base, local, remote, third)
+		if hasSharedAltBounds(res3) {
+			note("nway3-shared-alt-bounds", base, local, remote)
+		}
 	}
 
 	for k, n := range fails {

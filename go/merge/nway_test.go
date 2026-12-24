@@ -656,16 +656,30 @@ func TestConflictRegionSharedBoundaryLines(t *testing.T) {
 			name:   "alternatives share first and last lines while base differs",
 			inputs: []string{"orig", "same-first\nv1-mid\nsame-last", "same-first\nv2-mid\nsame-last"},
 			want: []wantSeg{
-				{region: [][]string{{"orig"}, {"same-first", "v1-mid", "same-last"}, {"same-first", "v2-mid", "same-last"}}},
+				{stable: []string{"same-first"}},
+				{region: [][]string{{"orig"}, {"v1-mid"}, {"v2-mid"}}},
+				{stable: []string{"same-last"}},
 			},
 		},
 		{
 			name:   "alternatives share first and last lines on empty base insertion",
 			inputs: []string{"top\nbottom", "top\nsame-first\nv1-mid\nsame-last\nbottom", "top\nsame-first\nv2-mid\nsame-last\nbottom"},
 			want: []wantSeg{
-				{stable: []string{"top"}},
-				{region: [][]string{nil, {"same-first", "v1-mid", "same-last"}, {"same-first", "v2-mid", "same-last"}}},
-				{stable: []string{"bottom"}},
+				{stable: []string{"top", "same-first"}},
+				{region: [][]string{nil, {"v1-mid"}, {"v2-mid"}}},
+				{stable: []string{"same-last", "bottom"}},
+			},
+		},
+		{
+			name: "alternatives share leading lines on empty base append (one alt is a prefix of the other)",
+			inputs: []string{
+				"- [ ] lightning to usb3?",
+				"- [ ] lightning to usb3?\n- [ ] ryobi sweeper?\n- [ ] ryobi flash?\n- [ ] #print3d cable run / stand",
+				"- [ ] lightning to usb3?\n- [ ] ryobi sweeper?\n- [ ] ryobi flash?",
+			},
+			want: []wantSeg{
+				{stable: []string{"- [ ] lightning to usb3?", "- [ ] ryobi sweeper?", "- [ ] ryobi flash?"}},
+				{region: [][]string{nil, {"- [ ] #print3d cable run / stand"}, nil}},
 			},
 		},
 		{
