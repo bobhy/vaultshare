@@ -23,8 +23,8 @@ Once every item is complete or moved to a GitHub Issue, move this file to `archi
 Triage every item in [backlog.md](backlog.md) into **fix before release**, **defer to GitHub Issue**, or **close/drop**.
 
 ### 2A. Data safety & schema migrations
-- [ ] **B3.7 (`IR-L4`) Real IndexedDB schema migrations** (`go/cmd/plugin/idb_store.go`, `dev-docs/db-design.md`)
-  - Replace destructive store-dropping upgrade callback with lossless versioned migration steps so user upgrades never wipe sync history.
+- [x] **B3.7 (`IR-L4`) Real IndexedDB schema migrations** (`go/syncstate/schema.go`, `go/cmd/plugin/idb_store.go`, `dev-docs/db-design.md`)
+  - Replaced destructive store-dropping upgrade callback with non-destructive sequential per-version migration steps (`syncstate.RunSchemaMigrations`, preserving existing stores/rows; no pre-release `meta["fullScan"]` shim). Note in `db-design.md`: extend `bobhy/go-indexeddb` with `event.target.transaction` if a future version changes a `keyPath`.
 - [x] **Add `schemaVersion: 1` to `data.json` settings** (`go/settings/settings.go`, `src/settings.ts`)
   - Caveat: settings schema may still change after adding `schemaVersion: 1` and before the first public release without bumping the version.
 - [x] **A1: Simplify Synchronization timer settings** (`go/settings/settings.go`, `go/syncengine/presence.go`, `go/syncengine/coordinator.go`, `src/settings.ts`)

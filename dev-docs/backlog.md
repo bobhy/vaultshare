@@ -9,9 +9,6 @@ Single living list of open bugs, deferred improvements, and documentation tasks.
 - [ ] **B3.6 (`IR-M6`) Further shrink `main.js` (optional `net/http` removal spike):** *(Note: gzipped Wasm bundling via `plugin.wasm.gz` + `DecompressionStream('gzip')` shipped, cutting `main.js` from 19,311,034 bytes to 5,008,788 bytes / 4.8 MiB, a 74% reduction.)*
   - Separate spike: measure how much dropping `net/http` (`crypto/tls`, `crypto/x509`, HTTP/2) saves if `gdrive` speaks `HTTPRequest` / `DoFunc` directly, then decide whether to do it.
 
-- [ ] **B3.7 (`IR-L4`) Real IndexedDB schema migrations (`go/cmd/plugin/idb_store.go`):**
-  - Replace the destructive `openDBOnce` upgrade callback (which drops every store on a schema bump) with lossless per-version upgrade steps before 1.0, sharing row-copy code for versioned migrations. Update `dev-docs/db-design.md`.
-
 ---
 
 ## 2. TypeScript UI, Settings, Lifecycle & OAuth

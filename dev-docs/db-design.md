@@ -11,7 +11,7 @@ Human-readable design docs live in Go `doc.go`/package godoc under `go/syncstate
   `github.com/bobhy/go-indexeddb` (`replace github.com/hack-pad/go-indexeddb => github.com/bobhy/go-indexeddb` in `go.mod`).
 - **Boundary serialization**: Marshal/unmarshal one JSON blob per record (`JSON.parse` / `JSON.stringify`), never unpack fields via `syscall/js`.
 - **DB naming & isolation**: `vaultshare-<vaultId>` where `vaultId` is a random 128-bit hex ID generated once per vault and stored in Obsidian's vault-scoped `app.saveLocalStorage('vaultshare:vaultId')` (distinct from v1 `vault-share-<name>`, immune to vault renames and slug collisions; refresh token uses `vaultshare-<vaultId>-refresh-token`).
-- **Schema versioning**: `DB_VERSION = 2`. Pre-1.0 upgrades cold-start (drop all object stores and recreate). On upgrade from v1 to v2, all stores recreate cleanly, sending upgrading users through the initial sync session check (auto-merging silently when local or Drive is empty, or prompting when both are populated). This is lossless because no base content blobs are stored locally; Full Scan rebuilds state.
+- **Schema versioning**: `syncstate.IDBSchemaVersion = 2`. `openDBOnce` invokes `syncstate.RunSchemaMigrations` (`go/syncstate/schema.go`) to run sequential, non-destructive per-version steps (`v1`, `v2`, ...) that only create missing stores/indexes and never drop existing object stores or rows. On upgrade from a pre-release `v1` DB, existing stores remain intact and `Cache.LoadAll` defaults a missing `meta["session"]` to `SessionStatePending` (no pre-release `meta["fullScan"]` translation shim). If a future migration must change an existing store's `keyPath` or copy rows atomically inside `onupgradeneeded`, `github.com/bobhy/go-indexeddb` will need to expose `event.target.transaction` first.
 
 ## 2. Write-Through Cache & Secondary Indexes
 
@@ -163,7 +163,7 @@ type FolderRecord struct {
    not know. On the next resolve the head's MD5 equals the local file's, so the task re-baselines without transfer and copies the
    head's write stamp into `LastSynced.Write`. Because that stamp names this client, the baseline counts as authored here again
    (`TestCrashAfterUploadRebaselines`).
-4. **Schema (`DB_VERSION = 2`)**: `DB_VERSION` bumped from `1` to `2` to replace `meta["fullScan"]` (`Initialized`, `LastStartedAtMs`) with unified `meta["session"]` (`SessionMeta`). No legacy `Initialized` or `State == ""` fallback shims are kept; a record without `LastSynced.Write` still reads as `Write == nil` (external unstamped write: no lost-write check until the baseline next advances).
+4. **Schema (`syncstate.IDBSchemaVersion = 2`)**: `IDBSchemaVersion` bumped from `1` to `2` to replace `meta["fullScan"]` (`Initialized`, `LastStartedAtMs`) with unified `meta["session"]` (`SessionMeta`). Upgrades preserve existing stores and rows via `syncstate.RunSchemaMigrations`; because public users start on `v2`, no legacy `meta["fullScan"]` / `Initialized` translation shim is kept (`Cache.LoadAll` defaults a missing `meta["session"]` to `SessionStatePending`). A record without `LastSynced.Write` still reads as `Write == nil` (external unstamped write: no lost-write check until the baseline next advances).
    - If `clientId` is ever replaced, older baselines stop matching it and so stop counting as authored here, with no cleanup step.
 5. **Initial Sync & Periodic Full Scan**:
    - **`session.State == "pending"`**: No `StartupLocalDiff` or sync work runs until the new-session check auto-confirms (`"merge"` if `!ForcePrompt` and local or Drive is empty) or the user picks a policy in the Initial Sync modal. If both sides are empty under auto-merge, `State` transitions straight to `"done"` (with `LastCompletedAtMs = now`) and Full Scan is skipped.
@@ -212,6 +212,7 @@ Run a shared behavioral test suite against `MemoryStore` + `Cache` covering:
   `AuthoredBy` is true only for a stamp naming the given client (false for `nil` and for another client); `clientId` is unchanged by
   `ResetSyncScope`; `Write` / `Trash` on `DriveVersionState` round-trip.
 - Meta persistence round-trip, `ResetSyncScope` (`SessionMeta{State: "pending", ForcePrompt: false}`), and `ClearAll` (`SessionMeta{State: "pending", ForcePrompt: true}`) for all 7 keys (`syncRoot`, `changeToken`, `engineState`, `clientId`, `session`, `driveAccount`, `retryPaths`).
+- `schema_test.go`: `RunSchemaMigrations` covering fresh install (`0 → 2`), non-destructive upgrade (`1 → 2`) preserving existing stores and rows (including partial `v1` DBs missing one store), no-op (`2 → 2`), downgrade/unsupported-version rejection, step ordering, and error propagation.
 
 ## 7. Persistent & Interchange Schema Inventory
 
@@ -219,7 +220,7 @@ Baseline versions for the four persistent/interchange contracts (see `AGENTS.md`
 
 | Surface | Source | Current Version / Keys | Upgrade Behavior Today |
 | :--- | :--- | :--- | :--- |
-| IndexedDB | `go/cmd/plugin/idb_store.go` | `idbSchemaVersion = 2` (`files`, `folders`, `meta`; indexes `byDriveFileId`, `byPath`) | Destructive drop-and-recreate on bump (release blocker `B3.7`) |
+| IndexedDB | `go/syncstate/schema.go`, `go/cmd/plugin/idb_store.go` | `IDBSchemaVersion = 2` (`files`, `folders`, `meta`; indexes `byDriveFileId`, `byPath`) | Non-destructive sequential per-version migrations (`syncstate.RunSchemaMigrations`); preserves existing stores/rows on upgrade |
 | Settings (`data.json`) | `go/settings/settings.go`, `src/settings.ts` | `schemaVersion = 1` *(may evolve pre-release without bumping)* | Missing keys get TS defaults; numeric values clamped |
 | Drive `appProperties` | `go/gdrive/stamp.go`, `go/syncengine/presence.go` | `vsw`, `vsb`, `vst`, `vstb`, `vsp_<8-char-client>` | Unknown keys ignored on read |
 | Conflict markers | `go/merge/nway.go` | Backtick-fenced (`.md`) / plain (other text), no version tag | Strict parser (`ParseConflictFile`) rejects unknown markers |

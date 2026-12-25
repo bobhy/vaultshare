@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"syscall/js"
@@ -17,13 +18,43 @@ import (
 )
 
 const (
-	idbSchemaVersion = 2
-	storeFiles       = "files"
-	storeFolders     = "folders"
-	storeMeta        = "meta"
-	indexDriveFileID = "byDriveFileId"
-	indexFolderPath  = "byPath"
+	idbSchemaVersion = syncstate.IDBSchemaVersion
+	storeFiles       = syncstate.StoreFiles
+	storeFolders     = syncstate.StoreFolders
+	storeMeta        = syncstate.StoreMeta
 )
+
+// idbSchemaAdapter adapts *idb.Database to syncstate.SchemaTarget using only
+// synchronous schema methods permitted inside an onupgradeneeded callback.
+type idbSchemaAdapter struct {
+	db *idb.Database
+}
+
+func (a idbSchemaAdapter) HasObjectStore(name string) (bool, error) {
+	names, err := a.db.ObjectStoreNames()
+	if err != nil {
+		return false, err
+	}
+	return slices.Contains(names, name), nil
+}
+
+func (a idbSchemaAdapter) CreateObjectStore(name, keyPath string, indexes ...syncstate.IndexSpec) error {
+	os, err := a.db.CreateObjectStore(name, idb.ObjectStoreOptions{
+		KeyPath: js.ValueOf(keyPath),
+	})
+	if err != nil {
+		return err
+	}
+	for _, idx := range indexes {
+		if _, err := os.CreateIndex(idx.Name, js.ValueOf(idx.KeyPath), idb.IndexOptions{
+			Unique:     idx.Unique,
+			MultiEntry: idx.MultiEntry,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // idbStore implements syncstate.Store directly over browser window.indexedDB
 // using github.com/hack-pad/go-indexeddb/idb.
@@ -156,49 +187,8 @@ func (s *idbStore) openDBOnce(ctx context.Context, dbName string) (*idb.Database
 		return nil, fmt.Errorf("window.indexedDB is unavailable: %w", err)
 	}
 
-	req, err := factory.Open(ctx, dbName, idbSchemaVersion, func(db *idb.Database, _ uint, _ uint) error {
-		// Pre-1.0 schema upgrades cold-start all stores cleanly.
-		names, namesErr := db.ObjectStoreNames()
-		if namesErr != nil {
-			return namesErr
-		}
-		for _, name := range names {
-			if delErr := db.DeleteObjectStore(name); delErr != nil {
-				return delErr
-			}
-		}
-
-		filesOS, err := db.CreateObjectStore(storeFiles, idb.ObjectStoreOptions{
-			KeyPath: js.ValueOf("path"),
-		})
-		if err != nil {
-			return err
-		}
-		if _, err := filesOS.CreateIndex(indexDriveFileID, js.ValueOf("driveFileIds"), idb.IndexOptions{
-			Unique:     false,
-			MultiEntry: true,
-		}); err != nil {
-			return err
-		}
-
-		foldersOS, err := db.CreateObjectStore(storeFolders, idb.ObjectStoreOptions{
-			KeyPath: js.ValueOf("driveFolderId"),
-		})
-		if err != nil {
-			return err
-		}
-		if _, err := foldersOS.CreateIndex(indexFolderPath, js.ValueOf("path"), idb.IndexOptions{
-			Unique: false,
-		}); err != nil {
-			return err
-		}
-
-		if _, err := db.CreateObjectStore(storeMeta, idb.ObjectStoreOptions{
-			KeyPath: js.ValueOf("key"),
-		}); err != nil {
-			return err
-		}
-		return nil
+	req, err := factory.Open(ctx, dbName, idbSchemaVersion, func(db *idb.Database, oldVersion, newVersion uint) error {
+		return syncstate.RunSchemaMigrations(idbSchemaAdapter{db: db}, oldVersion, newVersion)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("open IndexedDB %q: %w", dbName, err)

@@ -3,6 +3,7 @@
 ## [unreleased]
 
 ### Changed
+- **Non-destructive IndexedDB schema migrations**: Database schema upgrades now run sequential per-version migrations (`syncstate.RunSchemaMigrations`) instead of dropping and recreating object stores, preserving existing sync history across future upgrades.
 - **Drive concurrency setting controls workers, not HTTP requests**: Renamed the Drive concurrency setting to **Max concurrent Drive file workers** (`maxConcurrentWorkers`, default `3`, range `1–10`; migrates saved `maxPendingRequests` automatically) and wired it to both the file-sync worker limit and the outbound Drive HTTP request cap (`maxConcurrentWorkers + 3`).
 - Changed the project license from 0BSD to MIT.
 
