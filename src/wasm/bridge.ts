@@ -103,6 +103,15 @@ export class GoWasmBridge {
 		this.events.offref(ref);
 	}
 
+	/** Re-broadcasts a validated `GlobalStatusEvent` to bridge listeners. */
+	notifyGlobalStatus(ev: GlobalStatusEvent): void {
+		try {
+			this.events.trigger('globalStatus', ev);
+		} catch (err: unknown) {
+			console.error('VaultShare host notifyGlobalStatus error:', err);
+		}
+	}
+
 	/** Initializes the Wasm runtime, loads persisted state, and starts the Go sync engine. */
 	async start(
 		settings: PluginSettings,

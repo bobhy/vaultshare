@@ -17,7 +17,7 @@ import (
 const (
 	defaultWorkerCount    = 3
 	statusHeartbeatPeriod = time.Minute
-	pauseNoticeMessage    = "VaultShare conflict resolution is paused. Use Resume sync in Settings or Sync status to continue."
+	pauseNoticeMessage    = "VaultShare conflict resolution is paused. Use Resume sync in Sync status or the command palette to continue."
 	loginNoticeMessage    = "VaultShare Google Drive authorization expired or is missing. Sign in again in Settings."
 	// accountChangedNoticeMessage is shown when a login reports a different Google
 	// account than the one the sync state belongs to.

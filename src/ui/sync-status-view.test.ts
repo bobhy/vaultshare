@@ -15,6 +15,7 @@ const sampleSnapshot: SyncStatusSnapshot = {
 	paused: false,
 	needsLogin: false,
 	awaitingInitialSync: false,
+	accountCheckPending: false,
 	fullScan: { active: false, scanned: 10, total: 10, filesPerSec: 0 },
 	queued: { high: 1, bulk: 2 },
 	inFlight: 1,
@@ -44,6 +45,7 @@ const sampleSnapshot: SyncStatusSnapshot = {
 		selfPresentOnDrive: false,
 		entries: [],
 	},
+	failingPaths: [],
 };
 
 describe('SyncStatusView', () => {
@@ -63,6 +65,7 @@ describe('SyncStatusView', () => {
 		const openInitialSyncModal = vi.fn();
 		const resolveInitialDeleteGuard = vi.fn(() => Promise.resolve());
 		const plugin = {
+			isEngineStarted: () => true,
 			getBridge: () => ({
 				on: (name: string, cb: (...data: unknown[]) => unknown) => events.on(name, cb),
 				getStatusSnapshot,
@@ -131,6 +134,7 @@ describe('SyncStatusView', () => {
 
 	it('renders an error message when getStatusSnapshot rejects', async () => {
 		const plugin = {
+			isEngineStarted: () => true,
 			getBridge: () => ({
 				on: () => ({}),
 				getStatusSnapshot: () => Promise.reject(new Error('bridge down')),
@@ -184,6 +188,7 @@ describe('SyncStatusView', () => {
 			},
 		};
 		const plugin = {
+			isEngineStarted: () => true,
 			getBridge: () => ({
 				on: () => ({}),
 				getStatusSnapshot: () => Promise.resolve(snapshot),
@@ -276,6 +281,7 @@ describe('SyncStatusView', () => {
 		const openReconcileView = vi.fn(() => Promise.resolve());
 
 		const plugin = {
+			isEngineStarted: () => true,
 			getBridge: () => ({
 				on: (name: string, cb: (...data: unknown[]) => unknown) => events.on(name, cb),
 				getStatusSnapshot,
@@ -346,5 +352,89 @@ describe('SyncStatusView', () => {
 		const callsAfterUnload = getStatusSnapshot.mock.calls.length;
 		await vi.advanceTimersByTimeAsync(6000);
 		expect(getStatusSnapshot.mock.calls.length).toBe(callsAfterUnload);
+	});
+
+	it('waits for engine start, refreshes on globalStatus after start, and guards post-close awaits', async () => {
+		const events = new Events();
+		let started = false;
+		const getStatusSnapshot = vi.fn(() => Promise.resolve(sampleSnapshot));
+		const plugin = {
+			isEngineStarted: () => started,
+			getBridge: () => ({
+				on: (name: string, cb: (...data: unknown[]) => unknown) => events.on(name, cb),
+				getStatusSnapshot,
+			}),
+		} as unknown as VaultSharePlugin;
+
+		const view = new SyncStatusView({} as WorkspaceLeaf, plugin);
+		await view.onOpen();
+		expect(getStatusSnapshot).not.toHaveBeenCalled();
+		expect(view.contentEl.textContent).toContain('Waiting for sync engine to start...');
+
+		started = true;
+		events.trigger('globalStatus');
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(getStatusSnapshot).toHaveBeenCalledTimes(1);
+		expect(view.contentEl.textContent).toContain('Engine: Running');
+
+		await view.onClose();
+
+		// Closing while getStatusSnapshot is in flight ignores resolution and rejection cleanly.
+		let rejectSnap!: (err: Error) => void;
+		const slowPlugin = {
+			isEngineStarted: () => true,
+			getBridge: () => ({
+				on: () => ({}),
+				getStatusSnapshot: () =>
+					new Promise<SyncStatusSnapshot>((_res, rej) => {
+						rejectSnap = rej;
+					}),
+			}),
+		} as unknown as VaultSharePlugin;
+		const slowView = new SyncStatusView({} as WorkspaceLeaf, slowPlugin);
+		const openPromise = slowView.onOpen();
+		await slowView.onClose();
+		rejectSnap(new Error('late failure'));
+		await openPromise;
+		expect(slowView.contentEl.textContent).not.toContain('late failure');
+	});
+
+	it('renders accountCheckPending warning and Repeated sync failures card', async () => {
+		let snapshot: SyncStatusSnapshot = {
+			...sampleSnapshot,
+			accountCheckPending: true,
+			failingPaths: [
+				{ path: 'notes/stuck.md', attempts: 4, lastError: 'HTTP 403 rateLimitExceeded' },
+			],
+		};
+		const plugin = {
+			isEngineStarted: () => true,
+			getBridge: () => ({
+				on: () => ({}),
+				getStatusSnapshot: () => Promise.resolve(snapshot),
+			}),
+		} as unknown as VaultSharePlugin;
+
+		const view = new SyncStatusView({} as WorkspaceLeaf, plugin);
+		await view.onOpen();
+
+		expect(view.contentEl.textContent).toContain(
+			'Confirming Google account… sync is on hold until verification succeeds.',
+		);
+		const cards = [...view.contentEl.querySelectorAll('.vaultshare-card')];
+		const failingCard = cards.find((c) => c.textContent?.includes('Repeated sync failures'));
+		expect(failingCard?.classList.contains('is-hidden')).toBe(false);
+		expect(failingCard?.textContent).toContain('notes/stuck.md (4 attempts)');
+		expect(failingCard?.textContent).toContain('HTTP 403 rateLimitExceeded');
+
+		// Clearing both hides the cards.
+		snapshot = { ...sampleSnapshot, accountCheckPending: false, failingPaths: [] };
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(failingCard?.classList.contains('is-hidden')).toBe(true);
+		const acctCard = cards.find((c) => c.textContent?.includes('Confirming Google account'));
+		expect(acctCard?.classList.contains('is-hidden')).toBe(true);
+
+		await view.onClose();
 	});
 });

@@ -5,6 +5,7 @@
  */
 
 import {
+	apiVersion,
 	type App,
 	type ButtonComponent,
 	type EventRef,
@@ -439,7 +440,12 @@ export class VaultShareSettingTab extends PluginSettingTab {
 									disarm();
 									this.plugin.settings.syncRootFolder = next;
 									await this.plugin.saveSettings();
-									new Notice('Updated sync root folder.');
+									const paused = this.plugin.getGlobalStatus().paused;
+									new Notice(
+										'Updated sync root folder and reset local sync history.' +
+											(paused ? ' Sync is paused; run Resume sync to continue.' : ''),
+										0,
+									);
 								});
 							});
 						},
@@ -616,6 +622,32 @@ export class VaultShareSettingTab extends PluginSettingTab {
 										await this.plugin.clearAllState();
 									}),
 							);
+						},
+					},
+				],
+			},
+			{
+				type: 'group',
+				heading: 'About',
+				items: [
+					{
+						name: 'VaultShare version',
+						desc: 'Installed version of the VaultShare plugin.',
+						render: (setting) => {
+							setting.controlEl.createSpan({
+								cls: 'vaultshare-version-value',
+								text: this.plugin.manifest?.version ?? 'unknown',
+							});
+						},
+					},
+					{
+						name: 'Obsidian version',
+						desc: 'Active Obsidian application version.',
+						render: (setting) => {
+							setting.controlEl.createSpan({
+								cls: 'vaultshare-version-value',
+								text: apiVersion,
+							});
 						},
 					},
 				],

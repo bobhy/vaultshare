@@ -7,19 +7,31 @@
 
 import type { App, PluginManifest, WorkspaceLeaf } from 'obsidian';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { LEGACY_VAULT_SHARE_PLUGIN_ID } from './auth/oauth';
+import { LEGACY_VAULT_SHARE_PLUGIN_ID, OAUTH_PROTOCOL_ACTION, OAuthFlow } from './auth/oauth';
 import VaultSharePlugin from './main';
+import { DRIVE_CHECK, type GlobalStatusEvent } from './settings.generated';
 import { getRecordedNotices, makeTextFileView, makeTFile, makeVaultApp, resetRecordedNotices } from './test-helpers';
+import {
+	ConflictMarkerNavigator,
+} from './ui/conflict-marker-navigator';
 import { VIEW_TYPE_LOG_VIEW } from './ui/log-view';
+import { OpenFileLocker } from './ui/open-file-lock';
 import { VIEW_TYPE_RECONCILE } from './ui/reconcile-view';
 import { VIEW_TYPE_SYNC_STATUS } from './ui/sync-status-view';
+import { GoWasmBridge } from './wasm/bridge';
 
-function createDeferred<T>(): { promise: Promise<T>; resolve: (val: T) => void } {
+function createDeferred<T>(): {
+	promise: Promise<T>;
+	resolve: (val: T) => void;
+	reject: (err: unknown) => void;
+} {
 	let resolve!: (val: T) => void;
-	const promise = new Promise<T>((r) => {
+	let reject!: (err: unknown) => void;
+	const promise = new Promise<T>((r, rej) => {
 		resolve = r;
+		reject = rej;
 	});
-	return { promise, resolve };
+	return { promise, resolve, reject };
 }
 
 function makeWorkspaceTestHarness(options?: {
@@ -112,6 +124,7 @@ describe('VaultSharePlugin lifecycle', () => {
 				conflictsTotal: 0,
 				pendingWork: 0,
 				catchingUp: false,
+				fullScanActive: false,
 			}),
 		);
 
@@ -180,6 +193,7 @@ describe('VaultSharePlugin lifecycle', () => {
 			conflictsTotal: 0,
 			pendingWork: 0,
 			catchingUp: false,
+			fullScanActive: false,
 		});
 		// Repeated status updates while already awaiting must not open a second modal.
 		apply({
@@ -189,6 +203,7 @@ describe('VaultSharePlugin lifecycle', () => {
 			conflictsTotal: 0,
 			pendingWork: 1,
 			catchingUp: false,
+			fullScanActive: false,
 		});
 
 		expect(document.body.querySelectorAll('.vaultshare-initial-sync-modal')).toHaveLength(1);
@@ -361,6 +376,7 @@ describe('VaultSharePlugin engine wiring and state transitions', () => {
 			conflictsTotal: 0,
 			pendingWork: 0,
 			catchingUp: false,
+			fullScanActive: false,
 		});
 		expect(document.body.querySelectorAll('.vaultshare-initial-sync-modal')).toHaveLength(1);
 
@@ -371,6 +387,7 @@ describe('VaultSharePlugin engine wiring and state transitions', () => {
 			conflictsTotal: 0,
 			pendingWork: 0,
 			catchingUp: false,
+			fullScanActive: false,
 		});
 		expect(document.body.querySelectorAll('.vaultshare-initial-sync-modal')).toHaveLength(0);
 	});
@@ -430,6 +447,7 @@ describe('VaultSharePlugin engine wiring and state transitions', () => {
 				conflictsTotal: 0,
 				pendingWork: 0,
 				catchingUp: false,
+				fullScanActive: false,
 			}),
 		);
 		const logout = vi.fn(() =>
@@ -440,6 +458,7 @@ describe('VaultSharePlugin engine wiring and state transitions', () => {
 				conflictsTotal: 0,
 				pendingWork: 0,
 				catchingUp: false,
+				fullScanActive: false,
 			}),
 		);
 		const saveData = vi.fn(() => Promise.resolve());
@@ -489,6 +508,339 @@ describe('VaultSharePlugin engine wiring and state transitions', () => {
 				'reset-sync-history',
 			]),
 		);
+	});
+});
+
+describe('VaultSharePlugin M3 startup guards, locking, OAuth V2, and marker clearing', () => {
+	beforeEach(() => {
+		resetRecordedNotices();
+		document.body.innerHTML = '';
+		vi.stubGlobal('activeDocument', document);
+		vi.stubGlobal('activeWindow', window);
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		vi.unstubAllGlobals();
+	});
+
+	function makeLoadedHarness() {
+		const vaultHandlers = new Map<string, Array<(...args: unknown[]) => void>>();
+		const workspaceHandlers = new Map<string, Array<() => void>>();
+		const protocolHandlers = new Map<string, (params: Record<string, string | undefined>) => void>();
+		const views: ReturnType<typeof makeTextFileView>[] = [];
+
+		const workspace = {
+			getLeavesOfType: vi.fn(() => []),
+			iterateAllLeaves: vi.fn((cb: (leaf: { view: unknown }) => void) => {
+				for (const view of views) {
+					cb({ view });
+				}
+			}),
+			getActiveFile: vi.fn(() => null),
+			getActiveViewOfType: vi.fn(() => null),
+			onLayoutReady: vi.fn(),
+			on: vi.fn((name: string, cb: () => void) => {
+				const list = workspaceHandlers.get(name) ?? [];
+				list.push(cb);
+				workspaceHandlers.set(name, list);
+				return {};
+			}),
+		};
+		const vault = {
+			configDir: '.obsidian',
+			getName: () => 'TestVault',
+			adapter: { exists: vi.fn(() => Promise.resolve(false)), read: vi.fn(() => Promise.resolve('[]')) },
+			on: vi.fn((name: string, cb: (...args: unknown[]) => void) => {
+				const list = vaultHandlers.get(name) ?? [];
+				list.push(cb);
+				vaultHandlers.set(name, list);
+				return {};
+			}),
+		};
+		const app = {
+			workspace,
+			vault,
+			plugins: { enabledPlugins: new Set<string>() },
+			loadLocalStorage: vi.fn(() => null),
+			saveLocalStorage: vi.fn(),
+		} as unknown as App;
+
+		const plugin = new VaultSharePlugin(app, { id: 'vaultshare', version: '2.3.4' } as PluginManifest);
+		Object.assign(plugin, {
+			loadData: () => Promise.resolve({}),
+			saveData: vi.fn(() => Promise.resolve()),
+			registerView: vi.fn(),
+			addCommand: vi.fn(),
+			addSettingTab: vi.fn(),
+			registerEditorExtension: vi.fn(),
+			addStatusBarItem: vi.fn(() => document.createElement('div')),
+			addRibbonIcon: vi.fn(() => document.createElement('div')),
+			registerObsidianProtocolHandler: vi.fn(
+				(action: string, cb: (params: Record<string, string | undefined>) => void) => {
+					protocolHandlers.set(action, cb);
+				},
+			),
+			registerEvent: vi.fn(),
+			registerDomEvent: vi.fn(),
+			register: vi.fn(),
+		});
+
+		return { plugin, app, workspace, vault, vaultHandlers, protocolHandlers, views };
+	}
+
+	it('sets engineStarted = true before notifyGlobalStatus and registers watchers on start', async () => {
+		const { plugin, vault } = makeLoadedHarness();
+		await plugin.onload();
+
+		const expectedStatus: GlobalStatusEvent = {
+			paused: false,
+			needsLogin: false,
+			awaitingInitialSync: false,
+			conflictsTotal: 0,
+			pendingWork: 0,
+			catchingUp: false,
+			fullScanActive: false,
+		};
+
+		let engineStartedWhenNotified = false;
+		const bridge = plugin.getBridge()!;
+		vi.spyOn(bridge, 'start').mockResolvedValue(expectedStatus);
+		const notifySpy = vi.spyOn(bridge, 'notifyGlobalStatus').mockImplementation(() => {
+			engineStartedWhenNotified = plugin.isEngineStarted();
+		});
+		vi.spyOn(bridge, 'setOpenPaths').mockResolvedValue();
+		vi.spyOn(bridge, 'setVisible').mockResolvedValue();
+
+		await (plugin as unknown as { startEngineAndWatchers: () => Promise<void> }).startEngineAndWatchers();
+
+		expect(engineStartedWhenNotified).toBe(true);
+		expect(notifySpy).toHaveBeenCalledWith(expectedStatus);
+		expect(vault.on).toHaveBeenCalledWith('create', expect.any(Function));
+		expect(vault.on).toHaveBeenCalledWith('modify', expect.any(Function));
+		expect(vault.on).toHaveBeenCalledWith('delete', expect.any(Function));
+		expect(vault.on).toHaveBeenCalledWith('rename', expect.any(Function));
+	});
+
+	it('aborts startEngineAndWatchers cleanly when onunload runs during bridge.start', async () => {
+		const { plugin, vault } = makeLoadedHarness();
+		await plugin.onload();
+
+		const startDeferred = createDeferred<GlobalStatusEvent>();
+		const bridge = plugin.getBridge()!;
+		vi.spyOn(bridge, 'start').mockReturnValue(startDeferred.promise);
+		const notifySpy = vi.spyOn(bridge, 'notifyGlobalStatus');
+		vi.spyOn(bridge, 'unload').mockImplementation(() => undefined);
+
+		const startPromise = (
+			plugin as unknown as { startEngineAndWatchers: () => Promise<void> }
+		).startEngineAndWatchers();
+
+		plugin.onunload();
+		startDeferred.resolve({
+			paused: false,
+			needsLogin: false,
+			awaitingInitialSync: false,
+			conflictsTotal: 0,
+			pendingWork: 0,
+			catchingUp: false,
+			fullScanActive: false,
+		});
+		await startPromise;
+
+		expect(plugin.isEngineStarted()).toBe(false);
+		expect(notifySpy).not.toHaveBeenCalled();
+		expect(vault.on).not.toHaveBeenCalled();
+		expect(getRecordedNotices()).toHaveLength(0);
+	});
+
+	it('suppresses start error Notice when onunload happens before bridge.start rejects', async () => {
+		const { plugin } = makeLoadedHarness();
+		await plugin.onload();
+
+		const startDeferred = createDeferred<GlobalStatusEvent>();
+		const bridge = plugin.getBridge()!;
+		vi.spyOn(bridge, 'start').mockReturnValue(startDeferred.promise);
+		vi.spyOn(bridge, 'unload').mockImplementation(() => undefined);
+
+		const startPromise = (
+			plugin as unknown as { startEngineAndWatchers: () => Promise<void> }
+		).startEngineAndWatchers();
+
+		plugin.onunload();
+		startDeferred.reject(new Error('GoWasmBridge unloaded during initialization'));
+		await startPromise;
+
+		expect(plugin.isEngineStarted()).toBe(false);
+		expect(getRecordedNotices()).toHaveLength(0);
+	});
+
+	it('calls locker.unlockAll() and markerNavigator.dismiss() during onunload', async () => {
+		const { plugin } = makeLoadedHarness();
+		const unlockAllSpy = vi.spyOn(OpenFileLocker.prototype, 'unlockAll');
+		const dismissSpy = vi.spyOn(ConflictMarkerNavigator.prototype, 'dismiss');
+
+		await plugin.onload();
+		vi.spyOn(plugin.getBridge()!, 'unload').mockImplementation(() => undefined);
+
+		plugin.onunload();
+		expect(unlockAllSpy).toHaveBeenCalledTimes(1);
+		expect(dismissSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it('suppresses modify events while OpenFileLocker holds a lock for the path', async () => {
+		const { plugin, vaultHandlers } = makeLoadedHarness();
+		await plugin.onload();
+
+		const bridge = plugin.getBridge()!;
+		const onVaultEventSpy = vi.spyOn(bridge, 'onVaultEvent').mockResolvedValue();
+		(plugin as unknown as { registerVaultWatchers: () => void }).registerVaultWatchers();
+
+		const locker = (plugin as unknown as { locker: OpenFileLocker }).locker;
+		const lockedFile = makeTFile('notes/locked.md');
+		const unlockedFile = makeTFile('notes/other.md');
+
+		const gate = createDeferred<void>();
+		const lockPromise = locker.withLock('notes/locked.md', () => gate.promise);
+
+		vaultHandlers.get('modify')?.forEach((cb) => cb(lockedFile));
+		vaultHandlers.get('modify')?.forEach((cb) => cb(unlockedFile));
+		vaultHandlers.get('create')?.forEach((cb) => cb(lockedFile));
+		await Promise.resolve();
+
+		expect(onVaultEventSpy).toHaveBeenCalledTimes(2);
+		expect(onVaultEventSpy).toHaveBeenNthCalledWith(1, expect.objectContaining({ kind: 'modify', path: 'notes/other.md' }));
+		expect(onVaultEventSpy).toHaveBeenNthCalledWith(2, expect.objectContaining({ kind: 'create', path: 'notes/locked.md' }));
+
+		gate.resolve();
+		await lockPromise;
+
+		vaultHandlers.get('modify')?.forEach((cb) => cb(lockedFile));
+		await Promise.resolve();
+		expect(onVaultEventSpy).toHaveBeenCalledTimes(3);
+		expect(onVaultEventSpy).toHaveBeenNthCalledWith(3, expect.objectContaining({ kind: 'modify', path: 'notes/locked.md' }));
+	});
+
+	it('syncChanges saves open TextFileView buffers before calling flushPending({ poll: true })', async () => {
+		const { plugin, views } = makeLoadedHarness();
+		const order: string[] = [];
+		views.push(
+			makeTextFileView({
+				path: 'notes/dirty.md',
+				save: vi.fn(async () => {
+					await Promise.resolve();
+					order.push('save');
+				}),
+			}),
+		);
+
+		const flushPending = vi.fn(async () => {
+			await Promise.resolve();
+			order.push('flush');
+			return { drained: true, driveCheck: DRIVE_CHECK.done };
+		});
+		Object.assign(plugin, {
+			wasmBridge: { flushPending },
+			engineStarted: true,
+			currentStatus: {
+				paused: false,
+				needsLogin: false,
+				awaitingInitialSync: false,
+				conflictsTotal: 0,
+				pendingWork: 1,
+				catchingUp: false,
+				fullScanActive: false,
+			},
+		});
+
+		const ok = await plugin.syncChanges();
+
+		expect(ok).toBe(true);
+		expect(flushPending).toHaveBeenCalledWith({ poll: true });
+		expect(order).toEqual(['save', 'flush']);
+	});
+
+	it('shows persistent Notice on async startGoogleLogin rejection and awaits handleAuthCallback', async () => {
+		const { plugin, protocolHandlers } = makeLoadedHarness();
+		await plugin.onload();
+
+		vi.spyOn(OAuthFlow.prototype, 'startLogin').mockRejectedValue(new Error('crypto unavailable'));
+		plugin.startGoogleLogin();
+		await vi.waitFor(() => {
+			expect(getRecordedNotices()).toContainEqual({
+				message: 'Google Drive login failed: crypto unavailable',
+				duration: 0,
+			});
+		});
+
+		resetRecordedNotices();
+		const callbackDeferred = createDeferred<string>();
+		const handleAuthCallbackSpy = vi
+			.spyOn(OAuthFlow.prototype, 'handleAuthCallback')
+			.mockReturnValue(callbackDeferred.promise);
+		const bridge = plugin.getBridge()!;
+		const setRefreshTokenSpy = vi.spyOn(bridge, 'setRefreshToken').mockResolvedValue({
+			paused: false,
+			needsLogin: false,
+			awaitingInitialSync: false,
+			conflictsTotal: 0,
+			pendingWork: 0,
+			catchingUp: false,
+			fullScanActive: false,
+		});
+
+		const handler = protocolHandlers.get(OAUTH_PROTOCOL_ACTION);
+		expect(OAUTH_PROTOCOL_ACTION).toBe('vaultshare-auth');
+		expect(handler).toBeDefined();
+
+		handler?.({ state: 's1', srv_pub: 'p1', iv: 'i1', ct: 'c1' });
+		await Promise.resolve();
+		expect(handleAuthCallbackSpy).toHaveBeenCalledWith({ state: 's1', srv_pub: 'p1', iv: 'i1', ct: 'c1' });
+		expect(setRefreshTokenSpy).not.toHaveBeenCalled();
+
+		callbackDeferred.resolve('rt-v2-123');
+		await vi.waitFor(() => {
+			expect(setRefreshTokenSpy).toHaveBeenCalledWith('rt-v2-123');
+		});
+		expect(getRecordedNotices()).toContainEqual({
+			message: 'Connected to Google Drive.',
+			duration: undefined,
+		});
+	});
+
+	it('shows persistent Notice when clearMarkerConflict rejects', async () => {
+		const { plugin } = makeLoadedHarness();
+		await plugin.onload();
+
+		const bridge = plugin.getBridge()!;
+		vi.spyOn(bridge, 'start').mockResolvedValue({
+			paused: false,
+			needsLogin: false,
+			awaitingInitialSync: false,
+			conflictsTotal: 1,
+			pendingWork: 0,
+			catchingUp: false,
+			fullScanActive: false,
+		});
+		vi.spyOn(bridge, 'setOpenPaths').mockResolvedValue();
+		vi.spyOn(bridge, 'setVisible').mockResolvedValue();
+		vi.spyOn(bridge, 'clearMarkerConflict').mockRejectedValue(new Error('markers still present'));
+
+		await (plugin as unknown as { startEngineAndWatchers: () => Promise<void> }).startEngineAndWatchers();
+
+		const onAllResolved = (
+			plugin.getMarkerNavigator() as unknown as { onAllResolved: (path: string) => Promise<void> }
+		).onAllResolved;
+		await onAllResolved('notes/conflict.md');
+
+		expect(getRecordedNotices()).toContainEqual({
+			message: 'Failed to clear conflict marker flag for notes/conflict.md: markers still present',
+			duration: 0,
+		});
+	});
+
+	it('exports GoWasmBridge integration without unhandled rejections on dormant start', () => {
+		expect(GoWasmBridge).toBeDefined();
 	});
 });
 

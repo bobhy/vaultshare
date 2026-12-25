@@ -65,7 +65,7 @@ describe('LogView', () => {
 		);
 		const plugin = {
 			isEngineStarted: () => true,
-			getCurrentStatus: () => ({ paused: false, needsLogin: false, conflictsTotal: 0, pendingWork: 0, catchingUp: false }),
+			getCurrentStatus: () => ({ paused: false, needsLogin: false, conflictsTotal: 0, pendingWork: 0, catchingUp: false, fullScanActive: false }),
 			getBridge: () => ({
 				on: (name: string, cb: (...data: unknown[]) => unknown) => events.on(name, cb),
 				getStatusSnapshot: () => Promise.resolve({ paused: false }),
@@ -103,7 +103,7 @@ describe('LogView', () => {
 		let paused = false;
 		const plugin = {
 			isEngineStarted: () => true,
-			getCurrentStatus: () => ({ paused, needsLogin: false, conflictsTotal: 0, pendingWork: 0, catchingUp: false }),
+			getCurrentStatus: () => ({ paused, needsLogin: false, conflictsTotal: 0, pendingWork: 0, catchingUp: false, fullScanActive: false }),
 			pauseSync,
 			resumeSync,
 			getBridge: () => ({
@@ -134,7 +134,7 @@ describe('LogView', () => {
 		expect(pauseSync).toHaveBeenCalledTimes(1);
 
 		paused = true;
-		events.trigger('globalStatus', { paused: true, needsLogin: false, conflictsTotal: 0, pendingWork: 0, catchingUp: false });
+		events.trigger('globalStatus', { paused: true, needsLogin: false, conflictsTotal: 0, pendingWork: 0, catchingUp: false, fullScanActive: false });
 		buttons().find((b) => b.textContent === 'Resume')?.click();
 		await Promise.resolve();
 		expect(resumeSync).toHaveBeenCalledTimes(1);
@@ -150,7 +150,7 @@ describe('LogView', () => {
 	it('renders error and pre-start states cleanly', async () => {
 		const preStartPlugin = {
 			isEngineStarted: () => false,
-			getCurrentStatus: () => ({ paused: false, needsLogin: false, conflictsTotal: 0, pendingWork: 0, catchingUp: false }),
+			getCurrentStatus: () => ({ paused: false, needsLogin: false, conflictsTotal: 0, pendingWork: 0, catchingUp: false, fullScanActive: false }),
 			getBridge: () => null,
 		} as unknown as VaultSharePlugin;
 		const preStartView = new LogView({} as WorkspaceLeaf, preStartPlugin);
@@ -160,7 +160,7 @@ describe('LogView', () => {
 
 		const errPlugin = {
 			isEngineStarted: () => true,
-			getCurrentStatus: () => ({ paused: false, needsLogin: false, conflictsTotal: 0, pendingWork: 0, catchingUp: false }),
+			getCurrentStatus: () => ({ paused: false, needsLogin: false, conflictsTotal: 0, pendingWork: 0, catchingUp: false, fullScanActive: false }),
 			getBridge: () => ({
 				on: () => ({}),
 				getStatusSnapshot: () => Promise.resolve({ paused: false }),
@@ -172,5 +172,136 @@ describe('LogView', () => {
 		await errView.onOpen();
 		expect(errView.contentEl.textContent).toContain('log read failed');
 		await errView.onClose();
+	});
+
+	it('honors settings.logMinSeverity, evicts oldest row via rowByEntry, and preserves existing rows on prepend', async () => {
+		const events = new Events();
+		const plugin = {
+			isEngineStarted: () => true,
+			settings: { logMinSeverity: 'WARNING', logHorizon: 2 },
+			getBridge: () => ({
+				on: (name: string, cb: (...data: unknown[]) => unknown) => events.on(name, cb),
+				getStatusSnapshot: () => Promise.resolve({ paused: false }),
+				getLogs: () =>
+					Promise.resolve([
+						{ timestampMs: 1, severity: 'INFO', message: 'info ignored' },
+						{ timestampMs: 2, severity: 'WARNING', message: 'warn one' },
+					]),
+				setLogStream: vi.fn(() => Promise.resolve()),
+			}),
+		} as unknown as VaultSharePlugin;
+
+		const view = new LogView({} as WorkspaceLeaf, plugin);
+		await view.onOpen();
+		expect(view.contentEl.textContent).toContain('warn one');
+		expect(view.contentEl.textContent).not.toContain('info ignored');
+
+		const initialWarnRow = view.contentEl.querySelector('.vaultshare-log-row');
+		expect(initialWarnRow).not.toBeNull();
+
+		// Appending an ERROR entry evicts the oldest (INFO, unrendered) entry and prepends ERROR without rebuilding warnRow.
+		events.trigger('logEntry', { timestampMs: 3, severity: 'ERROR', message: 'err two' });
+		const rowsAfterErr = [...view.contentEl.querySelectorAll('.vaultshare-log-row')];
+		expect(rowsAfterErr).toHaveLength(2);
+		expect(rowsAfterErr[0]?.textContent).toContain('err two');
+		expect(rowsAfterErr[1]).toBe(initialWarnRow);
+
+		// Appending another INFO entry evicts 'warn one' (rendered) and leaves only 'err two'.
+		events.trigger('logEntry', { timestampMs: 4, severity: 'INFO', message: 'info three' });
+		const rowsAfterInfo = [...view.contentEl.querySelectorAll('.vaultshare-log-row')];
+		expect(rowsAfterInfo).toHaveLength(1);
+		expect(rowsAfterInfo[0]?.textContent).toContain('err two');
+		expect(view.contentEl.textContent).not.toContain('warn one');
+
+		// Two more INFO entries evict 'err two' and 'info three', restoring empty placeholder.
+		events.trigger('logEntry', { timestampMs: 5, severity: 'INFO', message: 'info four' });
+		events.trigger('logEntry', { timestampMs: 6, severity: 'INFO', message: 'info five' });
+		expect(view.contentEl.querySelectorAll('.vaultshare-log-row')).toHaveLength(0);
+		expect(view.contentEl.textContent).toContain('No matching log entries.');
+
+		await view.onClose();
+	});
+
+	it('ref-counts stream subscriptions across multiple LogViews and handles mid-await close', async () => {
+		const events = new Events();
+		const setLogStream = vi.fn(() => Promise.resolve());
+		const bridge = {
+			on: (name: string, cb: (...data: unknown[]) => unknown) => events.on(name, cb),
+			getStatusSnapshot: () => Promise.resolve({ paused: false }),
+			getLogs: () => Promise.resolve([]),
+			setLogStream,
+		};
+		const plugin = {
+			isEngineStarted: () => true,
+			getBridge: () => bridge,
+		} as unknown as VaultSharePlugin;
+
+		const v1 = new LogView({} as WorkspaceLeaf, plugin);
+		const v2 = new LogView({} as WorkspaceLeaf, plugin);
+		await v1.onOpen();
+		expect(setLogStream).toHaveBeenCalledTimes(1);
+		expect(setLogStream).toHaveBeenLastCalledWith(true);
+
+		await v2.onOpen();
+		// Second open reuses active stream without calling setLogStream(true) again.
+		expect(setLogStream).toHaveBeenCalledTimes(1);
+
+		await v1.onClose();
+		// Closing first view keeps stream active while second is open.
+		expect(setLogStream).toHaveBeenCalledTimes(1);
+
+		await v2.onClose();
+		expect(setLogStream).toHaveBeenCalledTimes(2);
+		expect(setLogStream).toHaveBeenLastCalledWith(false);
+
+		// Closing mid-await setLogStream(true) releases stream ref cleanly.
+		let resolveStream!: () => void;
+		const slowSetLogStream = vi.fn(
+			(enabled: boolean) =>
+				enabled
+					? new Promise<void>((r) => {
+						resolveStream = r;
+					})
+					: Promise.resolve(),
+		);
+		const slowBridge = {
+			on: (name: string, cb: (...data: unknown[]) => unknown) => events.on(name, cb),
+			getStatusSnapshot: () => Promise.resolve({ paused: false }),
+			getLogs: () => Promise.resolve([]),
+			setLogStream: slowSetLogStream,
+		};
+		const slowPlugin = {
+			isEngineStarted: () => true,
+			getBridge: () => slowBridge,
+		} as unknown as VaultSharePlugin;
+		const v3 = new LogView({} as WorkspaceLeaf, slowPlugin);
+		const openPromise = v3.onOpen();
+		await Promise.resolve();
+		await Promise.resolve();
+		await v3.onClose();
+		resolveStream();
+		await openPromise;
+		expect(slowSetLogStream).toHaveBeenCalledWith(true);
+		expect(slowSetLogStream).toHaveBeenCalledWith(false);
+
+		// Closing mid-Promise.all skips setLogStream(true) entirely.
+		let resolveLogs!: (entries: []) => void;
+		const slowLogsBridge = {
+			on: () => ({}),
+			getStatusSnapshot: () => Promise.resolve({ paused: false }),
+			getLogs: () => new Promise<[]>((r) => {
+				resolveLogs = r;
+			}),
+			setLogStream: vi.fn(() => Promise.resolve()),
+		};
+		const v4 = new LogView(
+			{} as WorkspaceLeaf,
+			{ isEngineStarted: () => true, getBridge: () => slowLogsBridge } as unknown as VaultSharePlugin,
+		);
+		const open4 = v4.onOpen();
+		await v4.onClose();
+		resolveLogs([]);
+		await open4;
+		expect(slowLogsBridge.setLogStream).not.toHaveBeenCalled();
 	});
 });

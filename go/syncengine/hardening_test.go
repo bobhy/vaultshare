@@ -364,6 +364,162 @@ func TestGetConflictContentInvalidUTF8MarkdownIsBinary(t *testing.T) {
 	}
 }
 
+func TestGlobalStatusFullScanActiveTransitionsAndEquality(t *testing.T) {
+	a := settings.GlobalStatusEvent{FullScanActive: false}
+	b := settings.GlobalStatusEvent{FullScanActive: true}
+	if globalStatusEqual(a, b) {
+		t.Fatal("expected globalStatusEqual to return false when FullScanActive differs")
+	}
+	if !globalStatusEqual(b, settings.GlobalStatusEvent{FullScanActive: true}) {
+		t.Fatal("expected globalStatusEqual to return true when FullScanActive matches")
+	}
+
+	ctx := context.Background()
+	eng, _, _, sink := startedEngine(t, settings.DefaultSettings())
+	if eng.GlobalStatus().FullScanActive {
+		t.Fatal("expected FullScanActive=false before scan")
+	}
+
+	sink.mu.Lock()
+	startIdx := len(sink.events)
+	sink.mu.Unlock()
+
+	if !call(eng, func(r chan bool) any { return msgFullScanBegin{reply: r} }) {
+		t.Fatal("expected msgFullScanBegin to succeed")
+	}
+	if !eng.GlobalStatus().FullScanActive {
+		t.Fatal("expected GlobalStatus().FullScanActive=true while scan active")
+	}
+	call(eng, func(r chan ack) any { return msgFullScanEnd{reply: r} })
+	if eng.GlobalStatus().FullScanActive {
+		t.Fatal("expected GlobalStatus().FullScanActive=false after scan end")
+	}
+
+	if err := eng.runFullScan(ctx); err != nil {
+		t.Fatalf("runFullScan: %v", err)
+	}
+
+	sink.mu.Lock()
+	events := slices.Clone(sink.events[startIdx:])
+	sink.mu.Unlock()
+
+	var sawTrue, sawFalseAfterTrue bool
+	for _, ev := range events {
+		if ev.FullScanActive {
+			sawTrue = true
+		} else if sawTrue {
+			sawFalseAfterTrue = true
+		}
+	}
+	if !sawTrue || !sawFalseAfterTrue {
+		t.Fatalf("expected FullScanActive true->false transitions in sink events, got %+v", events)
+	}
+}
+
+func TestSyncStatusSnapshotFailingPathsAndAccountCheckPending(t *testing.T) {
+	now := time.UnixMilli(1_700_000_000_000)
+	eng := NewEngine(EngineDeps{
+		Vault: newFakeVault(),
+		Drive: newFakeDrive(),
+		Auth:  &fakeAuth{token: "refresh-tok"},
+		Store: syncstate.NewMemoryStore(),
+		Sink:  &fakeSink{},
+		Now:   func() time.Time { return now },
+	})
+	t.Cleanup(eng.Close)
+
+	snap0 := eng.GetStatusSnapshot()
+	if snap0.FailingPaths == nil || len(snap0.FailingPaths) != 0 {
+		t.Fatalf("expected non-nil empty FailingPaths initially, got %#v", snap0.FailingPaths)
+	}
+	if snap0.AccountCheckPending {
+		t.Fatal("expected AccountCheckPending=false initially")
+	}
+
+	eng.setLoginPending(true)
+	if !eng.GetStatusSnapshot().AccountCheckPending {
+		t.Fatal("expected AccountCheckPending=true while loginPending")
+	}
+	eng.setLoginPending(false)
+	if eng.GetStatusSnapshot().AccountCheckPending {
+		t.Fatal("expected AccountCheckPending=false after clearing loginPending")
+	}
+
+	failTask := func(p string, msg string) {
+		task := &SyncTask{Kind: TaskSync, Path: p}
+		eng.finishJob(context.Background(), task, errors.New(msg))
+	}
+
+	// below retryWarnAfter (2 attempts) must be omitted.
+	failTask("below.md", "transient-1")
+	failTask("below.md", "transient-2")
+
+	// z.md has 3 attempts; a.md has 4 attempts -> sorted ascending (a.md, z.md).
+	failTask("z.md", "z-err-1")
+	failTask("z.md", "z-err-2")
+	failTask("z.md", "z-err-3")
+
+	failTask("a.md", "a-err-1")
+	failTask("a.md", "a-err-2")
+	failTask("a.md", "a-err-3")
+	failTask("a.md", "a-err-4")
+
+	snap := eng.GetStatusSnapshot()
+	if len(snap.FailingPaths) != 2 {
+		t.Fatalf("expected 2 failing paths, got %+v", snap.FailingPaths)
+	}
+	if snap.FailingPaths[0].Path != "a.md" ||
+		snap.FailingPaths[0].Attempts != 4 ||
+		snap.FailingPaths[0].LastError != "a-err-4" ||
+		snap.FailingPaths[0].NextRetryAtMs <= now.UnixMilli() {
+		t.Fatalf("unexpected first failing path entry: %+v", snap.FailingPaths[0])
+	}
+	if snap.FailingPaths[1].Path != "z.md" ||
+		snap.FailingPaths[1].Attempts != 3 ||
+		snap.FailingPaths[1].LastError != "z-err-3" ||
+		snap.FailingPaths[1].NextRetryAtMs <= now.UnixMilli() {
+		t.Fatalf("unexpected second failing path entry: %+v", snap.FailingPaths[1])
+	}
+
+	// Success removes a.md from FailingPaths.
+	eng.finishJob(context.Background(), &SyncTask{Kind: TaskSync, Path: "a.md"}, nil)
+	snapAfter := eng.GetStatusSnapshot()
+	if len(snapAfter.FailingPaths) != 1 || snapAfter.FailingPaths[0].Path != "z.md" {
+		t.Fatalf("expected only z.md after a.md succeeded, got %+v", snapAfter.FailingPaths)
+	}
+}
+
+func TestB214PausedNotices(t *testing.T) {
+	ctx := context.Background()
+	store := syncstate.NewMemoryStore()
+	if err := store.PutMeta(ctx, syncstate.MetaKeyEngineState, syncstate.EngineStateMeta{Paused: true}); err != nil {
+		t.Fatal(err)
+	}
+	eng, _, _, _, sink := newTestEngineWithStore(t, store)
+	if err := eng.Start(ctx, settings.DefaultSettings(), "MyVault", false); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	notices := noticesOf(sink)
+	if !strings.Contains(notices, "Sync status or the command palette") || strings.Contains(notices, "in Settings") {
+		t.Fatalf("unexpected pauseNoticeMessage: %q", notices)
+	}
+
+	sink.mu.Lock()
+	sink.notices = nil
+	sink.mu.Unlock()
+
+	cfg := settings.DefaultSettings()
+	cfg.SyncRootFolder = "OtherFolder"
+	if err := eng.UpdateSettings(ctx, cfg); err != nil {
+		t.Fatalf("UpdateSettings while paused: %v", err)
+	}
+	want := "Sync root folder updated and local sync baselines reset. Sync is paused; run Resume sync to continue."
+	if got := noticesOf(sink); !strings.Contains(got, want) {
+		t.Fatalf("expected paused UpdateSettings notice %q, got %q", want, got)
+	}
+}
+
 func TestFindDriveFilesAtPathDiscoversUncachedSubfoldersWithoutCreating(t *testing.T) {
 	ctx := context.Background()
 

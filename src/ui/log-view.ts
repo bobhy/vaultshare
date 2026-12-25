@@ -12,6 +12,10 @@ import type { LogEntry } from '../settings.generated';
 /** Unique Obsidian view type identifier for the VaultShare sync log panel. */
 export const VIEW_TYPE_LOG_VIEW = 'vaultshare-log-view';
 
+const DEFAULT_LOG_HORIZON = 500;
+const VALID_SEVERITIES = new Set(['DEBUG', 'INFO', 'WARNING', 'ERROR']);
+const streamRefCounts = new WeakMap<object, number>();
+
 /** Severity level rank helper matching Go's `severityRank` semantics. */
 export function severityRank(sev: string): number {
 	switch (sev) {
@@ -51,12 +55,15 @@ export function formatLogLine(entry: LogEntry): string {
 export class LogView extends ItemView {
 	private readonly plugin: VaultSharePlugin;
 	private listEl: HTMLElement | null = null;
+	private emptyEl: HTMLElement | null = null;
 	private pauseBtn: ButtonComponent | null = null;
 	private minSeverity = 'INFO';
 	private entries: LogEntry[] = [];
+	private rowByEntry = new WeakMap<LogEntry, HTMLElement>();
 	private paused = false;
 	private streamConnected = false;
 	private connecting = false;
+	private hasStreamRef = false;
 
 	/** Creates a sync log workspace view bound to `plugin`. */
 	constructor(leaf: WorkspaceLeaf, plugin: VaultSharePlugin) {
@@ -84,6 +91,12 @@ export class LogView extends ItemView {
 		const { contentEl } = this;
 		contentEl.empty();
 		contentEl.addClass('vaultshare-view');
+
+		const configuredSeverity = this.plugin.settings?.logMinSeverity;
+		this.minSeverity =
+			typeof configuredSeverity === 'string' && VALID_SEVERITIES.has(configuredSeverity)
+				? configuredSeverity
+				: 'INFO';
 
 		const header = contentEl.createDiv({ cls: 'vaultshare-view-header' });
 		header.createEl('h4', { text: 'Sync log' });
@@ -134,12 +147,15 @@ export class LogView extends ItemView {
 			.setButtonText('Clear')
 			.onClick(() => {
 				this.entries = [];
+				this.rowByEntry = new WeakMap<LogEntry, HTMLElement>();
 				this.renderEntries();
 			});
 
 		this.listEl = contentEl.createDiv({ cls: 'vaultshare-log-list' });
+		this.emptyEl = null;
 		this.streamConnected = false;
 		this.connecting = false;
+		this.hasStreamRef = false;
 
 		const bridge = this.plugin.getBridge();
 		if (!bridge) {
@@ -149,11 +165,7 @@ export class LogView extends ItemView {
 
 		this.registerEvent(
 			bridge.on('logEntry', (entry) => {
-				this.entries.push(entry);
-				if (this.entries.length > 500) {
-					this.entries = this.entries.slice(this.entries.length - 500);
-				}
-				this.renderEntries();
+				this.appendLiveEntry(entry);
 			}),
 		);
 		this.registerEvent(
@@ -171,19 +183,56 @@ export class LogView extends ItemView {
 
 	/** Disables live log streaming from Go when the panel closes. */
 	async onClose(): Promise<void> {
-		const wasConnected = this.streamConnected;
+		this.listEl = null;
+		this.emptyEl = null;
+		this.pauseBtn = null;
 		this.streamConnected = false;
 		this.connecting = false;
 		const bridge = this.plugin.getBridge();
-		if (bridge && wasConnected && this.plugin.isEngineStarted()) {
-			try {
-				await bridge.setLogStream(false);
-			} catch {
-				// Bridge may already be unloading.
-			}
+		await this.releaseStreamRef(bridge, this.plugin.isEngineStarted());
+	}
+
+	private getHorizon(): number {
+		const raw = this.plugin.settings?.logHorizon;
+		if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+			return Math.trunc(raw);
 		}
-		this.listEl = null;
-		this.pauseBtn = null;
+		return DEFAULT_LOG_HORIZON;
+	}
+
+	private acquireStreamRef(bridge: object): boolean {
+		if (this.hasStreamRef) {
+			return false;
+		}
+		const prev = streamRefCounts.get(bridge) ?? 0;
+		streamRefCounts.set(bridge, prev + 1);
+		this.hasStreamRef = true;
+		return prev === 0;
+	}
+
+	private async releaseStreamRef(
+		bridge: ReturnType<VaultSharePlugin['getBridge']>,
+		disableIfZero: boolean,
+	): Promise<void> {
+		if (!this.hasStreamRef || !bridge) {
+			this.hasStreamRef = false;
+			return;
+		}
+		this.hasStreamRef = false;
+		const prev = streamRefCounts.get(bridge) ?? 0;
+		const next = Math.max(0, prev - 1);
+		if (next === 0) {
+			streamRefCounts.delete(bridge);
+			if (disableIfZero) {
+				try {
+					await bridge.setLogStream(false);
+				} catch {
+					// Bridge may already be unloading.
+				}
+			}
+		} else {
+			streamRefCounts.set(bridge, next);
+		}
 	}
 
 	private async connectToStream(): Promise<void> {
@@ -193,7 +242,7 @@ export class LogView extends ItemView {
 		const bridge = this.plugin.getBridge();
 		if (!bridge || !this.plugin.isEngineStarted()) {
 			this.listEl.empty();
-			this.listEl.createDiv({
+			this.emptyEl = this.listEl.createDiv({
 				cls: 'vaultshare-muted',
 				text: 'Waiting for sync engine to start...',
 			});
@@ -201,6 +250,7 @@ export class LogView extends ItemView {
 		}
 
 		this.connecting = true;
+		let acquiredHere = false;
 		try {
 			const [snap, initial] = await Promise.all([
 				bridge.getStatusSnapshot(),
@@ -211,13 +261,30 @@ export class LogView extends ItemView {
 			}
 			this.paused = snap.paused;
 			this.pauseBtn?.setButtonText(this.paused ? 'Resume' : 'Pause');
-			this.entries = initial;
+			const horizon = this.getHorizon();
+			this.entries =
+				initial.length > horizon
+					? initial.slice(initial.length - horizon)
+					: initial;
 			this.renderEntries();
-			await bridge.setLogStream(true);
+
+			const shouldEnable = this.acquireStreamRef(bridge);
+			acquiredHere = true;
+			if (shouldEnable) {
+				await bridge.setLogStream(true);
+			}
+			if (!this.listEl) {
+				await this.releaseStreamRef(bridge, this.plugin.isEngineStarted());
+				return;
+			}
 			this.streamConnected = true;
 		} catch (err: unknown) {
+			if (acquiredHere) {
+				await this.releaseStreamRef(bridge, false);
+			}
 			if (this.listEl) {
 				this.listEl.empty();
+				this.emptyEl = null;
 				const msg = err instanceof Error ? err.message : String(err);
 				this.listEl.createDiv({ cls: 'vaultshare-error', text: `Failed to load logs: ${msg}` });
 			}
@@ -231,35 +298,76 @@ export class LogView extends ItemView {
 		return this.entries.filter((e) => severityRank(e.severity) >= minRank);
 	}
 
+	private appendLiveEntry(entry: LogEntry): void {
+		this.entries.push(entry);
+		const horizon = this.getHorizon();
+		while (this.entries.length > horizon) {
+			const oldest = this.entries.shift()!;
+			const oldRow = this.rowByEntry.get(oldest);
+			if (oldRow) {
+				oldRow.remove();
+				this.rowByEntry.delete(oldest);
+			}
+		}
+		if (!this.listEl) {
+			return;
+		}
+		if (severityRank(entry.severity) >= severityRank(this.minSeverity)) {
+			if (this.emptyEl) {
+				this.emptyEl.remove();
+				this.emptyEl = null;
+			}
+			const row = this.createRowElement(entry);
+			if (this.listEl.firstChild && this.listEl.firstChild !== row) {
+				this.listEl.insertBefore(row, this.listEl.firstChild);
+			}
+		} else if (this.listEl.childElementCount === 0 && !this.emptyEl) {
+			this.emptyEl = this.listEl.createDiv({
+				cls: 'vaultshare-muted',
+				text: 'No matching log entries.',
+			});
+		}
+	}
+
 	private renderEntries(): void {
 		if (!this.listEl) {
 			return;
 		}
 		this.listEl.empty();
+		this.emptyEl = null;
+		this.rowByEntry = new WeakMap<LogEntry, HTMLElement>();
 		const filtered = this.filteredEntries();
 		if (filtered.length === 0) {
-			this.listEl.createDiv({ cls: 'vaultshare-muted', text: 'No matching log entries.' });
+			this.emptyEl = this.listEl.createDiv({
+				cls: 'vaultshare-muted',
+				text: 'No matching log entries.',
+			});
 			return;
 		}
 
 		for (let i = filtered.length - 1; i >= 0; i--) {
-			const e = filtered[i]!;
-			const row = this.listEl.createDiv({
-				cls: `vaultshare-log-row sev-${e.severity.toLowerCase()}`,
-			});
-			const ts = new Date(e.timestampMs).toLocaleTimeString();
-			const msg = e.message.replace(/\s+/g, ' ').trim();
-			const detail = e.detail ? e.detail.replace(/\s+/g, ' ').trim() : '';
-			row.createSpan({ cls: 'vaultshare-log-time', text: ts });
-			row.createSpan({ cls: 'vaultshare-log-sev', text: e.severity });
-			row.createSpan({
-				cls: 'vaultshare-log-msg',
-				text: detail ? `${msg}: ` : msg,
-			});
-			if (detail) {
-				row.createSpan({ cls: 'vaultshare-log-detail', text: detail });
-			}
-			row.setAttribute('title', formatLogMessage(e));
+			this.createRowElement(filtered[i]!);
 		}
+	}
+
+	private createRowElement(e: LogEntry): HTMLElement {
+		const row = this.listEl!.createDiv({
+			cls: `vaultshare-log-row sev-${e.severity.toLowerCase()}`,
+		});
+		const ts = new Date(e.timestampMs).toLocaleTimeString();
+		const msg = e.message.replace(/\s+/g, ' ').trim();
+		const detail = e.detail ? e.detail.replace(/\s+/g, ' ').trim() : '';
+		row.createSpan({ cls: 'vaultshare-log-time', text: ts });
+		row.createSpan({ cls: 'vaultshare-log-sev', text: e.severity });
+		row.createSpan({
+			cls: 'vaultshare-log-msg',
+			text: detail ? `${msg}: ` : msg,
+		});
+		if (detail) {
+			row.createSpan({ cls: 'vaultshare-log-detail', text: detail });
+		}
+		row.setAttribute('title', formatLogMessage(e));
+		this.rowByEntry.set(e, row);
+		return row;
 	}
 }

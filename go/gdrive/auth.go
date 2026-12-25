@@ -13,8 +13,8 @@ import (
 	"time"
 )
 
-// DefaultRelayBaseURL is the shared Cloudflare OAuth relay operated by vault-share.
-const DefaultRelayBaseURL = "https://vault-share-auth.bob-hyman.workers.dev"
+// DefaultRelayBaseURL is the Cloudflare OAuth relay operated for VaultShare.
+const DefaultRelayBaseURL = "https://vaultshare-auth.bob-hyman.workers.dev"
 
 const (
 	proactiveRefreshWindow = 60 * time.Second

@@ -27,6 +27,12 @@ export class ReconcileView extends ItemView {
 	private selectedPath: string | null = null;
 	private previewCache = new Map<string, GetConflictContentResult>();
 	private busy = false;
+	private loading = false;
+	private reloadRequested = false;
+	private lastConflictsJson: string | null = null;
+	private previewGen = 0;
+	private armedDeletePath: string | null = null;
+	private armedBulkDeleteKey: string | null = null;
 
 	/** Creates a conflict reconciliation view bound to `plugin`. */
 	constructor(leaf: WorkspaceLeaf, plugin: VaultSharePlugin) {
@@ -63,6 +69,8 @@ export class ReconcileView extends ItemView {
 			.setButtonText('Refresh')
 			.onClick(() => {
 				this.previewCache.clear();
+				this.previewGen++;
+				this.lastConflictsJson = null;
 				void this.loadConflicts();
 			});
 
@@ -74,7 +82,9 @@ export class ReconcileView extends ItemView {
 		if (bridge) {
 			this.registerEvent(
 				bridge.on('globalStatus', () => {
-					void this.loadConflicts();
+					if (!this.busy) {
+						void this.loadConflicts();
+					}
 				}),
 			);
 		}
@@ -87,16 +97,59 @@ export class ReconcileView extends ItemView {
 		this.listEl = null;
 		this.detailEl = null;
 		this.previewCache.clear();
+		this.previewGen++;
+		this.lastConflictsJson = null;
+		this.armedDeletePath = null;
+		this.armedBulkDeleteKey = null;
+		this.reloadRequested = false;
 		return Promise.resolve();
 	}
 
 	private async loadConflicts(): Promise<void> {
+		if (!this.listEl || !this.detailEl) {
+			return;
+		}
+		if (this.loading) {
+			this.reloadRequested = true;
+			return;
+		}
+		this.loading = true;
+		try {
+			do {
+				this.reloadRequested = false;
+				await this.fetchAndRenderConflicts();
+			} while (this.reloadRequested && this.listEl && this.detailEl);
+		} finally {
+			this.loading = false;
+		}
+	}
+
+	private async fetchAndRenderConflicts(): Promise<void> {
+		if (!this.listEl || !this.detailEl) {
+			return;
+		}
 		const bridge = this.plugin.getBridge();
-		if (!bridge || !this.listEl || !this.detailEl) {
+		if (!bridge || !this.plugin.isEngineStarted()) {
+			this.listEl.empty();
+			this.detailEl.empty();
+			this.detailEl.createDiv({
+				cls: 'vaultshare-muted',
+				text: 'Waiting for sync engine to start...',
+			});
+			this.lastConflictsJson = null;
 			return;
 		}
 		try {
-			this.conflicts = await bridge.listConflicts();
+			const nextConflicts = await bridge.listConflicts();
+			if (!this.listEl || !this.detailEl) {
+				return;
+			}
+			const nextJson = JSON.stringify(nextConflicts);
+			if (nextJson === this.lastConflictsJson) {
+				return;
+			}
+			this.conflicts = nextConflicts;
+			this.lastConflictsJson = nextJson;
 			if (
 				this.selectedPath &&
 				!this.conflicts.some((c) => c.path === this.selectedPath)
@@ -106,8 +159,23 @@ export class ReconcileView extends ItemView {
 			if (!this.selectedPath && this.conflicts.length > 0) {
 				this.selectedPath = this.conflicts[0]!.path;
 			}
+			if (
+				this.armedDeletePath &&
+				(!this.conflicts.some((c) => c.path === this.armedDeletePath) ||
+					this.armedDeletePath !== this.selectedPath)
+			) {
+				this.armedDeletePath = null;
+			}
+			const missingKey = this.missingConflictsKey(this.conflicts);
+			if (!missingKey || missingKey !== this.armedBulkDeleteKey) {
+				this.armedBulkDeleteKey = null;
+			}
 			this.render();
 		} catch (err: unknown) {
+			if (!this.listEl || !this.detailEl) {
+				return;
+			}
+			this.lastConflictsJson = null;
 			const msg = err instanceof Error ? err.message : String(err);
 			this.detailEl.empty();
 			this.detailEl.createDiv({
@@ -115,6 +183,11 @@ export class ReconcileView extends ItemView {
 				text: `Failed to load conflicts: ${msg}`,
 			});
 		}
+	}
+
+	private missingConflictsKey(items: readonly ConflictItem[]): string {
+		const missing = items.filter((c) => c.kind === 'missing');
+		return missing.length > 1 ? missing.map((c) => c.path).join('\0') : '';
 	}
 
 	private render(): void {
@@ -143,9 +216,37 @@ export class ReconcileView extends ItemView {
 			row.createDiv({ cls: 'vaultshare-reconcile-path', text: item.path });
 			row.createSpan({ cls: 'vaultshare-badge', text: item.kind });
 			row.addEventListener('click', () => {
-				this.selectedPath = item.path;
-				this.render();
+				if (this.selectedPath !== item.path) {
+					this.selectedPath = item.path;
+					this.armedDeletePath = null;
+					this.render();
+				}
 			});
+		}
+
+		const missingConflicts = this.conflicts.filter((c) => c.kind === 'missing');
+		if (missingConflicts.length > 1) {
+			const missingKey = this.missingConflictsKey(this.conflicts);
+			const isBulkArmed = this.armedBulkDeleteKey === missingKey;
+			const bulkBar = this.listEl.createDiv({ cls: 'vaultshare-toolbar' });
+			const bulkBtn = new ButtonComponent(bulkBar)
+				.setButtonText(
+					isBulkArmed
+						? `Confirm delete ${missingConflicts.length} files`
+						: `Apply all ${missingConflicts.length} deletions`,
+				)
+				.onClick(() => {
+					if (this.armedBulkDeleteKey !== missingKey) {
+						this.armedBulkDeleteKey = missingKey;
+						this.render();
+						return;
+					}
+					this.armedBulkDeleteKey = null;
+					void this.runBulkDelete(missingConflicts);
+				});
+			if (isBulkArmed) {
+				bulkBtn.setDestructive();
+			}
 		}
 
 		const activeIdx = this.conflicts.findIndex((c) => c.path === this.selectedPath);
@@ -171,6 +272,7 @@ export class ReconcileView extends ItemView {
 				.onClick(() => {
 					const prev = (idx - 1 + this.conflicts.length) % this.conflicts.length;
 					this.selectedPath = this.conflicts[prev]!.path;
+					this.armedDeletePath = null;
 					this.render();
 				});
 			new ButtonComponent(navButtons)
@@ -178,6 +280,7 @@ export class ReconcileView extends ItemView {
 				.onClick(() => {
 					const next = (idx + 1) % this.conflicts.length;
 					this.selectedPath = this.conflicts[next]!.path;
+					this.armedDeletePath = null;
 					this.render();
 				});
 		}
@@ -224,12 +327,21 @@ export class ReconcileView extends ItemView {
 					void this.resolveCandidate(item.path, 'merge');
 				});
 		}
-		new ButtonComponent(deleteRow)
-			.setButtonText('Delete everywhere')
-			.setDestructive()
+		const isDeleteArmed = this.armedDeletePath === item.path;
+		const deleteBtn = new ButtonComponent(deleteRow)
+			.setButtonText(isDeleteArmed ? 'Confirm delete' : 'Delete everywhere')
 			.onClick(() => {
+				if (this.armedDeletePath !== item.path) {
+					this.armedDeletePath = item.path;
+					this.render();
+					return;
+				}
+				this.armedDeletePath = null;
 				void this.resolveCandidate(item.path, 'delete');
 			});
+		if (isDeleteArmed) {
+			deleteBtn.setDestructive();
+		}
 	}
 
 	private renderCandidateCard(item: ConflictItem, cand: ConflictCandidate): void {
@@ -252,11 +364,21 @@ export class ReconcileView extends ItemView {
 				void this.loadPreview(item.path, cand, cacheKey);
 			});
 
+		const actionLabel =
+			cand.source === 'local'
+				? 'Keep local'
+				: cand.trashed
+					? 'Restore Drive version'
+					: 'Keep Drive';
+		const driveFileId =
+			cand.source === 'local'
+				? primaryLiveDriveFileId(item.candidates)
+				: cand.fileId;
 		new ButtonComponent(btns)
-			.setButtonText(cand.source === 'local' ? 'Keep local' : 'Keep Drive')
+			.setButtonText(actionLabel)
 			.setCta()
 			.onClick(() => {
-				void this.resolveCandidate(item.path, cand.source, cand.fileId);
+				void this.resolveCandidate(item.path, cand.source, driveFileId);
 			});
 
 		card.createDiv({
@@ -284,18 +406,27 @@ export class ReconcileView extends ItemView {
 		cacheKey: string,
 	): Promise<void> {
 		const bridge = this.plugin.getBridge();
-		if (!bridge) {
+		if (!bridge || !this.listEl || !this.detailEl || !this.plugin.isEngineStarted()) {
 			return;
 		}
+		const gen = this.previewGen;
 		try {
 			const res = await bridge.getConflictContent({
 				path,
 				source: cand.source,
 				fileId: cand.fileId,
 			});
+			if (!this.listEl || !this.detailEl || gen !== this.previewGen) {
+				return;
+			}
 			this.previewCache.set(cacheKey, res);
-			this.render();
+			if (this.selectedPath === path) {
+				this.render();
+			}
 		} catch (err: unknown) {
+			if (!this.listEl || !this.detailEl || gen !== this.previewGen) {
+				return;
+			}
 			const msg = err instanceof Error ? err.message : String(err);
 			new Notice(`Failed to load preview: ${msg}`, 0);
 		}
@@ -310,16 +441,24 @@ export class ReconcileView extends ItemView {
 			return;
 		}
 		const bridge = this.plugin.getBridge();
-		if (!bridge) {
+		if (!bridge || !this.listEl || !this.detailEl || !this.plugin.isEngineStarted()) {
 			return;
 		}
 		this.busy = true;
 		try {
 			await bridge.resolveVersionConflict({ path, winner, driveFileId });
+			if (!this.listEl || !this.detailEl) {
+				return;
+			}
 			this.previewCache.clear();
+			this.previewGen++;
+			this.lastConflictsJson = null;
 			new Notice(`Resolved ${path} (${winner}).`);
 			await this.loadConflicts();
 		} catch (err: unknown) {
+			if (!this.listEl || !this.detailEl) {
+				return;
+			}
 			const msg = err instanceof Error ? err.message : String(err);
 			new Notice(`Resolution failed: ${msg}`, 0);
 		} finally {
@@ -327,18 +466,76 @@ export class ReconcileView extends ItemView {
 		}
 	}
 
-	private async runClearMarkers(path: string): Promise<void> {
-		const bridge = this.plugin.getBridge();
-		if (!bridge) {
+	private async runBulkDelete(targets: readonly ConflictItem[]): Promise<void> {
+		if (this.busy) {
 			return;
 		}
+		const bridge = this.plugin.getBridge();
+		if (!bridge || !this.listEl || !this.detailEl || !this.plugin.isEngineStarted()) {
+			return;
+		}
+		this.busy = true;
+		const failures: string[] = [];
+		let deleted = 0;
+		try {
+			for (const c of targets) {
+				if (!this.listEl || !this.detailEl || !this.plugin.isEngineStarted()) {
+					break;
+				}
+				try {
+					await bridge.resolveVersionConflict({ path: c.path, winner: 'delete' });
+					deleted++;
+				} catch (err: unknown) {
+					const msg = err instanceof Error ? err.message : String(err);
+					failures.push(`${c.path}: ${msg}`);
+				}
+			}
+			if (!this.listEl || !this.detailEl) {
+				return;
+			}
+			this.previewCache.clear();
+			this.previewGen++;
+			this.lastConflictsJson = null;
+			if (failures.length > 0) {
+				new Notice(`Bulk delete failed for ${failures.length} file(s): ${failures.join('; ')}`, 0);
+			} else if (deleted > 0) {
+				new Notice(`Deleted ${deleted} file(s) everywhere.`);
+			}
+			if (this.plugin.isEngineStarted()) {
+				await this.loadConflicts();
+			}
+		} finally {
+			this.busy = false;
+		}
+	}
+
+	private async runClearMarkers(path: string): Promise<void> {
+		if (this.busy) {
+			return;
+		}
+		const bridge = this.plugin.getBridge();
+		if (!bridge || !this.listEl || !this.detailEl || !this.plugin.isEngineStarted()) {
+			return;
+		}
+		this.busy = true;
 		try {
 			await bridge.clearMarkerConflict(path);
+			if (!this.listEl || !this.detailEl) {
+				return;
+			}
+			this.previewCache.clear();
+			this.previewGen++;
+			this.lastConflictsJson = null;
 			new Notice(`Cleared conflict marker flag on ${path}.`);
 			await this.loadConflicts();
 		} catch (err: unknown) {
+			if (!this.listEl || !this.detailEl) {
+				return;
+			}
 			const msg = err instanceof Error ? err.message : String(err);
 			new Notice(`Cannot mark resolved: ${msg}`, 0);
+		} finally {
+			this.busy = false;
 		}
 	}
 
@@ -349,9 +546,21 @@ export class ReconcileView extends ItemView {
 			return;
 		}
 		const leaf = this.app.workspace.getLeaf('tab');
-		await leaf.openFile(af);
+		await leaf.openFile(af, { state: { mode: 'source', source: true } });
 		if (leaf.view instanceof MarkdownView && leaf.view.editor) {
 			this.plugin.getMarkerNavigator().navigateForward(leaf.view.editor, leaf.view);
 		}
 	}
+}
+
+function primaryLiveDriveFileId(candidates: readonly ConflictCandidate[]): string | undefined {
+	let best: string | undefined;
+	for (const c of candidates) {
+		if (c.source === 'drive' && !c.trashed && c.fileId) {
+			if (best === undefined || c.fileId < best) {
+				best = c.fileId;
+			}
+		}
+	}
+	return best;
 }

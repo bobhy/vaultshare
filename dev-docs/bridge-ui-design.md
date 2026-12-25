@@ -9,13 +9,13 @@ Note: `manifest.json` has `minAppVersion: "1.13.0"` and `isDesktopOnly: false` (
 1. `onload()`:
    - Run `isLegacyVaultShareEnabled(app)` (see `src/auth/oauth.ts`). If legacy `vault-share` is enabled, display a persistent
      Notice (`new Notice(msg, 0)`) and abort initialization (remain dormant: no protocol handler, no Vault listeners, no Wasm load).
-   - Load settings merged with `DEFAULT_SETTINGS`, register `vault-share-auth` protocol handler, CM6 extensions (`conflictHighlightExtension` and
+   - Load settings merged with `DEFAULT_SETTINGS`, register `vaultshare-auth` protocol handler (`OAUTH_PROTOCOL_ACTION`), CM6 extensions (`conflictHighlightExtension` and
      `openFileLockExtension`, an empty lock compartment), views (`SyncStatusView`, `LogView`, `ReconcileView`), commands, global indicator, and
      declarative `PluginSettingTab`.
-   - Defer Wasm instantiation until `app.workspace.onLayoutReady(...)` so Obsidian startup is never blocked.
+   - Defer Wasm instantiation until `app.workspace.onLayoutReady(...)` so Obsidian startup is never blocked; track `unloaded` and `engineStarted` flags so async startup/unload races never register watchers or invoke RPCs on a torn-down bridge.
 2. `onLayoutReady()`:
-   - Initialize `GoWasmBridge`, inject `window.__vaultshareHost`, call `bridge.start(settings)` (loads DB, secret token, starts engine).
-   - Register `vault` events (`create`, `modify`, `delete`, `rename`), `workspace.on('file-open')`, `document` `visibilitychange`, and
+   - Initialize `GoWasmBridge`, inject `window.__vaultshareHost`, call `bridge.start(settings)` (loads DB, secret token, starts engine), set `engineStarted = true`, apply status, and call `bridge.notifyGlobalStatus(status)` so already-mounted restored views (`LogView`, `SyncStatusView`, `ReconcileView`) connect immediately.
+   - Register `vault` events (`create`, `modify` — suppressed while `locker.isLocked(file.path)` —, `delete`, `rename`), `workspace.on('file-open')`, `document` `visibilitychange`, and
      desktop (`!Platform.isMobile`) `window` `blur` / `focus` (`src/sync-triggers.ts`):
      - On `hidden`: record `hiddenAt = Date.now()`, call `bridge.setVisible(false)` first (never after the flush, so a newer visible
        state is never overwritten), then save dirty open editors (`saveOpenEditors`) before calling `bridge.flushPending({ poll: false })`.
@@ -32,7 +32,7 @@ Note: `manifest.json` has `minAppVersion: "1.13.0"` and `isDesktopOnly: false` (
    - Call `bridge.setOpenPaths(...)` once after `bridge.start`, on every `workspace.on('layout-change')`, on `workspace.on('active-leaf-change')`, and on `workspace.on('file-open')`
      (`src/ui/open-paths.ts`, filtering to currently visible leaves via `view.containerEl.isShown()`, active first; see the RPC table).
 3. `onunload()`:
-   - Call `bridge.unload()` (`__vaultshare.shutdown()`), closing IDB, canceling Go goroutines, releasing `js.Func` callbacks, deleting globals.
+   - Set `unloaded = true`, `engineStarted = false`, call `locker.unlockAll()` to remove any active overlays/input blockers and unlock CM6 compartments, close any open `InitialSyncModal`, and call `bridge.unload()` (`__vaultshare.shutdown()`), closing IDB, canceling Go goroutines, releasing `js.Func` callbacks, and deleting globals.
 
 ## 2. Go ↔ TypeScript Bridge Contract
 
@@ -72,27 +72,26 @@ Injected once before `bridge.start(...)` (zero per-API JSON fat thunks):
   `byteOffset === 0` via `js.CopyBytesToJS`/`Go`, and `Rename` uses `vault.rename` to avoid cross-note wikilink rewrites).
 - `obsidian`: `{ Notice, requestUrl }` (used by `roundtripper.go` — sets top-level `contentType` and `Content-Length: 0` on empty `PUT` — and persistent Notices `new Notice(msg, 0)`).
 - `withOpenFileLock(path: string, fn: () => Promise<void>): Promise<void>`: acquires open-file UI lock only if `path` is open in a view (Go awaits lock promise settlement before releasing callbacks).
-- `emitEvent(kind: string, jsonPayload: string): void`: wrapped in `try/catch` so TS errors never panic Go Wasm; routes `globalStatus`, `logEntry`, and `notice` to typed `GoWasmBridge.on(...)` listeners / `Notice`.
+- `emitEvent(kind: string, jsonPayload: string): void`: wrapped in `try/catch` so TS errors never panic Go Wasm; routes `globalStatus`, `logEntry`, and `notice` to typed `GoWasmBridge.on(...)` listeners / `Notice`. `GoWasmBridge.notifyGlobalStatus(ev)` triggers `globalStatus` listeners safely from TS (e.g., on startup once `engineStarted = true`).
 - Wasm packaging & lifecycle (`src/wasm/bridge.ts`): `build/plugin.wasm.gz` is bundled and inflated lazily via `DecompressionStream('gzip')`; `unload()` aborts in-flight `init()` cleanly and unexpected `go.run()` exits reset `readyPromise` and show a persistent Notice.
 
 ### Codegen (`go/cmd/gents/main.go` → `src/settings.generated.ts`)
-Extend `gents` (currently primitive-only) in Milestone 1 to emit recursive structs, slices, pointers (`omitempty` → `?:`), and maps for
-`PluginSettings`, `SyncStatusSnapshot`, `GlobalStatusEvent`, `LogEntry`, `ConflictItem`, `DEFAULT_SETTINGS`, and `SETTINGS_LIMITS` (the
+`gents` emits recursive structs, slices, pointers (`omitempty` → `?:`), and maps for
+`PluginSettings`, `SyncStatusSnapshot` (including `accountCheckPending`, `failingPaths`), `GlobalStatusEvent` (including `fullScanActive`), `LogEntry`, `ConflictItem`, `DEFAULT_SETTINGS`, and `SETTINGS_LIMITS` (the
 numeric bounds `NormalizeSettings` enforces, used as the settings controls' min/max). Never hand-edit generated TS.
 
 ## 3. Open-File Locking Overlay (`src/ui/open-file-lock.ts`)
 
 1. Go completes all Drive downloads/revision fetches **before** calling `host.withOpenFileLock(path, fn)`.
-2. TS collects **all** open leaves (`app.workspace.getLeavesOfType('markdown')` plus matching `TextFileView`s for split panes) matching
+2. TS exposes `locker.isLocked(path)` (used by `VaultSharePlugin` to suppress `vault.on('modify')` echoes from `view.save()`) and collects **all** open leaves (`app.workspace.getLeavesOfType('markdown')` plus matching `TextFileView`s for split panes) matching
    `file.path === path`:
    - If none open: invoke `await fn()` immediately with zero UI overhead.
    - If open: **first** lock the editor (`lockEditorEffect(true)`: at `Prec.highest`, `EditorView.editable.of(false)`,
-     `EditorView.contentAttributes.of({contenteditable: 'false'})` and `EditorState.readOnly.of(true)`; `editable` alone isn't enough,
-     because Obsidian's editor sets `contenteditable: "true"` through `contentAttributes`, which overrides it) and attach `"Synchronizing..."` overlay
+     `EditorView.contentAttributes.of({contenteditable: 'false'})`, and `EditorState.readOnly.of(true)`; `editable` alone isn't enough,
+     because Obsidian's editor sets `contenteditable: "true"` through `contentAttributes`, which overrides it), attach capturing DOM input blockers (`keydown`, `keypress`, `keyup`, `beforeinput`, `input`, `paste`, `drop` with `preventDefault()` + `stopPropagation()`) on each leaf's `containerEl`, and attach `"Synchronizing..."` overlay
      (`pointer-events: all`, spinner + label) on every matching leaf's `containerEl`, **then** call `await view.save()` on each so Obsidian's
      2 s `requestSave` buffer flushes before Go reads (keystrokes during the lock are blocked, not buffered).
-3. Suppress local `modify` echoes during the lock, run `await fn()` (`WriteText`/`WriteBytes`), then empty the lock compartment
-   (`lockEditorEffect(false)`) and remove overlays in `finally`. A locked editor can't hold focus (the browser drops it to the page
+3. Suppress local `modify` echoes during the lock, run `await fn()` (`WriteText`/`WriteBytes`), then clean up each handle in `finally` (each step—listener removal, `overlayEl.remove()`, `lockEditorEffect(false)`, and `restoreFocus`—wrapped in `try/catch` so one failing leaf never blocks unlocking siblings). `unlockAll()` tears down all active locks on `onunload()`. A locked editor can't hold focus (the browser drops it to the page
    body), so the last release puts focus back into the editor when its view is the active one and focus is on the body or still
    inside the view; focus the user moved elsewhere is left alone.
 4. **Early lock (1b)**: step 1 has one exception. When `popJob` pops the active file from `PriorityInteractive` and it is in
@@ -106,10 +105,10 @@ numeric bounds `NormalizeSettings` enforces, used as the settings controls' min/
 
 ## 4. Global Conflict Indicator (`src/ui/global-status-bar.ts`)
 
-- **Placement**: Single `addStatusBarItem()` on desktop; when `Platform.isMobile`, rendered as a persistent floating pill (`vaultshare-mobile-pill`, positioned above the phone navbar on `.is-phone` and bottom-right on tablet, removed on `onunload`) in addition to the mobile ribbon menu actions (since modern Obsidian Mobile hides the left `.side-dock-ribbon`).
+- **Placement**: Single `addStatusBarItem()` on desktop; when `Platform.isMobile`, rendered as a persistent floating pill (`vaultshare-mobile-pill`, positioned above the phone navbar on `.is-phone` and bottom-right on tablet, removed on `onunload`) in addition to the mobile ribbon menu actions (since modern Obsidian Mobile hides the left `.side-dock-ribbon`). All status bar and mobile pill button listeners use `plugin.registerDomEvent`.
 - **Three-part layout**:
-  - **Engine icon (left)**: shows **paused**, **running**, **needs login**, or **setup required** (`awaitingInitialSync`) (Full Scan omitted to keep it clean). Click opens/focuses `SyncStatusView` (or Settings login when `NeedsLogin`, or Initial Sync modal when `awaitingInitialSync`).
-  - **Sync (middle; on mobile its own ribbon icon)**: icon + `"Sync"` label (+ count when `pendingWork > 0`) on desktop status bar and mobile floating pill; compact icon on mobile ribbon with count shown in tooltip on hover (`"Sync"` / `"Sync (N pending)"`). **Always normal text color (`--text-normal`)** — never faint (`--text-faint`) or idle-dimmed, so the user always knows they can click to sync. Counts `GlobalStatusEvent.pendingWork` (`dirtyLocal`, debounces, deletes awaiting rename matching, queued or running tasks other than Full Scan) and reflects `catchingUp` during startup catch-up. Click opens the Initial Sync modal if `awaitingInitialSync`, otherwise runs **Sync changes** (`flushPending({ poll: true })`).
+  - **Engine icon (left)**: shows **paused**, **running** (plus `.is-scanning` and a `"Scan"` badge with `'VaultShare: syncing (full scan in progress)'` label when `ev.fullScanActive` is true), **needs login**, or **setup required** (`awaitingInitialSync`). Click opens/focuses `SyncStatusView` (or Settings login when `NeedsLogin`, or Initial Sync modal when `awaitingInitialSync`). On the mobile status ribbon icon, `'alert-triangle'` is shown only when `!ev.needsLogin && !ev.awaitingInitialSync && ev.conflictsTotal > 0` (matching click priority).
+  - **Sync (middle; on mobile its own ribbon icon)**: icon + `"Sync"` label (+ count when `pendingWork > 0`) on desktop status bar and mobile floating pill; compact icon on mobile ribbon with count shown in tooltip on hover (`"Sync"` / `"Sync (N pending)"`). **Always normal text color (`--text-normal`)** — never faint (`--text-faint`) or idle-dimmed, so the user always knows they can click to sync. Counts `GlobalStatusEvent.pendingWork` (`dirtyLocal`, debounces, deletes awaiting rename matching, queued or running tasks other than Full Scan) and reflects `catchingUp` during startup catch-up. Click opens the Initial Sync modal if `awaitingInitialSync`, otherwise runs **Sync changes** (`saveOpenEditors` + `flushPending({ poll: true })`).
   - **Conflict badge (right, hidden when `conflictsTotal === 0`)**: high-contrast pill `⚠ <N>`. Click runs `Reconcile conflicts`.
 - **Freshness**: Driven by `GlobalStatusEvent`, which Go re-checks after every coordinator message and pushes when it changed, plus the
   1-minute Go heartbeat. The pending-work count walks every queued path, so it is recomputed at most every 250 ms (and with any other
@@ -126,36 +125,35 @@ All three workspace views (**Sync status**, **Sync log**, and **Reconcile confli
 - **Start sync** is enabled immediately (clicking cancels any ongoing Drive inventory scan and calls `confirmInitialSync`); **Cancel** leaves sync on hold (`awaitingInitialSync: true`).
 
 ### `SyncStatusView` (`src/ui/sync-status-view.ts`)
-- **Layout**: Settings-matched typography (`--font-interface`, `--font-ui-medium`, `--font-ui-small`, `--background-secondary` cards). Cards appear in order: **Engine**, **Backlog and latency** (no **Flush and sync now** button; flushing lives on the **Sync** indicator and command), **Peer Devices**, **Conflicts**, **Session resolutions**, and **Full scan** (at the bottom). Each action button sits at the top right of its card: **Pause / Resume / Log in / Choose initial sync** (Engine), **Reconcile (N)** (Conflicts, when `total > 0`), and **Scan now** (Full scan).
-- **Initial-sync mass-deletion guard banner**: When `pendingInitialDeletes` is present (`>20` unmatched files awaiting confirmation), displays the count `N` and side (`local` / `Drive`) with **Move N files to trash** and **Keep files instead** (`resolveInitialDeleteGuard`).
+- **Layout**: Settings-matched typography (`--font-interface`, `--font-ui-medium`, `--font-ui-small`, `--background-secondary` cards). Cards appear in order: **Engine**, **Backlog and latency** (no **Flush and sync now** button; flushing lives on the **Sync** indicator and command), **Peer Devices**, **Conflicts**, **Repeated sync failures** (hidden when `failingPaths` is empty), **Session resolutions**, and **Full scan** (at the bottom). Each action button sits at the top right of its card: **Pause / Resume / Log in / Choose initial sync** (Engine), **Reconcile (N)** (Conflicts, when `total > 0`), and **Scan now** (Full scan).
+- **Startup & unmount guards**: `refreshSnapshot()` guards on `this.plugin.isEngineStarted()` (showing `'Waiting for sync engine to start...'` until `globalStatus` fires after engine startup) and re-checks `this.refs` after `await` in both `try` and `catch` blocks.
+- **Pending account-check & mass-deletion guard banners**: When `snap.accountCheckPending` is true, shows a warning card (`'Confirming Google account… sync is on hold until verification succeeds.'`). When `pendingInitialDeletes` is present (`>20` unmatched files awaiting confirmation), displays the count `N` and side (`local` / `Drive`) with **Move N files to trash** and **Keep files instead** (`resolveInitialDeleteGuard`).
 - **Live updates**: Subscribes to `globalStatus` events and polls `bridge.getStatusSnapshot()` every 2 s via `registerInterval` (stops in
   `onClose()`), updating values and progress in place without a **Refresh** button or DOM rebuilds.
-- **Displays**: Full Scan status + progress bar + `files/s`; High & Bulk queue counts + In-flight count; High-pri latency (`EWMA`, `Last`, `Max` tooltip); session resolution counters; conflict counts by kind (`Markers`, `Versions`, `Missing`); plus a decomposed **Peer Devices** card (table above local judgement):
+- **Displays**: Full Scan status + progress bar + `files/s`; High & Bulk queue counts + In-flight count; High-pri latency (`EWMA`, `Last`, `Max` tooltip); **Repeated sync failures** list (`path`, attempt count, `lastError` for paths at or above `retryWarnAfter = 3`); session resolution counters; conflict counts by kind (`Markers`, `Versions`, `Missing`); plus a decomposed **Peer Devices** card (table above local judgement):
   - **(a) Presence table (Drive)**: every `vsp_*` entry last observed on the sync root folder (marking `(this device)`, server-adjusted age, freshness, and decoded view paths or raw 6-char hashes; `rootVersion` is not displayed; absence or expiry on Drive is shown directly without alert styling). When `!snap.presence.localActive` and not paused/signed-out/awaiting setup, Engine shows **Engine: Idle** (button remains **Pause**), the table shows `Not checking for peers while idle.`, and the notification line shows `Notification mode: Off — window idle`.
   - **(b) Local judgement**: `Notification mode: Slow - no peers detected` / `Normal - peer(s) detected` / `Fast - sharing same view(s)`, effective `changes.list` poll interval (`Off` when `0`) and publish cadence (`quiet` / `max`, or `Paused` / `Off` when `0`), and locally tracked visible views (no redundant local active/inactive line or mismatch alert).
 
 ### `LogView` (`src/ui/log-view.ts`)
-- Ported from `../vault-share` log UI + severity filter (`DEBUG` / `INFO` / `WARNING` / `ERROR`), **Clear**, and synced **Pause / Resume**.
-- `onOpen()` fetches ring buffer via `getLogs` and enables `setLogStream(true)`; `onClose()` disables `setLogStream(false)`.
+- Ported from `../vault-share` log UI + severity filter (`DEBUG` / `INFO` / `WARNING` / `ERROR`, defaulting to `plugin.settings.logMinSeverity`), **Copy**, **Clear**, and synced **Pause / Resume**, honoring `plugin.settings.logHorizon` (default `500`).
+- **Startup & incremental updates**: Waits for `isEngineStarted()` (reconnecting automatically on `globalStatus`), hydrates the ring buffer via `getLogs`, tracks per-bridge stream reference counts (`WeakMap<object, number>`) so `setLogStream(true/false)` is sent only on `0 → 1` / `1 → 0` transitions (including cleanup if closed mid-`await`), and maps each rendered `LogEntry` in `rowByEntry` to prepend/evict single live rows without `listEl.empty()`, preserving active text selection.
 
 ### `ReconcileView` & Editor Marker Extension (`src/ui/reconcile-view.ts`, `src/ui/conflict-marker-navigator.ts`)
 - **Primary command (`Reconcile conflicts`)**: Opens/focuses a **non-modal** main-panel tab (`workspace.getLeaf('tab')`) stepping through
-  flagged conflicts (`Conflict 1 of N`, `Previous`, `Next` when more than one conflict is listed).
+  flagged conflicts (`Conflict 1 of N`, `Previous`, `Next` when more than one conflict is listed). Serializes `loadConflicts()` (`loading`/`reloadRequested`, skipping redundant `render()` when JSON is unchanged so armed confirmations are preserved across status heartbeats), guards on `isEngineStarted()`, re-checks `listEl`/`detailEl` after every `await` in `try`/`catch`, pauses auto-reload while `busy`, and cancels stale `loadPreview()` results via `previewGen`.
 - **Multi-version / missing conflicts**: Lists candidate versions (`Local` vs. `Drive`, `DriveFileID` for duplicates, `ModifiedTime`, `Size`,
-  trashed/missing flag), non-modal **Preview** (lazy-fetched via `getConflictContent`), and **Keep local** / **Keep Drive** per candidate (no
-  rename control). Below the candidates: **Merge all versions** when `ConflictItem.mergeable`, and **Delete everywhere**. Leaving the item
-  (**Next** or closing the tab) defers it with no warning needed if conflicts remain unreviewed: it stays listed.
-- **Text marker conflicts**: For `.md` notes, opens in an editor tab and jumps to the first marker via **Find next conflict**. For non-`.md`
-  text files (which Obsidian does not open natively in `MarkdownView`), `ReconcileView` omits **Open in editor**, shows a warning that the conflict markers must be resolved in an external editor, and keeps **Mark resolved**.
-- **CM6 extension** (ported from `../vault-share/src/ui/conflict-marker-navigator.ts`): Highlights conflict regions and floats a CM6 panel at the top on desktop; on mobile, mounts the same panel controls inside the floating sync pill (`GlobalStatusIndicator.setConflictBanner`) instead of at the bottom of the editor so the pill never covers them. Panel buttons: (`base`, `A1`, `A2`, ..., plus Lucide `chevron-up`/`chevron-down` icon buttons with `aria-label="Previous conflict"` / `"Next conflict"` and `×` close). Commands: **Reconcile conflicts**,
-  **Find next conflict**, **Find previous conflict**.
+  trashed/missing flag), non-modal **Preview** (lazy-fetched via `getConflictContent`), and **Keep local** (passing the primary live `driveFileId` when present) / **Keep Drive** (labeled **Restore Drive version** when `cand.trashed` is true, wired to untrash-and-pull). Below the candidates: **Merge all versions** when `ConflictItem.mergeable`, and two-step **Delete everywhere** (`Confirm delete`). When more than one `missing` conflict is listed, renders a two-step bulk **Apply all N deletions** (`Confirm delete N files`) button. Leaving the item (**Next** or closing the tab) defers it with no warning (no **Skip** button): it stays listed.
+- **Text marker conflicts**: For `.md` notes, opens in an editor tab in source mode (`{ state: { mode: 'source', source: true } }`) and jumps to the first marker via **Find next conflict**. For non-`.md`
+  text files (which Obsidian does not open natively in `MarkdownView`), `ReconcileView` omits **Open in editor**, shows a warning that the conflict markers must be resolved in an external editor, and keeps **Mark resolved** *(inline plain-marker chooser deferred post-release)*.
+- **CM6 extension** (`src/ui/conflict-marker-navigator.ts`): Highlights conflict regions and floats a CM6 panel at the top on desktop; on mobile, mounts the same panel controls inside the floating sync pill (`GlobalStatusIndicator.setConflictBanner`) instead of at the bottom of the editor so the pill never covers them. Includes an `EditorView.updateListener` that maps active block bounds on `tr.docChanged` and re-parses lines (updating both desktop and mobile banners, or dismissing with `'Conflict block was modified or removed.'` if the block disappears), resolves by `(label, index)` under a `resolving` re-entrancy guard, awaits `view.save()` before `clearMarkerConflict` (surfacing errors in a persistent Notice), strips the trailing newline cleanly on empty-segment resolution, fixes line-0 `navigateForward` initial entry and inside-block `navigateBackward`, and binds buttons via `click` only (no `touchend` scroll/double-fire). Panel buttons: (`base`, `A1`, `A2`, ..., plus Lucide `chevron-up`/`chevron-down` icon buttons with `aria-label="Previous conflict"` / `"Next conflict"` and `×` close). Commands: **Reconcile conflicts**,
+  **Find next conflict**, **Find previous conflict** *(auto-open on `file-open` deferred post-release)*.
 
 ## 6. Declarative Settings Tab (`src/settings.ts`)
 
 Path A (`minAppVersion: "1.13.0"`): implement `getSettingDefinitions()` only (no `display()`). Sentence case on all UI strings.
 - **Drive**:
   - Auth status + **Log in** / **Log out** button (`render`); visible `drive.file` limitation note.
-  - `syncRootFolder` (default sanitized vault name → `My Drive/VaultShare/<syncRootFolder>`; changing resets local sync history after confirmation).
+  - `syncRootFolder` (default sanitized vault name → `My Drive/VaultShare/<syncRootFolder>`; changing resets local sync history after two-step confirmation and emits a persistent confirmation Notice, noting when sync is paused).
   - **Trash safety check**: visible warning notice row when Obsidian's trash setting is not `.trash`. Because `Vault.getConfig` and `trashOption` are not public in `obsidian.d.ts`, defensively read `${app.vault.configDir}/app.json` via `vault.adapter.read` (treating missing `trashOption` as system trash).
   - `maxPendingRequests` slider (`SETTINGS_LIMITS`).
 - **Conflict resolution** (*Conflict rules*):
@@ -178,14 +176,13 @@ Path A (`minAppVersion: "1.13.0"`): implement `getSettingDefinitions()` only (no
   - Bounds come from `SETTINGS_LIMITS`. Declarative definitions only: `minAppVersion` is 1.13.0, so there is no `display()` fallback; `setControlValue` validates/clamps inputs and saves live via `saveSettings()` (`bridge.updateSettings(settings)`).
 - **Logging**: `logMinSeverity` dropdown, `logHorizon` number (`SETTINGS_LIMITS`).
 - **Initial synchronization**: **Reset and initialize history from file comparison** two-click destructive button labeled **Reset** (`clearAllState()`, sets `ForcePrompt: true` and opens the Initial Sync modal; also exposed via the **Reset sync history and run initial sync** command). **Pause**, **Resume**, and **Scan now** live on **Sync status** rather than Settings.
+- **About**: Displays **VaultShare version** (`this.plugin.manifest?.version ?? 'unknown'`) and **Obsidian version** (`apiVersion`) inside selectable (`user-select: text`) elements for manual copy/paste into issue reports.
 - **Sync status view**: also shows the startup catch-up (local diff plus first drain): its last and longest duration, or that it is
   running (`SyncStatusSnapshot.startupCatchUp`; done 2026-12-02).
 - Mutating custom/declarative settings calls `saveSettings()` + `bridge.updateSettings(settings)`.
 
 ## 7. Testing (`npm test` via Vitest + `npm run build && npm run lint`)
 
-- **`src/wasm/validators.test.ts` & `bridge.test.ts`**: Mocked `__vaultshare` validating all RPC payloads, `NeedsLogin` / `GlobalStatusEvent`,
-  and clean `unload()`.
-- **`src/auth/oauth.test.ts`**: State CSRF verification, protocol callback, `isLegacyVaultShareEnabled`.
-- **`src/ui/` tests**: `OpenFileLock` (non-open fast path, open-file CM6 `editable=false` + overlay cleanup on error), `GlobalStatusBar`,
-  `ConflictMarkerNavigator` (backtick + plain markers), and `SyncStatusView` (2 s polling interval stops on `onClose`).
+- **`src/wasm/validators.test.ts` & `bridge.test.ts`**: Mocked `__vaultshare` validating all RPC payloads, `NeedsLogin` / `GlobalStatusEvent` (`fullScanActive`), `SyncStatusSnapshot` (`accountCheckPending`, `failingPaths`), `notifyGlobalStatus`, and clean `unload()`.
+- **`src/auth/oauth.test.ts`**: Ephemeral ECDH P-256 + HKDF-SHA-256 + AES-GCM handoff round-trip, `sessionStorage`/`localStorage` 10-minute TTL persistence/expiry, `error`/`error_description` handling, state CSRF verification, protocol callback, `isLegacyVaultShareEnabled`.
+- **`src/ui/` tests**: `OpenFileLock` (non-open fast path, open-file CM6 `editable=false` + `readOnly` + DOM input blockers + overlay cleanup on error + `unlockAll`), `GlobalStatusBar` (`fullScanActive`, mobile ribbon priority), `LogView` (horizon/severity/incremental append/stream ref-count), `ReconcileView` (two-step delete, **Restore Drive version**, `driveFileId`, source mode, bulk delete, serialized loads), `ConflictMarkerNavigator` (backtick + plain markers, live-edit safety, `view.save()`, empty-segment newline, line-0/backward nav, click-only), and `SyncStatusView` (2 s polling interval stops on `onClose`, `accountCheckPending`, `failingPaths`).

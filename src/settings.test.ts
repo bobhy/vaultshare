@@ -6,6 +6,7 @@
  */
 
 import {
+	apiVersion,
 	type App,
 	ButtonComponent,
 	DropdownComponent,
@@ -171,6 +172,7 @@ function makeSettingTabFixture(options?: {
 	const clearAllState = vi.fn(() => Promise.resolve());
 
 	const plugin = {
+		manifest: { version: '2.3.4' },
 		settings,
 		getBridge: () => bridge,
 		getGlobalStatus: () => status,
@@ -390,7 +392,7 @@ describe('VaultShareSettingTab', () => {
 		vi.restoreAllMocks();
 	});
 
-	it('exposes the five reorganized groups and SETTINGS_LIMITS bounds', () => {
+	it('exposes the six reorganized groups and SETTINGS_LIMITS bounds', () => {
 		const fx = makeSettingTabFixture({ settings: { fullScanIntervalMin: 30 } });
 		const groups = fx.tab.getSettingDefinitions().filter(isSettingGroup);
 		expect(groups.map((g) => g.heading)).toEqual([
@@ -399,6 +401,7 @@ describe('VaultShareSettingTab', () => {
 			'Synchronization',
 			'Logging',
 			'Initial synchronization',
+			'About',
 		]);
 
 		const syncGroup = groups.find((g) => g.heading === 'Synchronization');
@@ -570,7 +573,23 @@ describe('VaultShareSettingTab', () => {
 		expect(fx.settings.syncRootFolder).toBe('RenamedVault');
 		expect(fx.saveSettings).toHaveBeenCalledTimes(1);
 		expect(getRecordedNotices()).toEqual([
-			{ message: 'Updated sync root folder.', duration: undefined },
+			{ message: 'Updated sync root folder and reset local sync history.', duration: 0 },
+		]);
+
+		// When paused, the reset notice also reminds the user how to resume.
+		resetRecordedNotices();
+		fx.bridge.trigger('globalStatus', { ...INITIAL_GLOBAL_STATUS, paused: true });
+		h.setTextInput('PausedVault');
+		applyBtn.click();
+		await flushMicrotasks();
+		applyBtn.click();
+		await flushMicrotasks();
+		expect(getRecordedNotices()).toEqual([
+			{
+				message:
+					'Updated sync root folder and reset local sync history. Sync is paused; run Resume sync to continue.',
+				duration: 0,
+			},
 		]);
 	});
 
@@ -625,5 +644,18 @@ describe('VaultShareSettingTab', () => {
 		await flushMicrotasks();
 		expect(resetBtn.textContent).toBe('Reset');
 		expect(fx.clearAllState).toHaveBeenCalledTimes(1);
+	});
+
+	it('renders VaultShare and Obsidian versions in selectable About elements', () => {
+		const fx = makeSettingTabFixture();
+		const vsHarness = makeFakeSetting();
+		fx.findCustomItem('VaultShare version')(vsHarness.setting);
+		const vsEl = vsHarness.controlEl.querySelector('.vaultshare-version-value');
+		expect(vsEl?.textContent).toBe('2.3.4');
+
+		const obsHarness = makeFakeSetting();
+		fx.findCustomItem('Obsidian version')(obsHarness.setting);
+		const obsEl = obsHarness.controlEl.querySelector('.vaultshare-version-value');
+		expect(obsEl?.textContent).toBe(apiVersion);
 	});
 });

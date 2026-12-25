@@ -16,42 +16,16 @@ Single living list of open bugs, deferred improvements, and documentation tasks.
 
 ## 2. TypeScript UI, Settings, Lifecycle & OAuth
 
-- [ ] **B4.2 (`C7`, `H19`) Fix `ConflictMarkerNavigator` live-edit safety, `view.save()` ordering, empty-segment newline, and navigation (`src/ui/conflict-marker-navigator.ts`, `src/main.ts`):**
-  - Re-parse or map conflict block ranges on document changes (`tr.docChanged`) and resolve against fresh editor lines so editing while the banner is open never overwrites wrong lines.
-  - Flush `await view.save()` before invoking `wasmBridge.clearMarkerConflict(filePath)`.
-  - Remove the trailing line break when applying an empty segment (`lines.length === 0`) so resolving an empty `base` or deletion leaves no blank line.
-  - Fix line-0 `navigateForward`, inside-block `navigateBackward`, and mobile `touchend` scroll/double-fire (use standard `click`).
-
-- [ ] **B4.3 (`H17`, `M2`, `M10`, `H21`, `H23`) Fix view restoration across restart, startup/unload races, editor save before flush, and mobile wake (`src/main.ts`, `src/ui/log-view.ts`, `src/ui/sync-status-view.ts`, `src/ui/reconcile-view.ts`):**
-  - Trigger `globalStatus` listeners after setting `this.engineStarted = true` in `startEngineAndWatchers()` so a restored `LogView` connects immediately on startup.
-  - Guard `SyncStatusView` and `ReconcileView` on `this.plugin.isEngineStarted()` before calling `bridge` RPCs, and re-check DOM refs after `await` in `catch` blocks.
-  - Register vault watchers and check unload state cleanly across `startEngineAndWatchers()`; save dirty open `TextFileView` buffers before `flushPending()` in `syncChanges()` (save-before-flush on `visibilitychange` hide, desktop `blur` settle, leave-file flush, and `longAbsence` foreground poll/local diff are now implemented).
-
-- [ ] **B4.4 (`H20`, `H22`, `H24`, `M11`, `M12`, `IR-H3`, `IR-H5`, `B2.10`/`B2.14` UI) Harden `ReconcileView`, `OpenFileLocker`, `LogView`, `GlobalStatusIndicator`, and `styles.css`:**
-  - `ReconcileView`: add two-step confirmation on **Delete everywhere**, label Drive-trashed candidates **Restore Drive version** (wired to untrash-and-pull), send `driveFileId` for **Keep local**, switch opened `.md` conflict tabs to source mode, serialize `loadConflicts()` / `loadPreview()`, and add a bulk **Apply all N deletions** action (with confirmation) for deletions held by the mass-deletion guard.
-  - `OpenFileLocker`: suppress `view.save()` modify echoes, add `EditorState.readOnly.of(true)` + keyboard event blocking on the locked container, wrap `finally` per-handle cleanup in `try/catch`, and unlock all active handles on `onunload()`.
-  - `LogView`: honor `this.plugin.settings.logHorizon` and `logMinSeverity`, append single live log rows incrementally (preserving active text selection), and ref-count active `LogView` leaves before calling `setLogStream(false)`.
-  - Status & visibility: fix mobile ribbon priority when `needsLogin && conflictsTotal > 0`, use `plugin.registerDomEvent`, add missing CSS rules in `styles.css`, surface repeat failing paths (`B2.10`) and pending account-check status (`B2.14`) in Sync Status, and refine sync-scope reset Notice wording (`B2.14`).
-
-- [ ] **B4.5 (`H16`, `M9`, `IR-M5`) Create new Google OAuth2 app, update relay, and harden OAuth flow (`src/auth/oauth.ts`, `obsidian-auth-relay`):**
-  - Create a new Google OAuth2 app (new redirect URL, evaluate Google branding verification) and eventually retire the old `vault-share` app; switch VaultShare to the new app before public release.
-  - Update the Cloudflare Worker to support V2 ephemeral ECDH P-256 + AES-GCM encrypted refresh-token handoff when `state` includes `pub`, preserving plaintext redirect for V1 clients (needs explicit go-ahead before deploying).
-  - Persist pending OAuth state/private key in `sessionStorage` / `localStorage` with a TTL so mobile WebView eviction during browser consent does not break login, and surface `params.error` / `error_description` clearly.
-
-- [ ] **Toolbar Full Scan in-progress indicator (rewrite backlog, 2026-12-02):**
-  - Show in the status indicator when a Full Scan cycle is in progress (has not returned to where this session started); report it from Go (e.g., as a field of `GlobalStatusEvent`).
-
-- [ ] **Review `obsidian-auth-relay` repo for `"vault-share"` → `"vaultShare"` naming:**
-  - Audit all `"vault-share"` references in the `obsidian-auth-relay` repo and update them to `"vaultShare"` (verify whether wire/URI identifiers such as the `vault-share-auth://` protocol handler or deployed Worker URLs must remain unchanged for client compatibility).
+*(Pre-release UI, lifecycle, conflict-navigator, and V2 OAuth items `B4.2`–`B4.5` and `A7` are complete; post-release deferred items are tracked in §5 below.)*
 
 ---
 
 ## 3. Codegen, Repo Hygiene & Documentation
 
-- [ ] **B5.4 (`H25`, `IR-M8`, Spec §5) Update `README.md` and synchronize `dev-docs/*.md`:**
+- [ ] **B5.4 (`H25`, `IR-M8`, Spec §5) Update `README.md`:**
   - Replace legacy sample-plugin references in `README.md` with VaultShare V2 commands, `.trash` recommendation, `drive.file` visibility scope, and community-store network/third-party disclosures (Google Drive API, Cloudflare relay seeing refresh tokens on every refresh, Google account requirement), keeping developer material out of user-facing sections.
   - Note in user docs (`README.md`) as an **Open Issue** (not a permanent restriction) that "no synchronization takes place while Obsidian is minimized, even though the Obsidian process is running (on Desktop)" (to be wordsmithed later).
-  - Synchronize `dev-docs/functional spec.md`, `sync-engine-design.md`, `drive-api-design.md`, `db-design.md`, and `bridge-ui-design.md` with the final V2 interfaces and behavior (and cross off the `2.1.0`-fixed Wasm unload teardown note).
+  - *(Design docs `dev-docs/functional spec.md`, `sync-engine-design.md`, `drive-api-design.md`, `db-design.md`, and `bridge-ui-design.md` are synchronized.)*
 
 ---
 

@@ -240,6 +240,10 @@ type (
 		path  string
 		reply chan int
 	}
+	// msgFailingPaths returns retry entries at or above retryWarnAfter, sorted by path.
+	msgFailingPaths struct {
+		reply chan []settings.FailingPathEntry
+	}
 	// msgRetryDue is a failed path's backoff timer firing (one-way).
 	msgRetryDue struct {
 		path string
@@ -401,6 +405,27 @@ func (c *coState) handleQueue(m any) bool {
 		} else {
 			m.reply <- 0
 		}
+	case msgFailingPaths:
+		out := make([]settings.FailingPathEntry, 0)
+		for p, r := range c.retries {
+			if r.attempts < retryWarnAfter {
+				continue
+			}
+			var nextMs int64
+			if !r.nextRetryAt.IsZero() {
+				nextMs = r.nextRetryAt.UnixMilli()
+			}
+			out = append(out, settings.FailingPathEntry{
+				Path:          p,
+				Attempts:      r.attempts,
+				LastError:     r.lastErr,
+				NextRetryAtMs: nextMs,
+			})
+		}
+		slices.SortFunc(out, func(a, b settings.FailingPathEntry) int {
+			return strings.Compare(a.Path, b.Path)
+		})
+		m.reply <- out
 	case msgRetryDue:
 		if r, ok := c.retries[m.path]; ok && r.gen == m.gen {
 			r.timer = nil
@@ -604,9 +629,11 @@ func (c *coState) settleBatch(task *SyncTask, taskErr error) string {
 
 // retryEntry is a path whose task failed and is waiting to run again.
 type retryEntry struct {
-	attempts int
-	gen      uint64
-	timer    *time.Timer
+	attempts    int
+	gen         uint64
+	timer       *time.Timer
+	lastErr     string
+	nextRetryAt time.Time
 }
 
 const (
@@ -656,6 +683,7 @@ func (c *coState) noteOutcome(task *SyncTask, taskErr error) bool {
 		c.retries[path] = r
 	}
 	r.attempts++
+	r.lastErr = taskErr.Error()
 	delay := c.armRetry(path, r)
 	if r.attempts >= retryWarnAfter {
 		c.log(settings.LogWarning, fmt.Sprintf("Sync keeps failing for %s (attempt %d); retrying in %s", path, r.attempts, delay), taskErr.Error())
@@ -670,6 +698,7 @@ func (c *coState) armRetry(path string, r *retryEntry) time.Duration {
 		r.timer.Stop()
 	}
 	delay := min(retryBaseDelay<<min(max(r.attempts-1, 0), 10), retryMaxDelay)
+	r.nextRetryAt = c.now().Add(delay)
 	c.local.timerGen++
 	r.gen = c.local.timerGen
 	co, gen := c.co, r.gen

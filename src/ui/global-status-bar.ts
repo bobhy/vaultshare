@@ -33,6 +33,7 @@ export const INITIAL_GLOBAL_STATUS: Readonly<GlobalStatusEvent> = {
 	conflictsTotal: 0,
 	pendingWork: 0,
 	catchingUp: false,
+	fullScanActive: false,
 };
 
 /**
@@ -84,7 +85,7 @@ export class GlobalStatusIndicator {
 			if (hostEl) {
 				const pill = hostEl.createDiv({ cls: 'vaultshare-status-bar vaultshare-mobile-pill' });
 				this.mobilePillEl = pill;
-				this.mountButtons(pill);
+				this.mountButtons(plugin, pill);
 				this.mobileBannerSlotEl = pill.createDiv({ cls: 'vaultshare-mobile-pill-banner is-hidden' });
 				plugin.register(() => {
 					this.mobilePillEl = null;
@@ -95,18 +96,18 @@ export class GlobalStatusIndicator {
 		} else {
 			const root = plugin.addStatusBarItem();
 			root.addClass('vaultshare-status-bar');
-			this.mountButtons(root);
+			this.mountButtons(plugin, root);
 		}
 
 		this.update(this.currentState);
 	}
 
-	private mountButtons(root: HTMLElement): void {
+	private mountButtons(plugin: Plugin, root: HTMLElement): void {
 		this.statusBtnEl = root.createEl('button', {
 			cls: 'vaultshare-status-btn clickable-icon',
 			attr: { 'aria-label': 'VaultShare sync status' },
 		});
-		this.statusBtnEl.addEventListener('click', () => {
+		plugin.registerDomEvent(this.statusBtnEl, 'click', () => {
 			if (this.currentState.needsLogin) {
 				this.callbacks.onOpenSettings();
 			} else if (this.currentState.awaitingInitialSync) {
@@ -120,7 +121,7 @@ export class GlobalStatusIndicator {
 			cls: 'vaultshare-pending clickable-icon',
 			attr: { 'aria-label': 'Sync' },
 		});
-		this.pendingEl.addEventListener('click', () => {
+		plugin.registerDomEvent(this.pendingEl, 'click', () => {
 			if (this.currentState.awaitingInitialSync) {
 				this.callbacks.onOpenInitialSync();
 			} else {
@@ -132,7 +133,7 @@ export class GlobalStatusIndicator {
 			cls: 'vaultshare-conflict-pill',
 			attr: { 'aria-label': 'Reconcile conflicts' },
 		});
-		this.conflictBadgeEl.addEventListener('click', () => {
+		plugin.registerDomEvent(this.conflictBadgeEl, 'click', () => {
 			this.callbacks.onOpenReconcile();
 		});
 	}
@@ -162,15 +163,21 @@ export class GlobalStatusIndicator {
 	/** Updates indicator icons, tooltips, and conflict pill visibility from `GlobalStatusEvent`. */
 	update(ev: GlobalStatusEvent): void {
 		this.currentState = ev;
-		const { iconName, label, cls } = describeEngineStatus(ev);
+		const { iconName, label, cls, scanning } = describeEngineStatus(ev);
 
 		if (this.statusBtnEl) {
 			this.statusBtnEl.empty();
 			setIcon(this.statusBtnEl, iconName);
+			if (scanning) {
+				this.statusBtnEl.createSpan({ cls: 'vaultshare-scan-label', text: 'Scan' });
+			}
 			this.statusBtnEl.setAttribute('aria-label', label);
 			this.statusBtnEl.setAttribute('title', label);
-			this.statusBtnEl.classList.remove('is-paused', 'is-needs-login', 'is-running');
+			this.statusBtnEl.classList.remove('is-paused', 'is-needs-login', 'is-running', 'is-scanning');
 			this.statusBtnEl.addClass(cls);
+			if (scanning) {
+				this.statusBtnEl.addClass('is-scanning');
+			}
 		}
 
 		const pending = describePendingWork(ev);
@@ -207,11 +214,12 @@ export class GlobalStatusIndicator {
 		}
 
 		if (this.mobileRibbonEl) {
-			const ribbonLabel =
-				ev.conflictsTotal > 0
-					? `${label} — ${ev.conflictsTotal} conflict(s)`
-					: label;
-			setIcon(this.mobileRibbonEl, ev.conflictsTotal > 0 ? 'alert-triangle' : iconName);
+			const showConflictIcon =
+				!ev.needsLogin && !ev.awaitingInitialSync && ev.conflictsTotal > 0;
+			const ribbonLabel = showConflictIcon
+				? `${label} — ${ev.conflictsTotal} conflict(s)`
+				: label;
+			setIcon(this.mobileRibbonEl, showConflictIcon ? 'alert-triangle' : iconName);
 			this.mobileRibbonEl.setAttribute('aria-label', ribbonLabel);
 		}
 	}
@@ -264,12 +272,14 @@ function describeEngineStatus(ev: GlobalStatusEvent): {
 	iconName: string;
 	label: string;
 	cls: string;
+	scanning: boolean;
 } {
 	if (ev.needsLogin) {
 		return {
 			iconName: 'log-in',
 			label: 'VaultShare: sign in required',
 			cls: 'is-needs-login',
+			scanning: false,
 		};
 	}
 	if (ev.awaitingInitialSync) {
@@ -277,6 +287,7 @@ function describeEngineStatus(ev: GlobalStatusEvent): {
 			iconName: 'help-circle',
 			label: 'VaultShare: initial sync setup required',
 			cls: 'is-needs-login',
+			scanning: false,
 		};
 	}
 	if (ev.paused) {
@@ -284,11 +295,21 @@ function describeEngineStatus(ev: GlobalStatusEvent): {
 			iconName: 'pause-circle',
 			label: 'VaultShare: paused',
 			cls: 'is-paused',
+			scanning: false,
+		};
+	}
+	if (ev.fullScanActive) {
+		return {
+			iconName: 'refresh-cw',
+			label: 'VaultShare: syncing (full scan in progress)',
+			cls: 'is-running',
+			scanning: true,
 		};
 	}
 	return {
 		iconName: 'refresh-cw',
 		label: 'VaultShare: syncing',
 		cls: 'is-running',
+		scanning: false,
 	};
 }

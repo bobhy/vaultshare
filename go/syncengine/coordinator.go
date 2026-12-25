@@ -840,7 +840,8 @@ func globalStatusEqual(a, b settings.GlobalStatusEvent) bool {
 		a.AwaitingInitialSync != b.AwaitingInitialSync ||
 		a.ConflictsTotal != b.ConflictsTotal ||
 		a.PendingWork != b.PendingWork ||
-		a.CatchingUp != b.CatchingUp {
+		a.CatchingUp != b.CatchingUp ||
+		a.FullScanActive != b.FullScanActive {
 		return false
 	}
 	if a.PendingInitialDeletes == nil && b.PendingInitialDeletes == nil {
@@ -877,6 +878,7 @@ func (c *coState) statusFields() settings.GlobalStatusEvent {
 		PendingInitialDeletes: pendingDel,
 		ConflictsTotal:        c.cache.ConflictCounts().Total,
 		CatchingUp:            c.h.loopsActive && c.gateClosed && !c.h.blocked() && !c.h.offline,
+		FullScanActive:        c.fullScanRunning,
 	}
 }
 

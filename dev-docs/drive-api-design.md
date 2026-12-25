@@ -13,25 +13,27 @@ The multi-client items here (stamps, `explicitlyTrashed`, the canonical-folder r
 | Decision | Choice | Consequence |
 | :--- | :--- | :--- |
 | OAuth scope | `https://www.googleapis.com/auth/drive.file` (non-sensitive) | Plugin sees only files created by this OAuth client (any device). |
-| OAuth client & relay | Reuse vault-share's client ID + Cloudflare relay | V1-created Drive files visible to V2; no new cloud setup. |
+| OAuth client & relay | Dedicated V2 Google OAuth2 app + independent `vaultshare-auth` Cloudflare Worker | Isolated V2 `obsidian://vaultshare-auth` handler and encrypted handoff; existing `vault-share-auth` Worker stays in place for V1. |
 | Auth failure | Distinct `NeedsLogin` engine state (separate from user Pause) | Re-login resumes automatically; persisted `Paused` untouched. |
 
 - **`drive.file` limitation (user-facing, must be documented)**: Files added to the sync folder via Drive web UI, Google Drive desktop, or other
   apps are invisible to `changes.list`, `files.list`, and Full Scan. The full `drive` scope is *restricted* (Google verification + security
   assessment) and is out of scope.
-- **Constants** (single source in `src/auth/constants.ts`, mirrored in Go only where needed):
-  - `GOOGLE_CLIENT_ID = '535881224719-5qvscbujq78mpvne1rp3im0cg5cdcu4c.apps.googleusercontent.com'`
-  - `RELAY_BASE_URL = 'https://vault-share-auth.bob-hyman.workers.dev'` (`/google/callback`, `/google/token/refresh`)
-  - `OAUTH_PROTOCOL_ACTION = 'vault-share-auth'` (shared with V1 → V1/V2 mutual exclusion is mandatory, see functional spec)
+- **Constants** (single source in `src/auth/constants.ts`, mirrored in `go/gdrive/auth.go` where needed):
+  - `GOOGLE_CLIENT_ID = '86246034869-p9f458b5m1h9ni22kmjoorlvjrgpme6r.apps.googleusercontent.com'`
+  - `RELAY_BASE_URL = 'https://vaultshare-auth.bob-hyman.workers.dev'` (`/google/callback`, `/google/token/refresh`)
+  - `OAUTH_PROTOCOL_ACTION = 'vaultshare-auth'` (V2-only protocol action; `LEGACY_VAULT_SHARE_PLUGIN_ID = 'vault-share'` remains enforced for V1 mutual exclusion)
 
-## 2. Login Flow (TypeScript Shell, `src/auth/oauth.ts`)
+## 2. Login Flow (TypeScript Shell, `src/auth/oauth.ts` & `obsidian-google-auth-relay`)
 
-1. Settings **Log in** button → `getAuthorizationUrl()`: `response_type=code`, `access_type=offline`, `prompt=consent`, `scope=drive.file`,
-   `redirect_uri=${RELAY_BASE_URL}/google/callback`, `state=btoa(JSON.stringify({app:'vault-share', nonce}))` (32-char crypto nonce).
-2. Open URL in system browser (`window.open(url, '_blank', 'noopener,noreferrer')`); relay exchanges the code and redirects to
-   `obsidian://vault-share-auth?...&refresh_token=...`.
-3. `registerObsidianProtocolHandler(OAUTH_PROTOCOL_ACTION, ...)` → verify `state` (one-shot) → pass refresh token to Go via
-   `bridge.setRefreshToken(token)`. TS never stores tokens itself.
+1. Settings **Log in** button (or Sync Status **Log in**) → `await OAuthFlow.startLogin()` / `await getAuthorizationUrl()`:
+   - Generates an ephemeral ECDH P-256 keypair (`crypto.subtle.generateKey`), exports raw 65-byte `pub` (`0x04 || X || Y`) and JWK `privateKeyJwk`, and creates a 32-char cryptographic `nonce`.
+   - Encodes `state = base64url(JSON.stringify({ app: 'vaultshare', nonce, pub }))` and persists `{ state, privateKeyJwk, expiresAtMs: Date.now() + 600_000 }` (10-minute TTL) to memory, `sessionStorage`, and `localStorage` (`vaultshare:pendingOAuth`) so mobile WebView eviction during browser consent does not break login.
+   - Builds Google OAuth URL (`response_type=code`, `access_type=offline`, `prompt=consent`, `scope=https://www.googleapis.com/auth/drive.file`, `redirect_uri=${RELAY_BASE_URL}/google/callback`, `state`).
+2. Open URL in system browser (`window.open(url, '_blank', 'noopener,noreferrer')`, catching async rejections in `VaultSharePlugin.startGoogleLogin()` with a persistent Notice).
+   - The `vaultshare-auth` Cloudflare Worker (`GET /google/callback`) validates base64url+UTF-8 `state`, verifies `app === 'vaultshare'` and raw 65-byte P-256 `pub` (HTTP 400 on invalid key/state), forwards any Google `error`/`error_description` (or `missing_refresh_token`) via `redirectPage` (`URLSearchParams`), exchanges `code` for tokens, generates an ephemeral server ECDH P-256 keypair, derives a 256-bit AES-GCM key via `HKDF-SHA-256` (empty salt, info `'vaultshare-oauth-v2'`), encrypts `refresh_token` (`12`-byte random `iv`, `additionalData = UTF-8(stateRaw)`), and redirects to `obsidian://vaultshare-auth?state=...&srv_pub=...&iv=...&ct=...` (no plaintext `refresh_token` or `access_token` ever appears in the redirect URI).
+3. `registerObsidianProtocolHandler(OAUTH_PROTOCOL_ACTION, ...)` → `await OAuthFlow.handleAuthCallback(params)`:
+   - Surfaces `params.error`/`error_description` clearly (clearing pending state only when `params.state` matches), enforces the 10-minute TTL and one-shot `state` match (consuming the pending record before crypto), derives the same `ECDH` + `HKDF-SHA-256` + `AES-GCM` key to decrypt `refresh_token`, and passes it to Go via `bridge.setRefreshToken(token)`. TS never stores tokens itself.
 4. **Log out** → Clear only the local `SecretStorage` key (do **not** call Google `/revoke`, which revokes the OAuth grant across all devices
    sharing that Google account).
 - Before registering the protocol handler, `onload()` runs the V1 mutual-exclusion check (`isLegacyVaultShareEnabled`) and stays dormant

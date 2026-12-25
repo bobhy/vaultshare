@@ -18,8 +18,12 @@ describe('GlobalStatusIndicator', () => {
 	it('renders desktop status bar controls, updates conflict pill, and routes clicks', () => {
 		setPlatformMode('desktop');
 		const statusBar = document.createElement('div');
+		const registerDomEvent = vi.fn((el: HTMLElement, type: string, cb: EventListener) => {
+			el.addEventListener(type, cb);
+		});
 		const plugin = {
 			addStatusBarItem: () => statusBar,
+			registerDomEvent,
 		} as unknown as Plugin;
 		const callbacks = {
 			onOpenStatus: vi.fn(),
@@ -30,6 +34,7 @@ describe('GlobalStatusIndicator', () => {
 		};
 
 		const indicator = new GlobalStatusIndicator(plugin, callbacks);
+		expect(registerDomEvent).toHaveBeenCalledTimes(3);
 		const statusBtn = statusBar.querySelector('.vaultshare-status-btn') as HTMLButtonElement;
 		const pendingBtn = statusBar.querySelector('.vaultshare-pending') as HTMLButtonElement;
 		const conflictBtn = statusBar.querySelector('.vaultshare-conflict-pill') as HTMLButtonElement;
@@ -69,8 +74,21 @@ describe('GlobalStatusIndicator', () => {
 		expect(conflictBtn.textContent).toContain('⚠');
 		expect(conflictBtn.textContent).toContain('2');
 
-		// Paused state shows paused aria-label/tooltip on engine status button.
-		indicator.update({ ...INITIAL_GLOBAL_STATUS, needsLogin: false, paused: true, conflictsTotal: 0 });
+		// Full scan active renders .is-scanning, Scan badge, and scanning label.
+		indicator.update({
+			...INITIAL_GLOBAL_STATUS,
+			needsLogin: false,
+			fullScanActive: true,
+		});
+		expect(statusBtn.classList.contains('is-scanning')).toBe(true);
+		expect(statusBtn.querySelector('.vaultshare-scan-label')?.textContent).toBe('Scan');
+		expect(statusBtn.getAttribute('aria-label')).toBe('VaultShare: syncing (full scan in progress)');
+		expect(statusBtn.getAttribute('title')).toBe('VaultShare: syncing (full scan in progress)');
+
+		// Paused state suppresses scanning badge and shows paused aria-label/tooltip.
+		indicator.update({ ...INITIAL_GLOBAL_STATUS, needsLogin: false, paused: true, fullScanActive: true, conflictsTotal: 0 });
+		expect(statusBtn.classList.contains('is-scanning')).toBe(false);
+		expect(statusBtn.querySelector('.vaultshare-scan-label')).toBeNull();
 		expect(statusBtn.getAttribute('aria-label')?.toLowerCase()).toContain('paused');
 	});
 
@@ -84,6 +102,9 @@ describe('GlobalStatusIndicator', () => {
 		const plugin = {
 			app: { workspace: { containerEl: workspaceEl } },
 			register: (cb: () => void) => cleanups.push(cb),
+			registerDomEvent: (el: HTMLElement, type: string, cb: EventListener) => {
+				el.addEventListener(type, cb);
+			},
 			addStatusBarItem,
 			addRibbonIcon: (_icon: string, _title: string, cb: () => void) => {
 				const el = document.createElement('div');
@@ -148,6 +169,12 @@ describe('GlobalStatusIndicator', () => {
 		expect(cleanups).toHaveLength(1);
 		cleanups[0]?.();
 		expect(workspaceEl.querySelector('.vaultshare-mobile-pill')).toBeNull();
+
+		// When needsLogin or awaitingInitialSync is true alongside conflictsTotal > 0, mobile ribbon prioritizes login/setup over alert-triangle.
+		indicator.update({ ...INITIAL_GLOBAL_STATUS, needsLogin: true, conflictsTotal: 4 });
+		expect(ribbonEls[1]?.getAttribute('data-icon')).toBe('log-in');
+		indicator.update({ ...INITIAL_GLOBAL_STATUS, needsLogin: false, awaitingInitialSync: true, conflictsTotal: 4 });
+		expect(ribbonEls[1]?.getAttribute('data-icon')).toBe('help-circle');
 	});
 
 	it('mounts mobile floating pill on activeDocument.body when available and removes it on unload', () => {
@@ -158,6 +185,9 @@ describe('GlobalStatusIndicator', () => {
 		const plugin = {
 			app: { workspace: { containerEl: workspaceEl } },
 			register: (cb: () => void) => cleanups.push(cb),
+			registerDomEvent: (el: HTMLElement, type: string, cb: EventListener) => {
+				el.addEventListener(type, cb);
+			},
 			addStatusBarItem: vi.fn(),
 			addRibbonIcon: () => document.createElement('div'),
 		} as unknown as Plugin;
@@ -184,6 +214,9 @@ describe('GlobalStatusIndicator', () => {
 		const plugin = {
 			app: { workspace: { containerEl: document.createElement('div') } },
 			register: vi.fn(),
+			registerDomEvent: (el: HTMLElement, type: string, cb: EventListener) => {
+				el.addEventListener(type, cb);
+			},
 			addStatusBarItem: vi.fn(),
 			addRibbonIcon: () => document.createElement('div'),
 		} as unknown as Plugin;
@@ -216,7 +249,12 @@ describe('GlobalStatusIndicator', () => {
 	it('returns false from setConflictBanner on desktop', () => {
 		setPlatformMode('desktop');
 		const statusBar = document.createElement('div');
-		const plugin = { addStatusBarItem: () => statusBar } as unknown as Plugin;
+		const plugin = {
+			addStatusBarItem: () => statusBar,
+			registerDomEvent: (el: HTMLElement, type: string, cb: EventListener) => {
+				el.addEventListener(type, cb);
+			},
+		} as unknown as Plugin;
 		const indicator = new GlobalStatusIndicator(plugin, {
 			onOpenStatus: vi.fn(),
 			onOpenSettings: vi.fn(),

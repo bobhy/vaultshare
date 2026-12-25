@@ -234,6 +234,128 @@ describe('OpenFileLocker', () => {
 		expect(order.sort()).toEqual(['inner', 'outer']);
 		expect(leaf.saves).toBe(1);
 	});
+
+	it('reports isLocked(path), blocks capture-phase input events while locked, and removes listeners on unlock', async () => {
+		const container = document.createElement('div');
+		const dispatch = vi.fn();
+		const view = makeTextFileView({
+			path: 'locked.md',
+			save: () => Promise.resolve(),
+			extra: {
+				containerEl: container,
+				editor: { cm: { dispatch, focus: vi.fn() } },
+			},
+		});
+		const locker = new OpenFileLocker(makeWorkspaceApp({ getViews: () => [view], getActiveView: () => null }));
+		expect(locker.isLocked('locked.md')).toBe(false);
+
+		const child = document.createElement('div');
+		container.appendChild(child);
+
+		let lockedInside = false;
+		let blockedInside = false;
+		let stoppedInside = false;
+		child.addEventListener('keydown', () => {
+			// Should not fire during capture block when stopPropagation is called.
+		});
+
+		await locker.withLock('locked.md', () => {
+			lockedInside = locker.isLocked('locked.md');
+			const keyEv = new KeyboardEvent('keydown', { key: 'a', cancelable: true, bubbles: true });
+			const stopSpy = vi.spyOn(keyEv, 'stopPropagation');
+			child.dispatchEvent(keyEv);
+			blockedInside = keyEv.defaultPrevented;
+			stoppedInside = stopSpy.mock.calls.length > 0;
+			return Promise.resolve();
+		});
+
+		expect(lockedInside).toBe(true);
+		expect(blockedInside).toBe(true);
+		expect(stoppedInside).toBe(true);
+		expect(locker.isLocked('locked.md')).toBe(false);
+
+		const afterEv = new KeyboardEvent('keydown', { key: 'b', cancelable: true, bubbles: true });
+		child.dispatchEvent(afterEv);
+		expect(afterEv.defaultPrevented).toBe(false);
+	});
+
+	it('isolates per-handle cleanup errors during release and unlocks all handles on unlockAll()', async () => {
+		const errSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+		const first = makeLeaf('a.md');
+		const second = makeLeaf('a.md');
+		const other = makeLeaf('b.md');
+		const locker = new OpenFileLocker(makeApp([first, second, other]));
+
+		const throwingView = makeTextFileView({
+			path: 'throw.md',
+			save: () => Promise.resolve(),
+			extra: {
+				containerEl: {
+					createDiv: () => {
+						const el = {
+							createDiv: () => el,
+							createSpan: () => el,
+							remove: () => {
+								throw new Error('remove failed');
+							},
+						};
+						return el;
+					},
+					ownerDocument: { body: {}, activeElement: null },
+					contains: () => false,
+				},
+				editor: { cm: { dispatch: vi.fn(), focus: vi.fn() } },
+			},
+		});
+		const healthyView = makeLeaf('throw.md');
+		const isolatedLocker = new OpenFileLocker(
+			makeWorkspaceApp({ getViews: () => [throwingView, healthyView.view], getActiveView: () => null }),
+		);
+		await isolatedLocker.withLock('throw.md', () => Promise.resolve());
+		expect(errSpy).toHaveBeenCalled();
+		expect(shownOverlays(healthyView)).toBe(0);
+		expect(healthyView.dispatch).toHaveBeenCalledTimes(2);
+		errSpy.mockRestore();
+
+		// unlockAll() unlocks leaves held across multiple paths.
+		let enterA!: () => void;
+		let enterB!: () => void;
+		const enteredA = new Promise<void>((r) => {
+			enterA = r;
+		});
+		const enteredB = new Promise<void>((r) => {
+			enterB = r;
+		});
+		let releaseA!: () => void;
+		let releaseB!: () => void;
+		const pA = locker.withLock('a.md', () => {
+			enterA();
+			return new Promise<void>((r) => {
+				releaseA = r;
+			});
+		});
+		const pB = locker.withLock('b.md', () => {
+			enterB();
+			return new Promise<void>((r) => {
+				releaseB = r;
+			});
+		});
+		await Promise.all([enteredA, enteredB]);
+		expect(locker.isLocked('a.md')).toBe(true);
+		expect(locker.isLocked('b.md')).toBe(true);
+		expect(shownOverlays(first)).toBe(1);
+		expect(shownOverlays(other)).toBe(1);
+
+		locker.unlockAll();
+		expect(locker.isLocked('a.md')).toBe(false);
+		expect(locker.isLocked('b.md')).toBe(false);
+		expect(shownOverlays(first)).toBe(0);
+		expect(shownOverlays(other)).toBe(0);
+
+		releaseA();
+		releaseB();
+		await Promise.all([pA, pB]);
+	});
 });
 
 describe('focus after the lock', () => {

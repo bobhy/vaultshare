@@ -39,6 +39,9 @@ func (e *Engine) UpdateSettings(ctx context.Context, cfg settings.PluginSettings
 		if err := e.resetSyncScopeLive(ctx); err != nil {
 			return err
 		}
+		if e.IsPaused() {
+			e.notice("Sync root folder updated and local sync baselines reset. Sync is paused; run Resume sync to continue.")
+		}
 	}
 
 	e.emitGlobalStatusIfChanged()
@@ -290,6 +293,10 @@ func (e *Engine) GetStatusSnapshot() settings.SyncStatusSnapshot {
 	fs, lat, res := e.metrics.Snapshot()
 	qs := call(e, func(r chan queueStatus) any { return msgQueueCounts{reply: r} })
 	presence := call(e, func(r chan settings.PresenceStatus) any { return msgPresenceSnapshot{reply: r} })
+	failingPaths := call(e, func(r chan []settings.FailingPathEntry) any { return msgFailingPaths{reply: r} })
+	if failingPaths == nil {
+		failingPaths = []settings.FailingPathEntry{}
+	}
 	h := e.holds()
 	var pendingDel *settings.InitialDeleteGuard
 	if h.pendingInitDelCount > 0 {
@@ -303,6 +310,7 @@ func (e *Engine) GetStatusSnapshot() settings.SyncStatusSnapshot {
 		NeedsLogin:            h.needsLogin,
 		AwaitingInitialSync:   h.awaitingInitialSync,
 		PendingInitialDeletes: pendingDel,
+		AccountCheckPending:   h.loginPending,
 		FullScan:              fs,
 		Queued: settings.QueueCounts{
 			High: qs.high,
@@ -314,6 +322,7 @@ func (e *Engine) GetStatusSnapshot() settings.SyncStatusSnapshot {
 		SessionResolutions: res,
 		Conflicts:          e.cache.ConflictCounts(),
 		Presence:           presence,
+		FailingPaths:       failingPaths,
 	}
 }
 

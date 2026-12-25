@@ -17,8 +17,10 @@ const AUTO_REFRESH_MS = 2000;
 type EngineActionMode = 'login' | 'initialSync' | 'resume' | 'pause';
 
 interface StatusDomRefs {
+	waitingEl: HTMLElement;
 	errorEl: HTMLElement;
 	cardsEl: HTMLElement;
+	accountCheckCardEl: HTMLElement;
 	deleteGuardCardEl: HTMLElement;
 	deleteGuardDescEl: HTMLElement;
 	deleteGuardConfirmBtn: ButtonComponent;
@@ -36,6 +38,8 @@ interface StatusDomRefs {
 	presenceTableEl: HTMLElement;
 	conflictsCountsEl: HTMLElement;
 	reconcileBtn: ButtonComponent;
+	failingCardEl: HTMLElement;
+	failingListEl: HTMLElement;
 	metricCountEls: Map<string, HTMLElement>;
 }
 
@@ -141,8 +145,16 @@ export class SyncStatusView extends ItemView {
 	}
 
 	private mountLayout(container: HTMLElement): StatusDomRefs {
+		const waitingEl = container.createDiv({ cls: 'vaultshare-muted is-hidden' });
 		const errorEl = container.createDiv({ cls: 'vaultshare-error is-hidden' });
 		const cardsEl = container.createDiv({ cls: 'vaultshare-status-body' });
+
+		// Account verification pending banner (hidden when false).
+		const accountCheckCardEl = cardsEl.createDiv({ cls: 'vaultshare-card is-hidden' });
+		accountCheckCardEl.createDiv({
+			cls: 'vaultshare-warning',
+			text: 'Confirming Google account… sync is on hold until verification succeeds.',
+		});
 
 		// Initial sync >20-file deletion confirmation banner (hidden when absent).
 		const deleteGuardCardEl = cardsEl.createDiv({ cls: 'vaultshare-card is-hidden' });
@@ -216,6 +228,11 @@ export class SyncStatusView extends ItemView {
 		reconcileBtn.buttonEl.addClass('is-hidden');
 		const conflictsCountsEl = confCard.createDiv({ cls: 'vaultshare-status-primary' });
 
+		// Repeated sync failures card (hidden when empty).
+		const failingCardEl = cardsEl.createDiv({ cls: 'vaultshare-card is-hidden' });
+		failingCardEl.createSpan({ cls: 'vaultshare-card-heading', text: 'Repeated sync failures' });
+		const failingListEl = failingCardEl.createDiv({ cls: 'vaultshare-failing-list' });
+
 		// Session resolution counters card.
 		const resCard = cardsEl.createDiv({ cls: 'vaultshare-card' });
 		resCard.createSpan({ cls: 'vaultshare-card-heading', text: 'Session resolutions' });
@@ -244,8 +261,10 @@ export class SyncStatusView extends ItemView {
 
 
 		return {
+			waitingEl,
 			errorEl,
 			cardsEl,
+			accountCheckCardEl,
 			deleteGuardCardEl,
 			deleteGuardDescEl,
 			deleteGuardConfirmBtn,
@@ -263,39 +282,58 @@ export class SyncStatusView extends ItemView {
 			presenceTableEl,
 			conflictsCountsEl,
 			reconcileBtn,
+			failingCardEl,
+			failingListEl,
 			metricCountEls,
 		};
 	}
 
 	private async resolveDeleteGuard(confirmDelete: boolean): Promise<void> {
 		const bridge = this.plugin.getBridge();
-		if (!bridge) {
+		if (!bridge || !this.refs || !this.plugin.isEngineStarted()) {
 			return;
 		}
-		this.refs?.deleteGuardConfirmBtn.setDisabled(true);
-		this.refs?.deleteGuardKeepBtn.setDisabled(true);
+		this.refs.deleteGuardConfirmBtn.setDisabled(true);
+		this.refs.deleteGuardKeepBtn.setDisabled(true);
 		try {
 			await bridge.resolveInitialDeleteGuard(confirmDelete);
+			if (!this.refs) {
+				return;
+			}
 			await this.refreshSnapshot();
 		} finally {
-			this.refs?.deleteGuardConfirmBtn.setDisabled(false);
-			this.refs?.deleteGuardKeepBtn.setDisabled(false);
+			if (this.refs) {
+				this.refs.deleteGuardConfirmBtn.setDisabled(false);
+				this.refs.deleteGuardKeepBtn.setDisabled(false);
+			}
 		}
 	}
 
 	private async refreshSnapshot(): Promise<void> {
+		if (!this.refs) {
+			return;
+		}
 		const bridge = this.plugin.getBridge();
-		if (!bridge || !this.refs) {
+		if (!bridge || !this.plugin.isEngineStarted()) {
+			this.refs.waitingEl.setText('Waiting for sync engine to start...');
+			this.refs.waitingEl.removeClass('is-hidden');
+			this.refs.errorEl.addClass('is-hidden');
+			this.refs.cardsEl.addClass('is-hidden');
 			return;
 		}
 		try {
-			this.lastSnapshot = await bridge.getStatusSnapshot();
+			const snap = await bridge.getStatusSnapshot();
+			if (!this.refs) {
+				return;
+			}
+			this.lastSnapshot = snap;
 			this.updateLayout();
 		} catch (err: unknown) {
 			if (!this.refs) {
 				return;
 			}
 			const msg = err instanceof Error ? err.message : String(err);
+			this.refs.waitingEl.addClass('is-hidden');
 			this.refs.errorEl.setText(`Failed to load status: ${msg}`);
 			this.refs.errorEl.removeClass('is-hidden');
 			this.refs.cardsEl.addClass('is-hidden');
@@ -308,8 +346,15 @@ export class SyncStatusView extends ItemView {
 		}
 		const r = this.refs;
 		const snap = this.lastSnapshot;
+		r.waitingEl.addClass('is-hidden');
 		r.errorEl.addClass('is-hidden');
 		r.cardsEl.removeClass('is-hidden');
+
+		if (snap.accountCheckPending) {
+			r.accountCheckCardEl.removeClass('is-hidden');
+		} else {
+			r.accountCheckCardEl.addClass('is-hidden');
+		}
 
 		// Initial sync >20-file deletion confirmation banner.
 		if (snap.pendingInitialDeletes) {
@@ -454,6 +499,25 @@ export class SyncStatusView extends ItemView {
 			r.reconcileBtn.buttonEl.removeClass('is-hidden');
 		} else {
 			r.reconcileBtn.buttonEl.addClass('is-hidden');
+		}
+
+		// Repeated sync failures.
+		r.failingListEl.empty();
+		if (snap.failingPaths.length === 0) {
+			r.failingCardEl.addClass('is-hidden');
+		} else {
+			r.failingCardEl.removeClass('is-hidden');
+			for (const entry of snap.failingPaths) {
+				const row = r.failingListEl.createDiv({ cls: 'vaultshare-failing-row' });
+				const attemptsLabel = entry.attempts === 1 ? '1 attempt' : `${entry.attempts} attempts`;
+				row.createDiv({
+					cls: 'vaultshare-status-primary',
+					text: `${entry.path} (${attemptsLabel})`,
+				});
+				if (entry.lastError) {
+					row.createDiv({ cls: 'vaultshare-error', text: entry.lastError });
+				}
+			}
 		}
 
 		// Session resolution counters.

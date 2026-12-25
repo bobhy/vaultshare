@@ -101,7 +101,7 @@ type DrivePort interface {
 }
 
 type EventSink interface {
-	EmitGlobalStatus(ev settings.GlobalStatusEvent) // {Paused, NeedsLogin, AwaitingInitialSync, PendingInitialDeletes, ConflictsTotal, PendingWork, CatchingUp}
+	EmitGlobalStatus(ev settings.GlobalStatusEvent) // {Paused, NeedsLogin, AwaitingInitialSync, PendingInitialDeletes, ConflictsTotal, PendingWork, CatchingUp, FullScanActive}
 	EmitLog(entry settings.LogEntry)
 	EmitNotice(message string) // TS renders persistent Notice (duration = 0)
 }
@@ -391,10 +391,11 @@ One goroutine, the **coordinator**, owns all scheduling state; workers do the I/
   goroutine, so multi-device tests stay deterministic.
 - Behavior is preserved first (4a: P4.1–P4.3), then the new scheduling is added (4b: P4.4–P4.8).
 
-- **Pause / Resume**:
+- **Pause / Resume & Sync-root reset notices**:
   - `Pause()` sets and persists `meta["engineState"].Paused = true`; active workers finish cleanly, no new tasks dequeue, and **Full Scan pauses**.
-  - On startup, if `engineState.Paused == true`, keep workers paused and call `EventSink.EmitNotice(...)` (persistent Notice, `duration = 0`).
+  - On startup, if `engineState.Paused == true`, keep workers paused and call `EventSink.EmitNotice(...)` (`"VaultShare conflict resolution is paused. Use Resume sync in Sync status or the command palette to continue."`, persistent Notice `duration = 0`).
   - `Resume()` sets `Paused = false`, persists `meta["engineState"]`, wakes workers, `changes.list` poller, and paused Full Scan.
+  - When `UpdateSettings` changes `syncRootFolder` while `Paused == true`, Go emits an informative persistent Notice (`"Sync root folder updated and local sync baselines reset. Sync is paused; run Resume sync to continue."`).
 - **Google account check**: On `Start` (when a token exists, before the startup diff) and on every login, `AccountID` is compared with
   `meta["driveAccount"]`. A different account resets the sync scope (`ResetSyncScope`; under the epoch barrier when loops run) before the
   new ID is recorded, and shows a persistent Notice. This is safe: with no baselines nothing is deleted. During a login's check,
@@ -536,14 +537,15 @@ and which wait for the user is decided per entry in §8; the rules below are the
 ## 6. Metrics, UI Status Delivery & Testing Matrix
 
 ### `SyncStatusSnapshot` & Instrumentation
-- `Paused bool`, `FullScan`: `{Active bool, Scanned int, Total int, FilesPerSec float64}`.
+- `Paused bool`, `AccountCheckPending bool` (mirrors `h.loginPending` while a Google account verification is still pending), `FullScan`: `{Active bool, Scanned int, Total int, FilesPerSec float64}`.
 - `Queued`: `{High int, Bulk int}`, `InFlight int`.
 - `HighPriLatencyMs`: `{EWMA float64, Last float64, Max float64}` (`EWMA` with `alpha = 0.2`, measured enqueue → task completion).
 - `SessionResolutions`: counters reset at plugin load (`Merged`, `KeptNewer`, `KeptOlder`, `KeptLocal`, `KeptDrive`, `Pushed`, `Pulled`, `Trashed`,
   `Renamed`, `ManualFlagged`).
 - `Conflicts`: `{Markers int, Versions int, Missing int, Total int}` (from `Cache.conflictPaths`).
+- `FailingPaths`: `[]FailingPathEntry` (`{Path, Attempts, LastError, NextRetryAtMs?}`), populated from `coState.retries` for entries with `attempts >= retryWarnAfter` (`3`), sorted ascending by `Path` (always serialized non-nil `[]`).
 - `AwaitingInitialSync bool`, `PendingInitialDeletes *InitialDeleteGuard` (in `GlobalStatusEvent`); `Presence` (`PresenceStatus` — decomposed local judgement + Drive presence table, see §2).
-- **Global indicator push (`EventSink.EmitGlobalStatus`)**: Emits `GlobalStatusEvent{Paused, NeedsLogin, AwaitingInitialSync, PendingInitialDeletes, ConflictsTotal, PendingWork, CatchingUp}` immediately on any status transition **plus a 1-minute heartbeat** so the global indicator cannot go stale.
+- **Global indicator push (`EventSink.EmitGlobalStatus`)**: Emits `GlobalStatusEvent{Paused, NeedsLogin, AwaitingInitialSync, PendingInitialDeletes, ConflictsTotal, PendingWork, CatchingUp, FullScanActive}` immediately on any status transition **plus a 1-minute heartbeat** so the global indicator cannot go stale.
 - **Sync Status pull (`Engine.GetStatusSnapshot`)**: No Go-side 1 Hz ticker. While the Sync Status window is open, it polls `SyncStatusSnapshot` O(1) from Go memory every 2 s (and on `globalStatus` events) without a Refresh button; zero snapshot traffic occurs when closed.
 - **Logging stream**: Go retains an in-memory ring buffer for hydration on open and pushes `EmitLog` only while a Logging view is subscribed.
 

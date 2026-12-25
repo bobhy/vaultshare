@@ -10,6 +10,7 @@ import type {
 	ConflictCandidate,
 	ConflictCounts,
 	ConflictItem,
+	FailingPathEntry,
 	FlushResult,
 	FullScanStatus,
 	GetConflictContentResult,
@@ -78,6 +79,17 @@ function optionalBool(rec: Record<string, unknown>, key: string, label: string):
 	return v;
 }
 
+function optionalNumber(rec: Record<string, unknown>, key: string, label: string): number | undefined {
+	const v = rec[key];
+	if (v === undefined) {
+		return undefined;
+	}
+	if (typeof v !== 'number' || Number.isNaN(v)) {
+		throw new Error(`Expected optional number ${label}.${key}`);
+	}
+	return v;
+}
+
 function parseInitialDeleteGuard(value: unknown): InitialDeleteGuard | undefined {
 	if (value === undefined || value === null) {
 		return undefined;
@@ -100,6 +112,7 @@ export function parseGlobalStatusEvent(value: unknown): GlobalStatusEvent {
 		conflictsTotal: expectNumber(rec, 'conflictsTotal', 'GlobalStatusEvent'),
 		pendingWork: expectNumber(rec, 'pendingWork', 'GlobalStatusEvent'),
 		catchingUp: expectBool(rec, 'catchingUp', 'GlobalStatusEvent'),
+		fullScanActive: expectBool(rec, 'fullScanActive', 'GlobalStatusEvent'),
 	};
 }
 
@@ -229,6 +242,26 @@ function parsePresenceStatus(value: unknown): PresenceStatus {
 	};
 }
 
+function parseFailingPathEntry(value: unknown): FailingPathEntry {
+	const rec = asRecord(value, 'FailingPathEntry');
+	return {
+		path: expectString(rec, 'path', 'FailingPathEntry'),
+		attempts: expectNumber(rec, 'attempts', 'FailingPathEntry'),
+		lastError: expectString(rec, 'lastError', 'FailingPathEntry'),
+		nextRetryAtMs: optionalNumber(rec, 'nextRetryAtMs', 'FailingPathEntry'),
+	};
+}
+
+function parseFailingPaths(value: unknown): FailingPathEntry[] {
+	if (value === null || value === undefined) {
+		return [];
+	}
+	if (!Array.isArray(value)) {
+		throw new Error('Expected array SyncStatusSnapshot.failingPaths');
+	}
+	return value.map((item) => parseFailingPathEntry(item));
+}
+
 /** Validates and returns a `SyncStatusSnapshot`. */
 export function parseSyncStatusSnapshot(value: unknown): SyncStatusSnapshot {
 	const rec = asRecord(value, 'SyncStatusSnapshot');
@@ -237,6 +270,7 @@ export function parseSyncStatusSnapshot(value: unknown): SyncStatusSnapshot {
 		needsLogin: expectBool(rec, 'needsLogin', 'SyncStatusSnapshot'),
 		awaitingInitialSync: expectBool(rec, 'awaitingInitialSync', 'SyncStatusSnapshot'),
 		pendingInitialDeletes: parseInitialDeleteGuard(rec.pendingInitialDeletes),
+		accountCheckPending: expectBool(rec, 'accountCheckPending', 'SyncStatusSnapshot'),
 		fullScan: parseFullScanStatus(rec.fullScan),
 		queued: parseQueueCounts(rec.queued),
 		inFlight: expectNumber(rec, 'inFlight', 'SyncStatusSnapshot'),
@@ -245,6 +279,7 @@ export function parseSyncStatusSnapshot(value: unknown): SyncStatusSnapshot {
 		sessionResolutions: parseResolutionCounters(rec.sessionResolutions),
 		conflicts: parseConflictCounts(rec.conflicts),
 		presence: parsePresenceStatus(rec.presence),
+		failingPaths: parseFailingPaths(rec.failingPaths),
 	};
 }
 

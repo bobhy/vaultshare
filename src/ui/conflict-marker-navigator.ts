@@ -7,7 +7,14 @@
 
 import { type Editor, type MarkdownView, Notice, Platform, setIcon } from 'obsidian';
 import { type Extension, type Range, StateEffect, StateField } from '@codemirror/state';
-import { Decoration, type DecorationSet, EditorView, type Panel, showPanel } from '@codemirror/view';
+import {
+	Decoration,
+	type DecorationSet,
+	EditorView,
+	type Panel,
+	type ViewUpdate,
+	showPanel,
+} from '@codemirror/view';
 
 /** Opening conflict marker for `.md` files (inline backticks matching Go `merge.MarkerOpen`). */
 export const MARKER_OPEN_BACKTICK = '`<<<<< conflict`';
@@ -43,8 +50,8 @@ export interface ConflictBlock {
 
 /** Callbacks the resolution panel invokes when its buttons are activated. */
 export interface ConflictBannerCallbacks {
-	/** Replaces the region with `lines`, the chosen segment's content. */
-	onResolve(lines: string[]): void;
+	/** Replaces the region with the chosen segment identified by `(label, index)`. */
+	onResolve(label: string, segIndex: number): void;
 	/** Moves to the next or previous conflict region. */
 	onNavigate(direction: 'forward' | 'backward'): void;
 	/** Closes the panel without changing the note. */
@@ -82,6 +89,17 @@ const conflictPanelField = StateField.define<((view: EditorView) => Panel) | nul
 	provide: (f) => showPanel.from(f),
 });
 
+const activeNavigators = new Set<ConflictMarkerNavigator>();
+
+const conflictUpdateListener = EditorView.updateListener.of((update) => {
+	if (!update.docChanged) {
+		return;
+	}
+	for (const nav of [...activeNavigators]) {
+		nav.handleDocUpdate(update);
+	}
+});
+
 /**
  * CodeMirror 6 extension bundle enabling rounded-rectangle conflict highlights
  * and the floating CM6 conflict resolution panel.
@@ -89,6 +107,7 @@ const conflictPanelField = StateField.define<((view: EditorView) => Panel) | nul
 export const conflictHighlightExtension: Extension = [
 	conflictHighlightField,
 	conflictPanelField,
+	conflictUpdateListener,
 ];
 
 /**
@@ -161,8 +180,13 @@ export function parseConflictBlocks(
  */
 export class ConflictMarkerNavigator {
 	private activeEditorView: EditorView | null = null;
+	private activeEditor: Editor | null = null;
+	private activeMarkdownView: MarkdownView | null = null;
+	private activeBlockRange: { from: number; to: number } | null = null;
 	private mobileBannerActive = false;
-	private readonly onAllResolved?: (filePath: string) => void;
+	private resolving = false;
+	private suppressDocUpdate = false;
+	private readonly onAllResolved?: (filePath: string) => Promise<void> | void;
 	private readonly onMobileBanner?: (dom: HTMLElement | null) => boolean;
 
 	/**
@@ -170,7 +194,7 @@ export class ConflictMarkerNavigator {
 	 * are resolved or to mount/unmount the resolution banner in the mobile pill.
 	 */
 	constructor(
-		onAllResolved?: (filePath: string) => void,
+		onAllResolved?: (filePath: string) => Promise<void> | void,
 		onMobileBanner?: (dom: HTMLElement | null) => boolean,
 	) {
 		this.onAllResolved = onAllResolved;
@@ -187,12 +211,110 @@ export class ConflictMarkerNavigator {
 		this.navigate(editor, 'backward', view);
 	}
 
+	/**
+	 * Dismisses any active desktop CM6 panel, highlights, and mobile pill banner,
+	 * and unregisters this navigator from document update notifications.
+	 */
+	dismiss(): void {
+		this.dismissBanner();
+	}
+
+	/**
+	 * Handles CodeMirror `docChanged` updates while a conflict banner is active,
+	 * re-parsing blocks and syncing or dismissing desktop/mobile banners.
+	 */
+	handleDocUpdate(update: ViewUpdate): void {
+		if (!update.docChanged || this.suppressDocUpdate) {
+			return;
+		}
+		if (
+			!this.activeEditorView ||
+			update.view !== this.activeEditorView ||
+			!this.activeEditor ||
+			!this.activeMarkdownView ||
+			!this.activeBlockRange
+		) {
+			return;
+		}
+
+		const mappedFrom = update.changes.mapPos(this.activeBlockRange.from, 1);
+		const mappedTo = update.changes.mapPos(this.activeBlockRange.to, -1);
+		const doc = update.state.doc;
+		const blocks = parseConflictBlocks(doc.lines, (n) => doc.line(n + 1).text);
+
+		let matchedIndex = -1;
+		if (mappedTo > mappedFrom) {
+			for (let i = 0; i < blocks.length; i++) {
+				const range = blockDocRange(doc, blocks[i]!);
+				if (range && range.from === mappedFrom && range.to === mappedTo) {
+					matchedIndex = i;
+					break;
+				}
+			}
+		}
+
+		if (blocks.length === 0 || matchedIndex === -1) {
+			this.dismissBanner();
+			new Notice('Conflict block was modified or removed.');
+			return;
+		}
+
+		const matched = blocks[matchedIndex]!;
+		this.activeBlockRange = { from: mappedFrom, to: mappedTo };
+
+		const decorations = buildHighlightDecorations(doc, matched);
+		const isMobile = Platform.isMobile || Platform.isIosApp;
+		const bannerFactory = this.createBannerFactory(
+			this.activeEditor,
+			matched,
+			this.activeMarkdownView,
+			matchedIndex,
+			blocks.length,
+			isMobile,
+		);
+
+		if (isMobile && this.onMobileBanner?.(bannerFactory().dom)) {
+			this.mobileBannerActive = true;
+			update.view.dispatch({ effects: setConflictHighlight.of(decorations) });
+			return;
+		}
+
+		if (this.mobileBannerActive) {
+			this.onMobileBanner?.(null);
+			this.mobileBannerActive = false;
+		}
+		update.view.dispatch({
+			effects: [
+				setConflictHighlight.of(decorations),
+				setConflictPanel.of(bannerFactory),
+			],
+		});
+	}
+
 	/** Replaces `block` lines with the user-chosen `replacement` lines. */
 	applyResolution(editor: Editor, block: ConflictBlock, replacement: string[]): void {
-		const from = { line: block.startLine, ch: 0 };
-		const to = { line: block.endLine, ch: editor.getLine(block.endLine).length };
-		editor.replaceRange(replacement.join('\n'), from, to);
-		editor.setCursor({ line: block.startLine, ch: 0 });
+		let from: { line: number; ch: number };
+		let to: { line: number; ch: number };
+		if (replacement.length === 0) {
+			if (block.endLine < editor.lineCount() - 1) {
+				from = { line: block.startLine, ch: 0 };
+				to = { line: block.endLine + 1, ch: 0 };
+			} else if (block.startLine > 0) {
+				const prevLine = block.startLine - 1;
+				from = { line: prevLine, ch: editor.getLine(prevLine).length };
+				to = { line: block.endLine, ch: editor.getLine(block.endLine).length };
+			} else {
+				from = { line: 0, ch: 0 };
+				to = { line: block.endLine, ch: editor.getLine(block.endLine).length };
+			}
+			editor.replaceRange('', from, to);
+		} else {
+			from = { line: block.startLine, ch: 0 };
+			to = { line: block.endLine, ch: editor.getLine(block.endLine).length };
+			editor.replaceRange(replacement.join('\n'), from, to);
+		}
+		const targetLine = Math.min(block.startLine, Math.max(0, editor.lineCount() - 1));
+		editor.setCursor({ line: targetLine, ch: 0 });
 	}
 
 	private navigate(editor: Editor, direction: 'forward' | 'backward', view?: MarkdownView): void {
@@ -204,25 +326,157 @@ export class ConflictMarkerNavigator {
 		}
 
 		const cursorLine = editor.getCursor().line;
-		const targetIndex = findTargetBlockIndex(blocks, cursorLine, direction);
-		const target = blocks[targetIndex]!;
-		const alreadyInside =
-			blocks.length === 1 && cursorLine >= target.startLine && cursorLine <= target.endLine;
+		const cm = cmOf(editor);
+		const insideIdx = blocks.findIndex(
+			(b) => cursorLine >= b.startLine && cursorLine <= b.endLine,
+		);
+		const isInitialLineZeroEntry =
+			direction === 'forward' &&
+			insideIdx >= 0 &&
+			cursorLine === 0 &&
+			blocks[0]!.startLine === 0 &&
+			cm !== undefined &&
+			this.activeEditorView !== cm;
 
-		if (alreadyInside) {
+		const targetIndex = findTargetBlockIndex(
+			blocks,
+			cursorLine,
+			direction,
+			insideIdx,
+			isInitialLineZeroEntry,
+		);
+		const target = blocks[targetIndex]!;
+		const alreadyTargetingSole =
+			!isInitialLineZeroEntry &&
+			blocks.length === 1 &&
+			insideIdx === 0;
+
+		if (alreadyTargetingSole) {
 			new Notice('No other conflicts.');
-		} else {
-			editor.setCursor({ line: target.startLine, ch: 0 });
-			editor.scrollIntoView(
-				{ from: { line: target.startLine, ch: 0 }, to: { line: target.endLine, ch: 0 } },
-				true,
-			);
+			if (view) {
+				this.showBanner(editor, target, view, targetIndex, blocks.length);
+			}
+			this.setHighlight(editor, target);
+			return;
 		}
+
+		this.focusBlock(editor, target, view, targetIndex, blocks.length);
+	}
+
+	private focusBlock(
+		editor: Editor,
+		target: ConflictBlock,
+		view: MarkdownView | undefined,
+		targetIndex: number,
+		total: number,
+	): void {
+		editor.setCursor({ line: target.startLine, ch: 0 });
+		editor.scrollIntoView(
+			{ from: { line: target.startLine, ch: 0 }, to: { line: target.endLine, ch: 0 } },
+			true,
+		);
 
 		if (view) {
-			this.showBanner(editor, target, view, targetIndex, blocks.length);
+			this.showBanner(editor, target, view, targetIndex, total);
 		}
 		this.setHighlight(editor, target);
+	}
+
+	private createBannerFactory(
+		editor: Editor,
+		block: ConflictBlock,
+		view: MarkdownView,
+		index: number,
+		total: number,
+		isMobile: boolean,
+	): () => { dom: HTMLElement; top: boolean } {
+		return () =>
+			buildConflictBanner(block, index, total, isMobile, {
+				onResolve: (label, segIndex) => {
+					void this.resolveBannerSegment(editor, view, label, segIndex);
+				},
+				onNavigate: (dir) => {
+					this.navigate(editor, dir, view);
+				},
+				onClose: () => {
+					this.dismissBanner();
+				},
+			});
+	}
+
+	private async resolveBannerSegment(
+		editor: Editor,
+		view: MarkdownView,
+		label: string,
+		segIndex: number,
+	): Promise<void> {
+		if (this.resolving) {
+			return;
+		}
+		this.resolving = true;
+		try {
+			const cm = cmOf(editor);
+			if (
+				!cm ||
+				this.activeEditorView !== cm ||
+				this.activeMarkdownView !== view ||
+				!this.activeBlockRange
+			) {
+				return;
+			}
+
+			const blocks = parseConflictBlocks(editor.lineCount(), (n) => editor.getLine(n));
+			const freshBlock = blocks.find((b) => {
+				const range = blockDocRange(cm.state.doc, b, editor);
+				return (
+					range !== null &&
+					range.from === this.activeBlockRange?.from &&
+					range.to === this.activeBlockRange?.to
+				);
+			});
+			const matchedSeg = freshBlock ? findMatchingSegment(freshBlock, label, segIndex) : null;
+			if (!freshBlock || !matchedSeg) {
+				this.dismissBanner();
+				new Notice('Conflict block was modified or removed.');
+				return;
+			}
+
+			this.suppressDocUpdate = true;
+			try {
+				this.applyResolution(editor, freshBlock, matchedSeg.lines);
+			} finally {
+				this.suppressDocUpdate = false;
+			}
+
+			const remaining = parseConflictBlocks(editor.lineCount(), (n) => editor.getLine(n));
+			if (remaining.length === 0) {
+				this.dismissBanner();
+				new Notice('All conflicts resolved.');
+				const filePath = view.file?.path;
+				if (filePath && this.onAllResolved) {
+					try {
+						const maybeTextView = view as unknown as { save?: () => Promise<void> };
+						if (typeof maybeTextView.save === 'function') {
+							await maybeTextView.save();
+						}
+						if (view.file?.path === filePath && (!view.editor || view.editor === editor)) {
+							await this.onAllResolved(filePath);
+						}
+					} catch (err: unknown) {
+						const msg = err instanceof Error ? err.message : String(err);
+						new Notice(`Failed to resolve conflict: ${msg}`, 0);
+					}
+				}
+				return;
+			}
+
+			const cursorLine = editor.getCursor().line;
+			const afterIdx = remaining.findIndex((b) => b.startLine >= cursorLine);
+			const nextIdx = afterIdx === -1 ? 0 : afterIdx;
+			this.focusBlock(editor, remaining[nextIdx]!, view, nextIdx, remaining.length);
+		} finally {
+			this.resolving = false;
+		}
 	}
 
 	private showBanner(
@@ -238,33 +492,13 @@ export class ConflictMarkerNavigator {
 		}
 		this.dismissBanner();
 		this.activeEditorView = cm;
+		this.activeEditor = editor;
+		this.activeMarkdownView = view;
+		this.activeBlockRange = blockDocRange(cm.state.doc, block, editor);
+		activeNavigators.add(this);
 
 		const isMobile = Platform.isMobile || Platform.isIosApp;
-		const bannerFactory = () =>
-			buildConflictBanner(block, index, total, isMobile, {
-				onResolve: (lines) => {
-					this.applyResolution(editor, block, lines);
-					const remaining = parseConflictBlocks(editor.lineCount(), (n) =>
-						editor.getLine(n),
-					);
-					if (remaining.length === 0) {
-						this.dismissBanner();
-						new Notice('All conflicts resolved.');
-						const filePath = view.file?.path;
-						if (filePath && this.onAllResolved) {
-							this.onAllResolved(filePath);
-						}
-					} else {
-						this.navigate(editor, 'forward', view);
-					}
-				},
-				onNavigate: (dir) => {
-					this.navigate(editor, dir, view);
-				},
-				onClose: () => {
-					this.dismissBanner();
-				},
-			});
+		const bannerFactory = this.createBannerFactory(editor, block, view, index, total, isMobile);
 
 		if (isMobile && this.onMobileBanner?.(bannerFactory().dom)) {
 			this.mobileBannerActive = true;
@@ -278,29 +512,12 @@ export class ConflictMarkerNavigator {
 		if (!cm) {
 			return;
 		}
-		const doc = cm.state.doc;
-		const decorations: Range<Decoration>[] = [];
-		for (let lineNo = block.startLine + 1; lineNo <= block.endLine + 1; lineNo++) {
-			if (lineNo > doc.lines) {
-				break;
-			}
-			const cls = ['vaultshare-conflict-line'];
-			if (lineNo === block.startLine + 1) {
-				cls.push('vaultshare-conflict-line-first');
-			}
-			if (lineNo === block.endLine + 1) {
-				cls.push('vaultshare-conflict-line-last');
-			}
-			decorations.push(
-				Decoration.line({ attributes: { class: cls.join(' ') } }).range(
-					doc.line(lineNo).from,
-				),
-			);
-		}
+		const decorations = buildHighlightDecorations(cm.state.doc, block);
 		cm.dispatch({ effects: setConflictHighlight.of(decorations) });
 	}
 
 	private dismissBanner(): void {
+		activeNavigators.delete(this);
 		if (this.mobileBannerActive) {
 			this.onMobileBanner?.(null);
 			this.mobileBannerActive = false;
@@ -311,17 +528,85 @@ export class ConflictMarkerNavigator {
 			});
 			this.activeEditorView = null;
 		}
+		this.activeEditor = null;
+		this.activeMarkdownView = null;
+		this.activeBlockRange = null;
 	}
+}
+
+function buildHighlightDecorations(
+	doc: EditorView['state']['doc'],
+	block: ConflictBlock,
+): Range<Decoration>[] {
+	const decorations: Range<Decoration>[] = [];
+	for (let lineNo = block.startLine + 1; lineNo <= block.endLine + 1; lineNo++) {
+		if (lineNo > doc.lines) {
+			break;
+		}
+		const cls = ['vaultshare-conflict-line'];
+		if (lineNo === block.startLine + 1) {
+			cls.push('vaultshare-conflict-line-first');
+		}
+		if (lineNo === block.endLine + 1) {
+			cls.push('vaultshare-conflict-line-last');
+		}
+		decorations.push(
+			Decoration.line({ attributes: { class: cls.join(' ') } }).range(
+				doc.line(lineNo).from,
+			),
+		);
+	}
+	return decorations;
+}
+
+function blockDocRange(
+	doc: EditorView['state']['doc'],
+	block: ConflictBlock,
+	editor?: Editor,
+): { from: number; to: number } | null {
+	const startLineNo = block.startLine + 1;
+	const endLineNo = block.endLine + 1;
+	if (startLineNo < 1 || endLineNo > doc.lines) {
+		return null;
+	}
+	const startInfo = doc.line(startLineNo);
+	const endInfo = doc.line(endLineNo);
+	const endTo =
+		typeof endInfo.to === 'number'
+			? endInfo.to
+			: endInfo.from + (editor ? editor.getLine(block.endLine).length : 0);
+	return { from: startInfo.from, to: endTo };
+}
+
+function findMatchingSegment(
+	block: ConflictBlock,
+	label: string,
+	segIndex: number,
+): ConflictSegment | null {
+	const atIndex = block.segments[segIndex];
+	if (atIndex && atIndex.label === label) {
+		return atIndex;
+	}
+	const matches = block.segments.filter((seg) => seg.label === label);
+	return matches.length === 1 ? matches[0]! : null;
 }
 
 function findTargetBlockIndex(
 	blocks: ConflictBlock[],
 	cursorLine: number,
 	direction: 'forward' | 'backward',
+	insideIdx: number,
+	isInitialLineZeroEntry: boolean,
 ): number {
 	if (direction === 'forward') {
+		if (insideIdx >= 0) {
+			return isInitialLineZeroEntry ? 0 : (insideIdx + 1) % blocks.length;
+		}
 		const idx = blocks.findIndex((b) => b.startLine > cursorLine);
 		return idx === -1 ? 0 : idx;
+	}
+	if (insideIdx >= 0) {
+		return (insideIdx - 1 + blocks.length) % blocks.length;
 	}
 	for (let i = blocks.length - 1; i >= 0; i--) {
 		if (blocks[i]!.startLine < cursorLine) {
@@ -337,10 +622,6 @@ function cmOf(editor: Editor): EditorView | undefined {
 
 function bindActivate(el: HTMLElement, handler: () => void): void {
 	el.addEventListener('click', handler);
-	el.addEventListener('touchend', (ev) => {
-		ev.preventDefault();
-		handler();
-	});
 }
 
 /**
@@ -360,13 +641,14 @@ export function buildConflictBanner(
 		text: `Conflict ${index + 1} of ${total}`,
 	});
 
-	for (const seg of block.segments) {
+	for (let segIndex = 0; segIndex < block.segments.length; segIndex++) {
+		const seg = block.segments[segIndex]!;
 		const btn = dom.createEl('button', {
 			cls: 'vaultshare-conflict-banner-btn',
 			text: seg.label,
 		});
 		bindActivate(btn, () => {
-			callbacks.onResolve(seg.lines);
+			callbacks.onResolve(seg.label, segIndex);
 		});
 	}
 

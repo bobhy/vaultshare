@@ -48,13 +48,16 @@ export default class VaultSharePlugin extends Plugin {
 	private currentStatus: GlobalStatusEvent = { ...INITIAL_GLOBAL_STATUS };
 	private markerNavigator!: ConflictMarkerNavigator;
 	private dormant = false;
+	private unloaded = false;
 	private engineStarted = false;
+	private locker: OpenFileLocker | null = null;
 	private openPaths: OpenPathsTracker | null = null;
 	private initialSyncModal: InitialSyncModal | null = null;
 	private readonly activatingViews = new Map<string, Promise<void>>();
 
 	/** Checks V1 mutual exclusion, loads settings, and defers Wasm init until layout ready. */
 	async onload(): Promise<void> {
+		this.unloaded = false;
 		if (await isLegacyVaultShareEnabled(this.app)) {
 			this.dormant = true;
 			new Notice(
@@ -63,22 +66,37 @@ export default class VaultSharePlugin extends Plugin {
 			);
 			return;
 		}
+		if (this.unloaded) {
+			return;
+		}
 
 		this.registerView(VIEW_TYPE_SYNC_STATUS, (leaf) => new SyncStatusView(leaf, this));
 		this.registerView(VIEW_TYPE_LOG_VIEW, (leaf) => new LogView(leaf, this));
 		this.registerView(VIEW_TYPE_RECONCILE, (leaf) => new ReconcileView(leaf, this));
 
 		await this.loadSettings();
+		if (this.unloaded) {
+			return;
+		}
 		const locker = new OpenFileLocker(this.app);
+		this.locker = locker;
 		this.wasmBridge = new GoWasmBridge(this.app, (path, fn) =>
 			locker.withLock(path, fn),
 		);
 		this.markerNavigator = new ConflictMarkerNavigator(
-			(filePath) => {
-				if (this.wasmBridge) {
-					void this.wasmBridge.clearMarkerConflict(filePath).catch(() => {
-						// File may still contain markers or not yet be saved.
-					});
+			async (filePath) => {
+				const bridge = this.wasmBridge;
+				if (!bridge || this.dormant || this.unloaded || !this.engineStarted) {
+					return;
+				}
+				try {
+					await bridge.clearMarkerConflict(filePath);
+				} catch (err: unknown) {
+					if (this.unloaded) {
+						return;
+					}
+					const msg = err instanceof Error ? err.message : String(err);
+					new Notice(`Failed to clear conflict marker flag for ${filePath}: ${msg}`, 0);
 				}
 			},
 			(bannerDom) => this.statusIndicator?.setConflictBanner(bannerDom) ?? false,
@@ -122,22 +140,28 @@ export default class VaultSharePlugin extends Plugin {
 
 		registerSyncTriggers(
 			this,
-			() => (this.engineStarted && !this.dormant ? this.wasmBridge : null),
+			() => (this.engineStarted && !this.dormant && !this.unloaded ? this.wasmBridge : null),
 			() => this.settings.quitFlushTimeoutSec * 1000,
 		);
 
 		this.app.workspace.onLayoutReady(() => {
-			void this.startEngineAndWatchers();
+			if (!this.unloaded && !this.dormant) {
+				void this.startEngineAndWatchers();
+			}
 		});
 	}
 
 	/** Shuts down the Go WebAssembly runtime when the plugin is unloaded. */
 	onunload(): void {
+		this.unloaded = true;
 		this.engineStarted = false;
 		this.openPaths = null;
 		this.initialSyncModal?.close();
 		this.initialSyncModal = null;
 		this.activatingViews.clear();
+		this.markerNavigator?.dismiss();
+		this.locker?.unlockAll();
+		this.locker = null;
 		this.wasmBridge?.unload();
 		this.wasmBridge = null;
 	}
@@ -152,7 +176,7 @@ export default class VaultSharePlugin extends Plugin {
 	/** Persists the current plugin settings and notifies the Go engine if running. */
 	async saveSettings(): Promise<void> {
 		await this.saveData(this.settings);
-		if (this.wasmBridge && !this.dormant) {
+		if (this.wasmBridge && !this.dormant && !this.unloaded) {
 			try {
 				await this.wasmBridge.updateSettings(this.settings);
 			} catch (err: unknown) {
@@ -163,22 +187,41 @@ export default class VaultSharePlugin extends Plugin {
 
 	/** Launches the Google OAuth 2.0 consent flow in the user's system browser. */
 	startGoogleLogin(): void {
-		if (this.dormant) {
+		if (this.dormant || this.unloaded) {
 			return;
 		}
-		this.oauth.startLogin();
+		void this.runGoogleLogin();
+	}
+
+	private async runGoogleLogin(): Promise<void> {
+		try {
+			await this.oauth.startLogin();
+		} catch (err: unknown) {
+			if (this.unloaded) {
+				return;
+			}
+			const msg = err instanceof Error ? err.message : String(err);
+			new Notice(`Google Drive login failed: ${msg}`, 0);
+		}
 	}
 
 	/** Clears local OAuth credentials without revoking other devices' grants. */
 	async logoutFromGoogle(): Promise<void> {
-		if (!this.wasmBridge || this.dormant) {
+		const bridge = this.wasmBridge;
+		if (!bridge || this.dormant || this.unloaded) {
 			return;
 		}
 		try {
-			const status = await this.wasmBridge.logout();
+			const status = await bridge.logout();
+			if (this.unloaded || this.dormant || this.wasmBridge !== bridge) {
+				return;
+			}
 			this.applyGlobalStatus(status);
 			new Notice('Logged out of Google Drive.', 0);
 		} catch (err: unknown) {
+			if (this.unloaded) {
+				return;
+			}
 			const msg = err instanceof Error ? err.message : String(err);
 			new Notice(`VaultShare logout error: ${msg}`, 0);
 		}
@@ -206,7 +249,7 @@ export default class VaultSharePlugin extends Plugin {
 
 	/** Opens the Initial Sync policy modal if active and not already open. */
 	openInitialSyncModal(): void {
-		if (!this.wasmBridge || this.dormant || this.initialSyncModal) {
+		if (!this.wasmBridge || this.dormant || this.unloaded || this.initialSyncModal) {
 			return;
 		}
 		const modal = new InitialSyncModal(this.app, this.wasmBridge, {
@@ -251,27 +294,35 @@ export default class VaultSharePlugin extends Plugin {
 
 	/** Pauses conflict resolution and persists pause state in IndexedDB. */
 	async pauseSync(): Promise<GlobalStatusEvent | null> {
-		if (!this.wasmBridge || this.dormant) {
+		const bridge = this.wasmBridge;
+		if (!bridge || this.dormant || this.unloaded) {
 			return null;
 		}
-		const status = await this.wasmBridge.pause();
+		const status = await bridge.pause();
+		if (this.unloaded || this.dormant || this.wasmBridge !== bridge) {
+			return null;
+		}
 		this.applyGlobalStatus(status);
 		return status;
 	}
 
 	/** Resumes conflict resolution and wakes Go workers/polling. */
 	async resumeSync(): Promise<GlobalStatusEvent | null> {
-		if (!this.wasmBridge || this.dormant) {
+		const bridge = this.wasmBridge;
+		if (!bridge || this.dormant || this.unloaded) {
 			return null;
 		}
-		const status = await this.wasmBridge.resume();
+		const status = await bridge.resume();
+		if (this.unloaded || this.dormant || this.wasmBridge !== bridge) {
+			return null;
+		}
 		this.applyGlobalStatus(status);
 		return status;
 	}
 
 	/** Triggers an immediate background Full Scan pass. */
 	async startFullScan(): Promise<void> {
-		if (!this.wasmBridge || this.dormant) {
+		if (!this.wasmBridge || this.dormant || this.unloaded) {
 			return;
 		}
 		await this.wasmBridge.startFullScan();
@@ -282,16 +333,23 @@ export default class VaultSharePlugin extends Plugin {
 	 * (`src/ui/flush-pending.ts`); a notice explains when it can't.
 	 */
 	syncChanges(): Promise<boolean> {
-		const running = this.wasmBridge && !this.dormant && this.engineStarted ? this.wasmBridge : null;
+		const running =
+			this.wasmBridge && !this.dormant && !this.unloaded && this.engineStarted
+				? this.wasmBridge
+				: null;
 		return syncChanges(this.app, running, this.currentStatus);
 	}
 
 	/** Clears all local Sync State DB records while retaining OAuth credentials. */
 	async clearAllState(): Promise<void> {
-		if (!this.wasmBridge || this.dormant) {
+		const bridge = this.wasmBridge;
+		if (!bridge || this.dormant || this.unloaded) {
 			return;
 		}
-		const status = await this.wasmBridge.clearAllState();
+		const status = await bridge.clearAllState();
+		if (this.unloaded || this.dormant || this.wasmBridge !== bridge) {
+			return;
+		}
 		this.applyGlobalStatus(status);
 		new Notice('VaultShare local sync state cleared.', 0);
 	}
@@ -421,24 +479,35 @@ export default class VaultSharePlugin extends Plugin {
 	}
 
 	private async startEngineAndWatchers(): Promise<void> {
-		if (!this.wasmBridge || this.dormant) {
+		const bridge = this.wasmBridge;
+		if (!bridge || this.dormant || this.unloaded) {
 			return;
 		}
 		try {
 			const prevQuitLogs = takePreviousQuitLogs(this.app);
-			const status = await this.wasmBridge.start(this.settings, {
+			const status = await bridge.start(this.settings, {
 				prevQuitLogs,
 				pluginVersion: this.manifest.version,
 			});
+			if (this.unloaded || this.dormant || this.wasmBridge !== bridge) {
+				return;
+			}
 			this.engineStarted = true;
 			this.applyGlobalStatus(status);
+			bridge.notifyGlobalStatus(status);
+			if (this.unloaded || this.dormant || this.wasmBridge !== bridge) {
+				return;
+			}
 			this.registerVaultWatchers();
 			this.openPaths = null; // a fresh engine knows no open files yet
 			this.reportOpenPaths();
-			void reportVisibility(this.wasmBridge, this.app).catch((err: unknown) => {
+			void reportVisibility(bridge, this.app).catch((err: unknown) => {
 				console.error('VaultShare failed to report window visibility:', err);
 			});
 		} catch (err: unknown) {
+			if (this.unloaded || this.dormant || this.wasmBridge !== bridge) {
+				return;
+			}
 			const msg = err instanceof Error ? err.message : String(err);
 			console.error('VaultShare Wasm startup failed:', err);
 			new Notice(`VaultShare failed to start: ${msg}`, 0);
@@ -486,7 +555,7 @@ export default class VaultSharePlugin extends Plugin {
 	/** Reports the open-file list to the engine (it skips unchanged lists). */
 	private reportOpenPaths(): void {
 		const bridge = this.wasmBridge;
-		if (!bridge || this.dormant) {
+		if (!bridge || this.dormant || this.unloaded) {
 			return;
 		}
 		void this.openPathsTracker(bridge).report().catch((err: unknown) => {
@@ -504,7 +573,10 @@ export default class VaultSharePlugin extends Plugin {
 		file: TAbstractFile,
 		oldPath?: string,
 	): void {
-		if (!this.wasmBridge || this.dormant) {
+		if (!this.wasmBridge || this.dormant || this.unloaded) {
+			return;
+		}
+		if (kind === 'modify' && this.locker?.isLocked(file.path)) {
 			return;
 		}
 		void this.wasmBridge.onVaultEvent(vaultEventPayload(kind, file, oldPath)).catch((err: unknown) => {
@@ -513,6 +585,9 @@ export default class VaultSharePlugin extends Plugin {
 	}
 
 	private applyGlobalStatus(ev: GlobalStatusEvent): void {
+		if (this.unloaded) {
+			return;
+		}
 		const prev = this.currentStatus;
 		this.currentStatus = ev;
 		this.statusIndicator?.update(ev);
@@ -525,15 +600,25 @@ export default class VaultSharePlugin extends Plugin {
 	}
 
 	private async handleOAuthCallback(params: Record<string, string | undefined>): Promise<void> {
-		if (!this.wasmBridge || this.dormant) {
+		const bridge = this.wasmBridge;
+		if (!bridge || this.dormant || this.unloaded) {
 			return;
 		}
 		try {
-			const refreshToken = this.oauth.handleAuthCallback(params);
-			const status = await this.wasmBridge.setRefreshToken(refreshToken);
+			const refreshToken = await this.oauth.handleAuthCallback(params);
+			if (this.unloaded || this.dormant || this.wasmBridge !== bridge) {
+				return;
+			}
+			const status = await bridge.setRefreshToken(refreshToken);
+			if (this.unloaded || this.dormant || this.wasmBridge !== bridge) {
+				return;
+			}
 			this.applyGlobalStatus(status);
 			new Notice('Connected to Google Drive.');
 		} catch (err: unknown) {
+			if (this.unloaded) {
+				return;
+			}
 			const msg = err instanceof Error ? err.message : String(err);
 			new Notice(`Google Drive login failed: ${msg}`, 0);
 		}

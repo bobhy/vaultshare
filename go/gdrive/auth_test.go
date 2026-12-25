@@ -30,6 +30,16 @@ func (m *memorySecrets) SaveRefreshToken(_ context.Context, tok string) error {
 	return nil
 }
 
+func TestNewTokenManagerDefaultRelayBaseURL(t *testing.T) {
+	tm := NewTokenManager(nil, nil, "  ")
+	if tm.relayBaseURL != DefaultRelayBaseURL {
+		t.Fatalf("relayBaseURL = %q, want %q", tm.relayBaseURL, DefaultRelayBaseURL)
+	}
+	if tm.relayBaseURL != "https://vaultshare-auth.bob-hyman.workers.dev" {
+		t.Fatalf("DefaultRelayBaseURL = %q, want V2 vaultshare-auth URL", tm.relayBaseURL)
+	}
+}
+
 func TestTokenManagerRefreshRotationAndLogout(t *testing.T) {
 	ctx := context.Background()
 	var calls atomic.Int32

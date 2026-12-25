@@ -6,6 +6,9 @@
 
 import type { RequestUrlParam, RequestUrlResponse } from 'obsidian';
 
+/** Mirrors Obsidian's `apiVersion` matching `manifest.json` `minAppVersion`. */
+export const apiVersion = '1.13.0';
+
 /** Mirrors Obsidian's `Platform` flags for unit tests. */
 export const Platform = {
 	isDesktop: true,

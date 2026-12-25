@@ -44,8 +44,19 @@ export function lockEditorEffect(locked: boolean): StateEffect<unknown> {
 interface LockedLeafHandle {
 	cm?: EditorView;
 	overlayEl: HTMLElement;
+	cleanupListeners: () => void;
 	view: TextFileView;
 }
+
+const BLOCKED_INPUT_EVENTS = [
+	'keydown',
+	'keypress',
+	'keyup',
+	'beforeinput',
+	'input',
+	'paste',
+	'drop',
+] as const;
 
 /** The leaves locked for one path, their flushes, and how many callers hold the lock. */
 interface HeldLock {
@@ -75,6 +86,11 @@ export class OpenFileLocker {
 		this.app = app;
 	}
 
+	/** Reports whether at least one lock holder currently holds `path`. */
+	isLocked(path: string): boolean {
+		return this.held.has(path);
+	}
+
 	/**
 	 * Locks every open leaf matching `path` (if any), flushes Obsidian's 2 s save
 	 * buffer before `fn()` executes, and restores editability once the last
@@ -100,6 +116,18 @@ export class OpenFileLocker {
 		}
 	}
 
+	/** Unlocks all currently held leaves (for example during plugin unload). */
+	unlockAll(): void {
+		const handles: LockedLeafHandle[] = [];
+		for (const lock of this.held.values()) {
+			handles.push(...lock.handles);
+		}
+		this.held.clear();
+		for (const handle of handles) {
+			this.unlockHandle(handle);
+		}
+	}
+
 	/**
 	 * Makes every leaf showing `path` that isn't in `locked` read-only, covers it
 	 * with the overlay, and returns the new handles.
@@ -117,8 +145,9 @@ export class OpenFileLocker {
 				if (cm) {
 					cm.dispatch({ effects: lockEditorEffect(true) });
 				}
+				const cleanupListeners = attachInputBlockers(view.containerEl);
 				const overlayEl = attachSyncOverlay(view.containerEl);
-				handles.push({ cm, overlayEl, view });
+				handles.push({ cm, overlayEl, cleanupListeners, view });
 			}
 		});
 		return handles;
@@ -136,10 +165,22 @@ export class OpenFileLocker {
 		}
 		this.held.delete(path);
 		for (const handle of lock.handles) {
-			handle.overlayEl.remove();
-			handle.cm?.dispatch({ effects: lockEditorEffect(false) });
-			this.restoreFocus(handle);
+			this.unlockHandle(handle);
 		}
+	}
+
+	private unlockHandle(handle: LockedLeafHandle): void {
+		const run = (step: () => void): void => {
+			try {
+				step();
+			} catch (err: unknown) {
+				console.error('VaultShare failed to unlock leaf:', err);
+			}
+		};
+		run(() => handle.cleanupListeners());
+		run(() => handle.overlayEl.remove());
+		run(() => handle.cm?.dispatch({ effects: lockEditorEffect(false) }));
+		run(() => this.restoreFocus(handle));
 	}
 
 	/**
@@ -173,4 +214,25 @@ function attachSyncOverlay(containerEl: HTMLElement): HTMLElement {
 	overlay.createDiv({ cls: 'vaultshare-lock-spinner' });
 	overlay.createSpan({ cls: 'vaultshare-lock-label', text: 'Synchronizing...' });
 	return overlay;
+}
+
+function attachInputBlockers(containerEl: HTMLElement): () => void {
+	if (typeof containerEl.addEventListener !== 'function') {
+		return () => undefined;
+	}
+	const block = (ev: Event): void => {
+		ev.preventDefault();
+		ev.stopPropagation();
+	};
+	for (const type of BLOCKED_INPUT_EVENTS) {
+		containerEl.addEventListener(type, block, { capture: true });
+	}
+	return () => {
+		if (typeof containerEl.removeEventListener !== 'function') {
+			return;
+		}
+		for (const type of BLOCKED_INPUT_EVENTS) {
+			containerEl.removeEventListener(type, block, { capture: true });
+		}
+	};
 }

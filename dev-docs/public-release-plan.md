@@ -38,16 +38,16 @@ Triage every item in [backlog.md](backlog.md) into **fix before release**, **def
   - Treat `.md` with invalid UTF-8 as binary in `GetConflictContent` (`go/syncengine/api.go`)
 
 ### 2B. Conflict UX, editor safety, lifecycle & OAuth
-- [ ] **B4.2 (`C7`, `H19`) `ConflictMarkerNavigator` live-edit safety & navigation** (`src/ui/conflict-marker-navigator.ts`, `src/main.ts`)
+- [x] **B4.2 (`C7`, `H19`) `ConflictMarkerNavigator` live-edit safety & navigation** (`src/ui/conflict-marker-navigator.ts`, `src/main.ts`)
   - Re-parse/map ranges on `tr.docChanged`, `await view.save()` before `clearMarkerConflict`, empty-segment trailing newline fix, line-0/backward navigation, mobile `touchend`→`click`. *(Plain-marker chooser in `ReconcileView` and auto-open `find-next-conflict` deferred to post-release.)*
-- [ ] **B4.3 Startup/unload races, view restoration & save-before-flush** (`src/main.ts`, `src/ui/log-view.ts`, `src/ui/sync-status-view.ts`, `src/ui/reconcile-view.ts`)
-- [ ] **B4.4 Harden `ReconcileView`, `OpenFileLocker`, `LogView`, `GlobalStatusIndicator`, `styles.css`**
+- [x] **B4.3 Startup/unload races, view restoration & save-before-flush** (`src/main.ts`, `src/ui/log-view.ts`, `src/ui/sync-status-view.ts`, `src/ui/reconcile-view.ts`)
+- [x] **B4.4 Harden `ReconcileView`, `OpenFileLocker`, `LogView`, `GlobalStatusIndicator`, `styles.css`**
   - Include two-step **Delete everywhere** confirmation, **Restore Drive version** labeling, `OpenFileLocker` read-only/echo/cleanup guards, `LogView` horizon/severity/incremental append/ref-count, mobile ribbon priority, repeat failing paths & pending account-check status.
-- [ ] **A7: Display VaultShare & Obsidian versions on Settings page** (`src/settings.ts`)
+- [x] **A7: Display VaultShare & Obsidian versions on Settings page** (`src/settings.ts`)
   - Display VaultShare (`this.manifest.version`) and Obsidian (`apiVersion`) versions on the Settings page so users can copy/paste them manually into issue reports.
-- [ ] **B4.5 (`H16`, `M9`, `IR-M5`) New Google OAuth2 app, Cloudflare Worker relay & OAuth hardening** (`src/auth/oauth.ts`, `obsidian-auth-relay`)
-  - Create a new Google OAuth2 app (new redirect URL, evaluate Google branding verification) and switch VaultShare over before public release (retire old `vault-share` app later).
-  - Ephemeral ECDH P-256 + AES-GCM encrypted refresh-token handoff (requires explicit go-ahead before deploying Worker), `sessionStorage`/`localStorage` TTL for mobile WebView eviction, clear `error` / `error_description` handling.
+- [x] **B4.5 (`H16`, `M9`, `IR-M5`) New Google OAuth2 app, Cloudflare Worker relay & OAuth hardening** (`src/auth/oauth.ts`, `obsidian-google-auth-relay`)
+  - Independent V2 `vaultshare-auth` Cloudflare Worker (`https://vaultshare-auth.bob-hyman.workers.dev`) and Google OAuth2 app (`86246034869-p9f458b5m1h9ni22kmjoorlvjrgpme6r.apps.googleusercontent.com`, `obsidian://vaultshare-auth`, `app: "vaultshare"`) wired and ready for deployment (`npx wrangler secret put GOOGLE_CLIENT_SECRET` + `npm run deploy`; old `vault-share` Worker remains separate for V1).
+  - Ephemeral ECDH P-256 + HKDF-SHA-256 + AES-GCM encrypted refresh-token handoff, `sessionStorage`/`localStorage` 10-minute TTL for mobile WebView eviction, clear `error` / `error_description` handling.
 
 ### 2C. Sync engine & Drive client hardening
 - [ ] **B2.5 (`IR-M4`) Single Drive move on local folder rename** (or fold into the overall rename & folder-lifecycle revisit)
@@ -57,7 +57,7 @@ Triage every item in [backlog.md](backlog.md) into **fix before release**, **def
   - `C8`, `C10`, `C14`: accepted as desirable behavior; no fixes needed.
   - `C13` (cross-platform case-only / OS-invalid filename chars): deferred to post-release; document caveat in `README.md` (Phase 4).
 - [ ] **B2.13 (`IR-L7`) Full Scan performance** (skip marker audit on unchanged clean files, incremental path index) — decide: release blocker or GitHub Issue.
-- [ ] **A7: Toolbar Full Scan in-progress indicator** (pre-release)
+- [x] **A7: Toolbar Full Scan in-progress indicator** (pre-release)
 
 ---
 
@@ -76,8 +76,8 @@ Triage every item in [backlog.md](backlog.md) into **fix before release**, **def
 - [ ] **Split & review user and developer documentation (`README.md`, `CONTRIBUTING.md`, `DEVELOPERS.md`)** *(in progress — release blocker)*
   - Finish and review user-facing documentation in `README.md` (VaultShare V2 commands, manual V1 → V2 migration steps, `C4` automatic duplicate-file handling, `C13` cross-platform filename/case caveat, `.trash` recommendation, `drive.file` scope, minimized-Desktop sync documented as an **Open Issue**, network/third-party disclosures: Google Drive API, Cloudflare Worker relay, Google account requirement). *(Live-event `C5` duplicate-folder consolidation deferred post-release.)*
   - Move developer and contributor documentation into `CONTRIBUTING.md` and `DEVELOPERS.md`.
-- [ ] **B5.4 (`H25`, `IR-M8`, Spec §5) Synchronize design docs**
-  - Sync `dev-docs/functional spec.md`, `sync-engine-design.md`, `drive-api-design.md`, `db-design.md`, and `bridge-ui-design.md` with final code (and cross off the `2.1.0`-fixed Wasm unload teardown note).
+- [x] **B5.4 (`H25`, `IR-M8`, Spec §5) Synchronize design docs**
+  - Sync `dev-docs/functional spec.md`, `sync-engine-design.md`, `drive-api-design.md`, `db-design.md`, and `bridge-ui-design.md` with final code (clean Wasm unload teardown confirmed shipped in `2.1.0`).
 - [ ] **Verify Obsidian Community Plugin guidelines**
   - Check `manifest.json` (`id`, `name`, `version`, `minAppVersion`, `description`, `author`, `isDesktopOnly: false`), no Node/Electron APIs in `src/`, sentence-case UI copy, no unexpected network traffic.
   - Note: confirm whether `minAppVersion` (`1.13.0`) and `main.js` size (~4.8 MiB) are acceptable for community review.

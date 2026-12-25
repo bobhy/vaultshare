@@ -252,7 +252,10 @@ There are three strict priority levels—interactive (currently open/active file
 
 ### Setting: sync root folder
 The folder in Drive that corresponds to the root of the local vault.  Default is the name of the local vault (sanitized as needed for Drive).
-The full folder path in Drive is `My Drive / VaultShare / <syncRootFolder>`.  All folders created by the plugin are children of `VaultShare`.
+The full folder path in Drive is `My Drive / VaultShare / <syncRootFolder>`.  All folders created by the plugin are children of `VaultShare`. Changing it requires a two-step **Confirm reset** and emits a persistent notice confirming the local sync history reset (and noting if sync is paused).
+
+### Setting: About
+Displays the **VaultShare version** and **Obsidian version** as selectable text for manual copy/paste into bug reports.
 
 #### Setting: Sync Resolution options
 Users configure resolution via two controls:
@@ -293,37 +296,36 @@ Full Scan has no separate pause control, but automatically pauses whenever confl
 ### Command: Reconcile conflicts
 
 Primary command **Reconcile conflicts** opens or focuses a dedicated non-modal workspace tab (`ItemView` via `workspace.getLeaf('tab')`)
-that steps through all files flagged for manual intervention in the Sync State DB (`Conflict 1 of N`, with `Previous` and `Next`; leaving reconciliation without reviewing all conflicts requires no warning).
+that steps through all files flagged for manual intervention in the Sync State DB (`Conflict 1 of N`, with `Previous` and `Next`; leaving reconciliation without reviewing all conflicts requires no warning, and there is no **Skip** button).
 Additional editor commands **Find next conflict** and **Find previous conflict** navigate markers inside an open file.
 
-If the conflict is a merged `.md` text file containing conflict markers, VaultShare opens the note in a normal editor tab and uses a
-CodeMirror 6 editor extension to highlight conflict regions and float a panel with per-segment resolution buttons (`base`, `A1`, `A2`, …, plus previous/next chevron icon buttons and close), clearing the conflict flag in the Sync State DB once no conflict markers remain. For non-`.md` text files (which Obsidian does not edit natively), **Reconcile conflicts** shows a warning to resolve the markers in an external editor and keeps **Mark resolved**.
+If the conflict is a merged `.md` text file containing conflict markers, VaultShare opens the note in a normal editor tab in source mode and uses a
+CodeMirror 6 editor extension to highlight conflict regions and float a panel with per-segment resolution buttons (`base`, `A1`, `A2`, …, plus previous/next chevron icon buttons and close), re-parsing if the note is edited while the panel is open, saving the buffer before clearing the conflict flag in the Sync State DB once no conflict markers remain. *(Auto-opening `find-next-conflict` on file open and an inline plain-marker chooser in `Reconcile conflicts` remain deferred post-release.)* For non-`.md` text files (which Obsidian does not edit natively), **Reconcile conflicts** shows a warning to resolve the markers in an external editor and keeps **Mark resolved**.
 
 If the conflict involves multiple conflicting versions of the file, the non-modal tab shows:
-- a list of candidate versions with metadata (Local vs. Drive, Drive file ID for duplicates, modified time, size),
+- a list of candidate versions with metadata (Local vs. Drive, Drive file ID for duplicates, modified time, size, trashed status),
 - a non-modal **Preview** action for inspecting individual versions,
-- **Keep local** / **Keep Drive** actions to choose the winner and discard the rest (no rename control needed),
+- **Keep local** / **Keep Drive** (labeled **Restore Drive version** when the Drive candidate is trashed, untrashing and pulling it) actions to choose the winner and discard the rest (no rename control needed),
 - for a text file, **Merge all versions**: combines every version into one (if they overlap, nothing changes and the conflict stays),
-- **Delete everywhere**, and
+- two-step **Delete everywhere** confirmation (and two-step bulk **Apply all N deletions** when more than one `missing` conflict is listed), and
 - leaving the conflict for later: moving on or closing the tab keeps it listed without a warning.
 
 ### Global conflict indicator
 A single compact status bar item on desktop (`addStatusBarItem()`), mirrored by a floating pill and ribbon icons on mobile (where the status bar is hidden),
 using a three-part layout:
-- **Engine icon (left)**: shows conflict resolution state only (**paused**, **running**, **sign in required**, or **initial setup**; Full Scan status is intentionally omitted
-  from the icon to keep it uncluttered). Clicking opens or focuses **Sync Status** (or Settings when signed out, or the Initial Sync dialog when awaiting initial setup).
+- **Engine icon (left)**: shows conflict resolution state (**paused**, **running**, **sign in required**, or **initial setup**) plus a **Scan** indicator when a Full Scan is in progress. Clicking opens or focuses **Sync Status** (or Settings when signed out, or the Initial Sync dialog when awaiting initial setup); on the mobile status ribbon icon, sign-in and initial-sync setup take priority over the conflict warning icon.
 - **Sync (middle; its own ribbon icon on mobile)**: renders icon + `"Sync"` label (and pending file count when `> 0`, e.g., `Sync 3`) on desktop and the mobile floating pill; on the mobile ribbon icon, shows the pending count in the hover tooltip (`"Sync"` / `"Sync (N pending)"`). It always uses normal text color (never faint) so the user knows it is always clickable. Shows how many files still have pending local edits or Drive changes to apply, not counting Full Scan. Clicking it opens the Initial Sync dialog if awaiting setup, otherwise runs **Sync changes**: VaultShare saves open notes, checks Drive, and sends and applies everything pending straight away instead of waiting for its timers. While sync is paused or you are signed out, the count still shows, and clicking explains why nothing can be sent. A notice also says when Google Drive couldn't be reached, when changes are still waiting after the flush, or when a Full Scan is running: your changes are still sent then, and Drive is checked for other devices' changes once the scan finishes.
 - **Conflict badge (right, shown only when conflicts > 0)**: high-contrast count pill (e.g., `⚠ 3`) for pending manual interventions.
   Clicking opens **Reconcile conflicts**.
 
 ### Side window: Logging
-Uses technology from "vault-share" project.
+Uses technology from "vault-share" project, honoring configured **Log severity** and **Log buffer size** settings, appending live entries incrementally without disturbing text selection, and ref-counting active log tabs.
 Filterable severity.
-Might have Pause/Resume button.
+Has Pause/Resume, Copy, and Clear buttons.
 
 ### Side window: Sync Status
 
-Shows current state and statistics for all sync operations and includes controls for managing them, updating live while open. Surfaces multi-device presence in the **Peer Devices** card, decomposed with **(a) Presence table from Drive** above **(b) Local judgement**:
+Shows current state and statistics for all sync operations and includes controls for managing them, updating live while open (including a **Repeated sync failures** card for paths failing repeatedly and a warning banner when Google account verification is pending). Surfaces multi-device presence in the **Peer Devices** card, decomposed with **(a) Presence table from Drive** above **(b) Local judgement**:
 - **(a) Presence table from Drive**: every `vsp_*` entry last observed on the sync root folder (including this device's own Drive entry, which can lag behind or show absent/expired even while the local client is active), with server-adjusted age, freshness, and decoded view paths (or raw hash).
 - **(b) Local judgement**: notification mode (**Slow - no peers detected** / **Normal - peer(s) detected** / **Fast - sharing same view(s)**), current effective `changes.list` poll interval and publish cadence, and locally tracked visible views. When the window is idle on desktop, Engine shows **Idle** and **Peer Devices** shows **Not checking for peers while idle.** and **Notification mode: Off — window idle**.
 

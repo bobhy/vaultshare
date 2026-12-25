@@ -239,6 +239,8 @@ type GlobalStatusEvent struct {
 	// Drive changes drain), which counts as pending work too. It is false while
 	// sync is paused, signed out or offline, when the catch-up can't progress.
 	CatchingUp bool `json:"catchingUp"`
+	// FullScanActive is true while a Full Scan discovery pass is running.
+	FullScanActive bool `json:"fullScanActive"`
 }
 
 // FullScanStatus summarizes the progress and throughput of the Full Scan walker.
@@ -320,12 +322,21 @@ type PresenceStatus struct {
 	Entries            []PresencePeerEntry `json:"entries"`
 }
 
+// FailingPathEntry describes a path experiencing repeated sync failures (B2.10).
+type FailingPathEntry struct {
+	Path          string `json:"path"`
+	Attempts      int    `json:"attempts"`
+	LastError     string `json:"lastError"`
+	NextRetryAtMs int64  `json:"nextRetryAtMs,omitempty"`
+}
+
 // SyncStatusSnapshot is the full telemetry payload polled by SyncStatusView while open.
 type SyncStatusSnapshot struct {
 	Paused                bool                `json:"paused"`
 	NeedsLogin            bool                `json:"needsLogin"`
 	AwaitingInitialSync   bool                `json:"awaitingInitialSync"`
 	PendingInitialDeletes *InitialDeleteGuard `json:"pendingInitialDeletes,omitempty"`
+	AccountCheckPending   bool                `json:"accountCheckPending"`
 	FullScan              FullScanStatus      `json:"fullScan"`
 	Queued                QueueCounts         `json:"queued"`
 	InFlight              int                 `json:"inFlight"`
@@ -334,6 +345,7 @@ type SyncStatusSnapshot struct {
 	SessionResolutions    ResolutionCounters  `json:"sessionResolutions"`
 	Conflicts             ConflictCounts      `json:"conflicts"`
 	Presence              PresenceStatus      `json:"presence"`
+	FailingPaths          []FailingPathEntry  `json:"failingPaths"`
 }
 
 // LogEntry represents a single structured log record retained in Go's ring buffer.

@@ -20,6 +20,7 @@ const validSnapshot = {
 	paused: false,
 	needsLogin: false,
 	awaitingInitialSync: false,
+	accountCheckPending: false,
 	fullScan: { active: true, scanned: 12, total: 50, filesPerSec: 8.5 },
 	queued: { high: 1, bulk: 4 },
 	inFlight: 2,
@@ -58,6 +59,14 @@ const validSnapshot = {
 			},
 		],
 	},
+	failingPaths: [
+		{
+			path: 'Broken.md',
+			attempts: 3,
+			lastError: 'download failed',
+			nextRetryAtMs: 1700000120000,
+		},
+	],
 };
 
 describe('Wasm JSON validators', () => {
@@ -70,6 +79,7 @@ describe('Wasm JSON validators', () => {
 			conflictsTotal: 3,
 			pendingWork: 2,
 			catchingUp: true,
+			fullScanActive: true,
 		};
 		expect(parseGlobalStatusEvent(status)).toEqual(status);
 		expect(parseFlushResult({ drained: true, driveCheck: 'done' })).toEqual({ drained: true, driveCheck: 'done' });
@@ -92,8 +102,21 @@ describe('Wasm JSON validators', () => {
 				conflictsTotal: Number.NaN,
 				pendingWork: 0,
 				catchingUp: false,
+				fullScanActive: false,
 			},
 			error: /GlobalStatusEvent\.conflictsTotal/,
+		},
+		{
+			name: 'missing fullScanActive',
+			input: {
+				paused: false,
+				needsLogin: false,
+				awaitingInitialSync: false,
+				conflictsTotal: 0,
+				pendingWork: 0,
+				catchingUp: false,
+			},
+			error: /GlobalStatusEvent\.fullScanActive/,
 		},
 	])('rejects malformed GlobalStatusEvent ($name)', ({ input, error }) => {
 		expect(() => parseGlobalStatusEvent(input)).toThrow(error);
@@ -113,15 +136,19 @@ describe('Wasm JSON validators', () => {
 		expect(snap.awaitingInitialSync).toBe(false);
 		expect(snap.startupCatchUp).toEqual({ running: false, lastMs: 1250, maxMs: 4000 });
 		expect(snap.presence).toEqual(validSnapshot.presence);
+		expect(snap.accountCheckPending).toBe(false);
+		expect(snap.failingPaths).toEqual(validSnapshot.failingPaths);
 
 		const normalized = parseSyncStatusSnapshot({
 			...validSnapshot,
+			failingPaths: null,
 			presence: {
 				...validSnapshot.presence,
 				visiblePaths: null,
 				entries: null,
 			},
 		});
+		expect(normalized.failingPaths).toEqual([]);
 		expect(normalized.presence.visiblePaths).toEqual([]);
 		expect(normalized.presence.entries).toEqual([]);
 
@@ -149,6 +176,10 @@ describe('Wasm JSON validators', () => {
 		{ name: 'bad presence.entries type', patch: { presence: { ...validSnapshot.presence, entries: {} } }, error: /Expected array PresenceStatus\.entries/ },
 		{ name: 'bad PresencePeerEntry.clientKey', patch: { presence: { ...validSnapshot.presence, entries: [{ ...validSnapshot.presence.entries[0], clientKey: null }] } }, error: /PresencePeerEntry\.clientKey/ },
 		{ name: 'bad PresencePeerEntry.views item', patch: { presence: { ...validSnapshot.presence, entries: [{ ...validSnapshot.presence.entries[0], views: [true] }] } }, error: /Expected string in PresencePeerEntry\.views/ },
+		{ name: 'bad accountCheckPending', patch: { accountCheckPending: 'yes' }, error: /SyncStatusSnapshot\.accountCheckPending/ },
+		{ name: 'bad failingPaths type', patch: { failingPaths: {} }, error: /Expected array SyncStatusSnapshot\.failingPaths/ },
+		{ name: 'bad FailingPathEntry.attempts', patch: { failingPaths: [{ path: 'a.md', attempts: 'three', lastError: 'err' }] }, error: /FailingPathEntry\.attempts/ },
+		{ name: 'bad FailingPathEntry.nextRetryAtMs', patch: { failingPaths: [{ path: 'a.md', attempts: 3, lastError: 'err', nextRetryAtMs: 'soon' }] }, error: /FailingPathEntry\.nextRetryAtMs/ },
 	])('rejects malformed SyncStatusSnapshot ($name)', ({ patch, error }) => {
 		expect(() => parseSyncStatusSnapshot({ ...validSnapshot, ...patch })).toThrow(error);
 	});

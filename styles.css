@@ -62,6 +62,7 @@
 .vaultshare-status-btn {
 	display: inline-flex;
 	align-items: center;
+	gap: 4px;
 	padding: 2px 4px;
 }
 
@@ -71,6 +72,15 @@
 
 .vaultshare-status-btn.is-paused {
 	color: var(--text-muted);
+}
+
+.vaultshare-status-btn.is-scanning {
+	color: var(--interactive-accent);
+}
+
+.vaultshare-scan-label {
+	font-size: var(--font-ui-smaller);
+	font-weight: 600;
 }
 
 .vaultshare-conflict-pill {
@@ -133,6 +143,12 @@
 	border-top-color: var(--interactive-accent);
 	border-radius: 50%;
 	animation: vaultshare-spin 0.8s linear infinite;
+}
+
+.vaultshare-lock-label {
+	font-size: var(--font-ui-small);
+	font-weight: 500;
+	color: var(--text-normal);
 }
 
 @keyframes vaultshare-spin {
@@ -201,6 +217,7 @@
 	gap: 10px;
 }
 
+.vaultshare-view .is-hidden,
 .vaultshare-status-body.is-hidden,
 .vaultshare-card.is-hidden,
 .vaultshare-error.is-hidden,
@@ -216,10 +233,27 @@
 	gap: 10px;
 }
 
+.vaultshare-initial-summary {
+	gap: 6px;
+}
+
 .vaultshare-initial-options {
 	display: flex;
 	flex-direction: column;
 	gap: 8px;
+}
+
+.vaultshare-initial-option {
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-s, 6px);
+	padding: 8px 10px;
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+
+.vaultshare-initial-policy {
+	font-weight: var(--font-semibold);
 }
 
 .vaultshare-initial-radio-label,
@@ -371,6 +405,10 @@
 	color: var(--text-muted);
 }
 
+.vaultshare-log-msg {
+	color: var(--text-normal);
+}
+
 .vaultshare-log-detail {
 	color: var(--text-muted);
 }
@@ -413,6 +451,13 @@
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
+}
+
+.vaultshare-reconcile-detail {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	min-width: 0;
 }
 
 .vaultshare-badge {
@@ -467,4 +512,40 @@
 
 .vaultshare-conflict-banner-sep {
 	flex: 1 1 auto;
+}
+
+.vaultshare-conflict-banner-btn,
+.vaultshare-conflict-banner-nav,
+.vaultshare-conflict-banner-close {
+	cursor: pointer;
+}
+
+.vaultshare-failing-list {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+
+.vaultshare-failing-row {
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-s, 6px);
+	padding: 6px 8px;
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	background: var(--background-primary);
+}
+
+.vaultshare-settings-note {
+	margin-top: 4px;
+	font-size: var(--font-ui-small);
+	color: var(--text-muted);
+}
+
+.vaultshare-version-value {
+	font-family: var(--font-monospace);
+	font-size: var(--font-ui-small);
+	color: var(--text-normal);
+	user-select: text;
+	-webkit-user-select: text;
 }

@@ -74,6 +74,7 @@ describe('GoWasmBridge', () => {
 			conflictsTotal: 0,
 			pendingWork: 1,
 			catchingUp: false,
+			fullScanActive: false,
 		};
 		invokeMock.mockResolvedValue(JSON.stringify(statusPayload));
 
@@ -102,6 +103,7 @@ describe('GoWasmBridge', () => {
 			conflictsTotal: 0,
 			pendingWork: 0,
 			catchingUp: false,
+			fullScanActive: false,
 		};
 		invokeMock.mockResolvedValue(JSON.stringify(statusPayload));
 		expect(await bridge.pause()).toEqual(statusPayload);
@@ -143,6 +145,7 @@ describe('GoWasmBridge', () => {
 			conflictsTotal: 2,
 			pendingWork: 0,
 			catchingUp: false,
+			fullScanActive: false,
 		};
 		host?.emitEvent('globalStatus', JSON.stringify(ev));
 		expect(statuses).toEqual([ev]);
@@ -197,6 +200,7 @@ describe('GoWasmBridge', () => {
 			conflictsTotal: 0,
 			pendingWork: 0,
 			catchingUp: false,
+			fullScanActive: false,
 		};
 		invokeMock.mockResolvedValueOnce(JSON.stringify(doneStatus));
 		expect(await bridge.confirmInitialSync({ policy: 'merge', deleteUnmatched: false })).toEqual(doneStatus);
@@ -229,6 +233,7 @@ describe('GoWasmBridge', () => {
 			conflictsTotal: 0,
 			pendingWork: 0,
 			catchingUp: false,
+			fullScanActive: false,
 		};
 		expect(() => fakeWindow.__vaultshareHost?.emitEvent('globalStatus', JSON.stringify(ev))).not.toThrow();
 		expect(() => fakeWindow.__vaultshareHost?.emitEvent('globalStatus', '{bad json')).not.toThrow();
@@ -269,6 +274,7 @@ describe('GoWasmBridge', () => {
 			conflictsTotal: 0,
 			pendingWork: 0,
 			catchingUp: false,
+			fullScanActive: false,
 		};
 		invokeMock.mockResolvedValue(JSON.stringify(statusPayload));
 		const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -322,6 +328,7 @@ describe('GoWasmBridge', () => {
 			conflictsTotal: 0,
 			pendingWork: 0,
 			catchingUp: false,
+			fullScanActive: false,
 		};
 		invokeMock.mockResolvedValue(JSON.stringify(statusPayload));
 		const bridge = new GoWasmBridge({} as App);
@@ -347,6 +354,7 @@ describe('GoWasmBridge', () => {
 		conflictsTotal: 0,
 		pendingWork: 0,
 		catchingUp: false,
+		fullScanActive: false,
 	};
 	const sampleSettings = {
 		schemaVersion: 1,
@@ -365,6 +373,7 @@ describe('GoWasmBridge', () => {
 		paused: false,
 		needsLogin: false,
 		awaitingInitialSync: false,
+		accountCheckPending: false,
 		fullScan: { active: false, scanned: 0, total: 0, filesPerSec: 0 },
 		queued: { high: 0, bulk: 0 },
 		inFlight: 0,
@@ -394,6 +403,7 @@ describe('GoWasmBridge', () => {
 			selfPresentOnDrive: false,
 			entries: [],
 		},
+		failingPaths: [],
 	};
 
 	it.each([
@@ -523,5 +533,13 @@ describe('GoWasmBridge', () => {
 		const result = await call(bridge);
 		expect(invokeMock).toHaveBeenCalledWith(method, JSON.stringify(payload));
 		expect(result).toEqual(want);
+	});
+
+	it('notifyGlobalStatus triggers globalStatus listeners safely', () => {
+		const bridge = new GoWasmBridge({} as App);
+		const received: unknown[] = [];
+		bridge.on('globalStatus', (ev) => received.push(ev));
+		bridge.notifyGlobalStatus(needsLoginStatus);
+		expect(received).toEqual([needsLoginStatus]);
 	});
 });
