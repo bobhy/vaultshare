@@ -15,7 +15,6 @@ import (
 )
 
 const (
-	defaultWorkerCount    = 3
 	statusHeartbeatPeriod = time.Minute
 	pauseNoticeMessage    = "VaultShare conflict resolution is paused. Use Resume sync in Sync status or the command palette to continue."
 	loginNoticeMessage    = "VaultShare Google Drive authorization expired or is missing. Sign in again in Settings."
@@ -75,7 +74,8 @@ type Engine struct {
 	metrics   *metricsTracker
 	now       func() time.Time
 
-	workerCount int
+	workerCount      int
+	fixedWorkerCount int
 
 	co      *coordinator
 	coState *coState
@@ -118,24 +118,28 @@ func NewEngine(deps EngineDeps) *Engine {
 		nowFn = time.Now
 	}
 	workers := deps.WorkerCount
-	if workers <= 0 {
-		workers = defaultWorkerCount
+	fixedWorkers := 0
+	if workers > 0 {
+		fixedWorkers = workers
+	} else {
+		workers = settings.MaxConcurrentWorkersLimit
 	}
 	defCfg := settings.DefaultSettings()
 	e := &Engine{
-		vault:       deps.Vault,
-		drive:       deps.Drive,
-		auth:        deps.Auth,
-		store:       deps.Store,
-		cache:       syncstate.NewCache(deps.Store),
-		transport:   deps.Transport,
-		sink:        deps.Sink,
-		logs:        newLogRing(defCfg.LogMinSeverity, defCfg.LogHorizon, deps.Sink),
-		metrics:     &metricsTracker{},
-		now:         nowFn,
-		workerCount: workers,
-		co:          &coordinator{},
-		eventCh:     make(chan vaultEventReq, 256),
+		vault:            deps.Vault,
+		drive:            deps.Drive,
+		auth:             deps.Auth,
+		store:            deps.Store,
+		cache:            syncstate.NewCache(deps.Store),
+		transport:        deps.Transport,
+		sink:             deps.Sink,
+		logs:             newLogRing(defCfg.LogMinSeverity, defCfg.LogHorizon, deps.Sink),
+		metrics:          &metricsTracker{},
+		now:              nowFn,
+		workerCount:      workers,
+		fixedWorkerCount: fixedWorkers,
+		co:               &coordinator{},
+		eventCh:          make(chan vaultEventReq, 256),
 	}
 	e.coState = newCoordinatorState(e)
 	e.startCoordinator()
@@ -152,7 +156,7 @@ func NewEngine(deps EngineDeps) *Engine {
 func (e *Engine) Start(ctx context.Context, cfg settings.PluginSettings, vaultName string, runLoops bool) error {
 	cfg = settings.NormalizeSettings(cfg)
 	if e.transport != nil {
-		e.transport.SetMaxPending(cfg.MaxPendingRequests)
+		e.transport.SetMaxPending(settings.MaxHTTPRequests(cfg))
 	}
 	e.logs.Configure(cfg.LogMinSeverity, cfg.LogHorizon)
 

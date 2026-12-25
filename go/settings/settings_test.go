@@ -22,6 +22,27 @@ func TestDefaultSettingsJSONRoundTrip(t *testing.T) {
 	}
 }
 
+func TestMaxHTTPRequests(t *testing.T) {
+	tests := []struct {
+		name    string
+		workers int
+		want    int
+	}{
+		{name: "zero falls back to default", workers: 0, want: DefaultSettings().MaxConcurrentWorkers + DriveRequestHeadroom},
+		{name: "default 3 workers allows 6 HTTP requests", workers: 3, want: 6},
+		{name: "max 10 workers allows 13 HTTP requests", workers: 10, want: 13},
+		{name: "over-limit clamped to max", workers: 99, want: MaxConcurrentWorkersLimit + DriveRequestHeadroom},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := MaxHTTPRequests(PluginSettings{MaxConcurrentWorkers: tc.workers})
+			if got != tc.want {
+				t.Fatalf("MaxHTTPRequests(%d) = %d, want %d", tc.workers, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestNormalizeSettings(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -43,17 +64,17 @@ func TestNormalizeSettings(t *testing.T) {
 		{
 			name: "clamps concurrency, log horizon, and full scan below min",
 			in: PluginSettings{
-				FullScanIntervalMin: 1,
-				MaxPendingRequests:  99,
-				LogMinSeverity:      "BOGUS",
-				LogHorizon:          5,
+				FullScanIntervalMin:  1,
+				MaxConcurrentWorkers: 99,
+				LogMinSeverity:       "BOGUS",
+				LogHorizon:           5,
 			},
 			check: func(t *testing.T, got PluginSettings) {
 				if got.FullScanIntervalMin != MinFullScanIntervalMin {
 					t.Errorf("FullScanIntervalMin = %d, want %d", got.FullScanIntervalMin, MinFullScanIntervalMin)
 				}
-				if got.MaxPendingRequests != MaxPendingRequestsLimit {
-					t.Errorf("MaxPendingRequests = %d, want %d", got.MaxPendingRequests, MaxPendingRequestsLimit)
+				if got.MaxConcurrentWorkers != MaxConcurrentWorkersLimit {
+					t.Errorf("MaxConcurrentWorkers = %d, want %d", got.MaxConcurrentWorkers, MaxConcurrentWorkersLimit)
 				}
 				if got.LogMinSeverity != LogInfo {
 					t.Errorf("LogMinSeverity = %q, want %q", got.LogMinSeverity, LogInfo)
@@ -75,14 +96,14 @@ func TestNormalizeSettings(t *testing.T) {
 			},
 		},
 		{
-			name: "clamps upper LogHorizon and lower MaxPendingRequests",
+			name: "clamps upper LogHorizon and lower MaxConcurrentWorkers",
 			in: PluginSettings{
-				MaxPendingRequests: -3,
-				LogHorizon:         MaxLogHorizon + 500,
+				MaxConcurrentWorkers: -3,
+				LogHorizon:           MaxLogHorizon + 500,
 			},
 			check: func(t *testing.T, got PluginSettings) {
-				if got.MaxPendingRequests != DefaultSettings().MaxPendingRequests {
-					t.Errorf("MaxPendingRequests = %d, want default %d", got.MaxPendingRequests, DefaultSettings().MaxPendingRequests)
+				if got.MaxConcurrentWorkers != DefaultSettings().MaxConcurrentWorkers {
+					t.Errorf("MaxConcurrentWorkers = %d, want default %d", got.MaxConcurrentWorkers, DefaultSettings().MaxConcurrentWorkers)
 				}
 				if got.LogHorizon != MaxLogHorizon {
 					t.Errorf("LogHorizon = %d, want %d", got.LogHorizon, MaxLogHorizon)

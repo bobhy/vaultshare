@@ -68,7 +68,7 @@ Port `TokenManager` from test-gdoc unchanged in behavior:
 
 - `gdrive.Transport` implements `http.RoundTripper` over a `DoFunc`; Wasm `DoFunc` calls Obsidian `requestUrl` (CORS-free, mobile-safe) with
   `throw: false`, bodies as `ArrayBuffer` via `js.CopyBytesToJS` / `js.CopyBytesToGo`.
-- Dynamic counting semaphore capped by `PluginSettings.MaxPendingRequests` (clamp 1–10, default 3); only the RoundTrip holds a permit,
+- Dynamic counting semaphore capped by `settings.MaxHTTPRequests(cfg)` (`MaxConcurrentWorkers + DriveRequestHeadroom`, i.e. workers clamp 1–10 default 3, headroom 3 → HTTP cap 4–13 default 6); only the RoundTrip holds a permit,
   backoff sleeps happen outside it.
 - `requestUrl` cannot be aborted: context cancellation abandons the wait only; the response is discarded when it arrives.
 - Retry policy (`RetryOptions`): up to 6 attempts, 0.5 s base doubling to 30 s max, full jitter, on network errors, `429`, `5xx`, and

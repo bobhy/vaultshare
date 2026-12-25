@@ -359,7 +359,7 @@ describe('GoWasmBridge', () => {
 	const sampleSettings = {
 		schemaVersion: 1,
 		syncRootFolder: 'Vault',
-		maxPendingRequests: 4,
+		maxConcurrentWorkers: 4,
 		syncResolution: ['merge', 'newest', 'manual'],
 		minPollIntervalSec: 10,
 		maxPollIntervalSec: 60,

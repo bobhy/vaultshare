@@ -31,13 +31,17 @@ const (
 
 // Concurrency, timer, and log buffer bounds.
 const (
-	SettingsSchemaVersion   = 1
-	MinPendingRequests      = 1
-	MaxPendingRequestsLimit = 10
-	MinLogHorizon           = 50
-	MaxLogHorizon           = 5000
-	MaxMiddleResolutions    = 2
-	MinOpenLockTimeoutSec   = 0
+	SettingsSchemaVersion     = 1
+	MinConcurrentWorkers      = 1
+	MaxConcurrentWorkersLimit = 10
+	// DriveRequestHeadroom is added to MaxConcurrentWorkers to cap concurrent
+	// outbound Drive HTTP requests (covering systemWorker, presenceWorker, and
+	// one probe or user-triggered RPC alongside file workers).
+	DriveRequestHeadroom   = 3
+	MinLogHorizon          = 50
+	MaxLogHorizon          = 5000
+	MaxMiddleResolutions   = 2
+	MinOpenLockTimeoutSec  = 0
 	// MaxOpenLockTimeoutSec caps OpenLockTimeoutSec (one minute).
 	MaxOpenLockTimeoutSec  = 60
 	MinQuitFlushTimeoutSec = 0
@@ -64,9 +68,9 @@ type PluginSettings struct {
 	SyncResolution      []string `json:"syncResolution"`
 	MinPollIntervalSec  int      `json:"minPollIntervalSec"`
 	MaxPollIntervalSec  int      `json:"maxPollIntervalSec"`
-	FullScanIntervalMin int      `json:"fullScanIntervalMin"`
-	MaxPendingRequests  int      `json:"maxPendingRequests"`
-	LogMinSeverity      string   `json:"logMinSeverity"`
+	FullScanIntervalMin  int      `json:"fullScanIntervalMin"`
+	MaxConcurrentWorkers int      `json:"maxConcurrentWorkers"`
+	LogMinSeverity       string   `json:"logMinSeverity"`
 	LogHorizon          int      `json:"logHorizon"`
 	// OpenLockTimeoutSec bounds how long the active open file waits while a pending
 	// Drive change reported by changes.list is fetched (data.json-only advanced override).
@@ -88,9 +92,9 @@ func DefaultSettings() PluginSettings {
 		SyncResolution:      []string{ResolutionMerge, ResolutionKeepNewest, ResolutionManual},
 		MinPollIntervalSec:  10,
 		MaxPollIntervalSec:  60,
-		FullScanIntervalMin: 1440,
-		MaxPendingRequests:  3,
-		LogMinSeverity:      LogInfo,
+		FullScanIntervalMin:  1440,
+		MaxConcurrentWorkers: 3,
+		LogMinSeverity:       LogInfo,
 		LogHorizon:          500,
 		OpenLockTimeoutSec:  5,
 		QuitFlushTimeoutSec: 5,
@@ -137,7 +141,7 @@ func NormalizeSettings(cfg PluginSettings) PluginSettings {
 	}
 
 	cfg.FullScanIntervalMin = clampPositive(cfg.FullScanIntervalMin, def.FullScanIntervalMin, MinFullScanIntervalMin, MaxFullScanIntervalMin)
-	cfg.MaxPendingRequests = clampPositive(cfg.MaxPendingRequests, def.MaxPendingRequests, MinPendingRequests, MaxPendingRequestsLimit)
+	cfg.MaxConcurrentWorkers = clampPositive(cfg.MaxConcurrentWorkers, def.MaxConcurrentWorkers, MinConcurrentWorkers, MaxConcurrentWorkersLimit)
 
 	switch cfg.LogMinSeverity {
 	case LogDebug, LogInfo, LogWarning, LogError:
@@ -150,6 +154,13 @@ func NormalizeSettings(cfg PluginSettings) PluginSettings {
 	cfg.LogHorizon = clampPositive(cfg.LogHorizon, def.LogHorizon, MinLogHorizon, MaxLogHorizon)
 
 	return cfg
+}
+
+// MaxHTTPRequests returns the outbound Drive HTTP concurrency cap for cfg:
+// clamped MaxConcurrentWorkers plus DriveRequestHeadroom.
+func MaxHTTPRequests(cfg PluginSettings) int {
+	workers := clampPositive(cfg.MaxConcurrentWorkers, DefaultSettings().MaxConcurrentWorkers, MinConcurrentWorkers, MaxConcurrentWorkersLimit)
+	return workers + DriveRequestHeadroom
 }
 
 // NormalizeSyncResolution validates and canonicalizes a SyncResolution list:

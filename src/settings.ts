@@ -66,10 +66,10 @@ const POSITIVE_TIMER_BOUNDS = {
 		min: SETTINGS_LIMITS.minFullScanIntervalMin,
 		max: SETTINGS_LIMITS.maxFullScanIntervalMin,
 	},
-	maxPendingRequests: {
-		def: DEFAULT_SETTINGS.maxPendingRequests,
-		min: SETTINGS_LIMITS.minPendingRequests,
-		max: SETTINGS_LIMITS.maxPendingRequests,
+	maxConcurrentWorkers: {
+		def: DEFAULT_SETTINGS.maxConcurrentWorkers,
+		min: SETTINGS_LIMITS.minConcurrentWorkers,
+		max: SETTINGS_LIMITS.maxConcurrentWorkers,
 	},
 	logHorizon: {
 		def: DEFAULT_SETTINGS.logHorizon,
@@ -97,7 +97,7 @@ type DeclarativeControlKey =
 	| 'logMinSeverity';
 
 const DECLARATIVE_CONTROL_KEYS = new Set<string>([
-	'maxPendingRequests',
+	'maxConcurrentWorkers',
 	'minPollIntervalSec',
 	'maxPollIntervalSec',
 	'logMinSeverity',
@@ -133,6 +133,11 @@ function clampNonNegativeInt(value: unknown, defVal: number, maxVal: number): nu
  */
 export function normalizePluginSettings(raw?: Partial<PluginSettings> | null): PluginSettings {
 	const src = raw && typeof raw === 'object' ? raw : {};
+	const rawRecord = src as Record<string, unknown>;
+	const rawMaxWorkers =
+		src.maxConcurrentWorkers !== undefined
+			? src.maxConcurrentWorkers
+			: rawRecord.maxPendingRequests;
 	const schemaVersion =
 		typeof src.schemaVersion === 'number' &&
 		Number.isFinite(src.schemaVersion) &&
@@ -165,9 +170,9 @@ export function normalizePluginSettings(raw?: Partial<PluginSettings> | null): P
 			src.fullScanIntervalMin,
 			POSITIVE_TIMER_BOUNDS.fullScanIntervalMin,
 		),
-		maxPendingRequests: clampPositiveInt(
-			src.maxPendingRequests,
-			POSITIVE_TIMER_BOUNDS.maxPendingRequests,
+		maxConcurrentWorkers: clampPositiveInt(
+			rawMaxWorkers,
+			POSITIVE_TIMER_BOUNDS.maxConcurrentWorkers,
 		),
 		logMinSeverity:
 			typeof src.logMinSeverity === 'string' && VALID_SEVERITIES.has(src.logMinSeverity)
@@ -462,13 +467,13 @@ export class VaultShareSettingTab extends PluginSettingTab {
 						},
 					},
 					{
-						name: 'Max concurrent Drive requests',
-						desc: `Maximum number of parallel HTTP requests to Google Drive (${SETTINGS_LIMITS.minPendingRequests} to ${SETTINGS_LIMITS.maxPendingRequests}).`,
+						name: 'Max concurrent Drive file workers',
+						desc: `Maximum number of files synced with Google Drive in parallel (${SETTINGS_LIMITS.minConcurrentWorkers} to ${SETTINGS_LIMITS.maxConcurrentWorkers}). Up to ${SETTINGS_LIMITS.driveRequestHeadroom} additional HTTP requests may be in flight for background polling and UI actions.`,
 						control: {
 							type: 'slider',
-							key: 'maxPendingRequests',
-							min: SETTINGS_LIMITS.minPendingRequests,
-							max: SETTINGS_LIMITS.maxPendingRequests,
+							key: 'maxConcurrentWorkers',
+							min: SETTINGS_LIMITS.minConcurrentWorkers,
+							max: SETTINGS_LIMITS.maxConcurrentWorkers,
 							step: 1,
 						},
 					},

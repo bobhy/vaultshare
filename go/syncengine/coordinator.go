@@ -85,6 +85,8 @@ type coState struct {
 
 	queue *workQueue
 	lease leaseTable
+	// fixedWorkerCount pins dispatch concurrency when EngineDeps.WorkerCount > 0 (tests).
+	fixedWorkerCount int
 	// fileTakers are idle file workers waiting for a job.
 	fileTakers []chan *SyncTask
 	// drainWaiters are FlushPending calls waiting for the High lane to drain.
@@ -157,6 +159,7 @@ func newCoordinatorState(e *Engine) *coState {
 		h:                 holdState{cfg: settings.DefaultSettings()},
 		queue:             newWorkQueue(),
 		lease:             newLeaseTable(),
+		fixedWorkerCount:  e.fixedWorkerCount,
 
 		pendingRemote: make(map[string]bool),
 		openPaths:     make(map[string]bool),
@@ -411,6 +414,9 @@ func (c *coState) handle(m any) {
 		if prev.MinPollIntervalSec != m.cfg.MinPollIntervalSec ||
 			prev.MaxPollIntervalSec != m.cfg.MaxPollIntervalSec {
 			c.adjustPollTimer()
+		}
+		if prev.MaxConcurrentWorkers != m.cfg.MaxConcurrentWorkers {
+			c.dispatch()
 		}
 		m.reply <- prev
 	case msgSetPaused:

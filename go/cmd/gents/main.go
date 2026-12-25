@@ -234,8 +234,9 @@ func writeLimits(buf *bytes.Buffer) {
 		name  string
 		value int
 	}{
-		{"minPendingRequests", settings.MinPendingRequests},
-		{"maxPendingRequests", settings.MaxPendingRequestsLimit},
+		{"minConcurrentWorkers", settings.MinConcurrentWorkers},
+		{"maxConcurrentWorkers", settings.MaxConcurrentWorkersLimit},
+		{"driveRequestHeadroom", settings.DriveRequestHeadroom},
 		{"minLogHorizon", settings.MinLogHorizon},
 		{"maxLogHorizon", settings.MaxLogHorizon},
 		{"maxMiddleResolutions", settings.MaxMiddleResolutions},

@@ -186,3 +186,93 @@ func TestStartCanceledContextDoesNotLaunchLoops(t *testing.T) {
 		t.Fatal("loops became active after canceled Start")
 	}
 }
+
+type blockingCreateDrive struct {
+	*fakeDrive
+	started chan string
+	release chan struct{}
+}
+
+func (b *blockingCreateDrive) CreateFile(ctx context.Context, parentID, name, mimeType string, mtimeMs int64, data []byte, stamp syncstate.Stamp) (gdrive.DriveFile, error) {
+	b.started <- name
+	<-b.release
+	return b.fakeDrive.CreateFile(ctx, parentID, name, mimeType, mtimeMs, data, stamp)
+}
+
+func TestLoopsDynamicWorkerLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		v := newFakeVault()
+		fd := newFakeDrive()
+		d := &blockingCreateDrive{
+			fakeDrive: fd,
+			started:   make(chan string, 10),
+			release:   make(chan struct{}),
+		}
+		eng := NewEngine(EngineDeps{
+			Vault: v,
+			Drive: d,
+			Auth:  &fakeAuth{token: "refresh-tok"},
+			Store: syncstate.NewMemoryStore(),
+			Sink:  &fakeSink{},
+			Now:   time.Now,
+			// WorkerCount left 0 so the production pool scales dynamically via settings.
+		})
+		t.Cleanup(eng.Close)
+
+		cfg := settings.DefaultSettings()
+		cfg.MaxConcurrentWorkers = 2
+		if err := eng.Start(ctx, cfg, "MyVault", true); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		eng.SetVisible(true)
+		synctest.Wait()
+
+		files := []string{"f1.md", "f2.md", "f3.md", "f4.md", "f5.md", "f6.md"}
+		for _, f := range files {
+			v.SetFile(f, "body-"+f, 1_700_000_000_100)
+			if err := eng.OnVaultEvent(ctx, settings.VaultEventPayload{Kind: "create", Path: f, Size: int64(len("body-" + f)), MTimeMs: 1_700_000_000_100}); err != nil {
+				t.Fatalf("OnVaultEvent(%s): %v", f, err)
+			}
+		}
+		eng.FlushLocalChanges()
+		synctest.Wait()
+
+		if high, _, inFlight := eng.queueCountsForTest(); inFlight != 2 || high != 4 {
+			t.Fatalf("with limit 2: got (high=%d, inFlight=%d), want (4, 2)", high, inFlight)
+		}
+
+		cfg.MaxConcurrentWorkers = 5
+		if err := eng.UpdateSettings(ctx, cfg); err != nil {
+			t.Fatalf("UpdateSettings(5): %v", err)
+		}
+		synctest.Wait()
+
+		if high, _, inFlight := eng.queueCountsForTest(); inFlight != 5 || high != 1 {
+			t.Fatalf("after raising limit to 5: got (high=%d, inFlight=%d), want (1, 5)", high, inFlight)
+		}
+
+		// Lowering the limit holds the remaining queued task until in-flight drops below 2.
+		cfg.MaxConcurrentWorkers = 2
+		if err := eng.UpdateSettings(ctx, cfg); err != nil {
+			t.Fatalf("UpdateSettings(2): %v", err)
+		}
+		d.release <- struct{}{}
+		synctest.Wait()
+		if high, _, inFlight := eng.queueCountsForTest(); inFlight != 4 || high != 1 {
+			t.Fatalf("after lowering limit to 2 and releasing 1: got (high=%d, inFlight=%d), want (1, 4)", high, inFlight)
+		}
+
+		close(d.release)
+		flushCtx, cancel := context.WithTimeout(ctx, loopWait)
+		defer cancel()
+		if res := eng.FlushPending(flushCtx, false); !res.Drained {
+			t.Fatalf("FlushPending(false) = %+v; want drained", res)
+		}
+		for _, f := range files {
+			if !driveHasFile(fd, f, "body-"+f) {
+				t.Fatalf("%s was not uploaded", f)
+			}
+		}
+	})
+}

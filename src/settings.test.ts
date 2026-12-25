@@ -354,16 +354,26 @@ describe('normalizePluginSettings', () => {
 	it('clamps positive-only numeric timers and concurrency to Go SETTINGS_LIMITS', () => {
 		const got = normalizePluginSettings({
 			fullScanIntervalMin: 99999,
-			maxPendingRequests: 99,
+			maxConcurrentWorkers: 99,
 			logHorizon: 5,
 			logMinSeverity: 'NOPE',
 		});
 		expect(got).toMatchObject({
 			fullScanIntervalMin: SETTINGS_LIMITS.maxFullScanIntervalMin,
-			maxPendingRequests: SETTINGS_LIMITS.maxPendingRequests,
+			maxConcurrentWorkers: SETTINGS_LIMITS.maxConcurrentWorkers,
 			logHorizon: SETTINGS_LIMITS.minLogHorizon,
 			logMinSeverity: DEFAULT_SETTINGS.logMinSeverity,
 		});
+	});
+
+	it('migrates legacy maxPendingRequests when maxConcurrentWorkers is absent', () => {
+		const legacy = { maxPendingRequests: 7 } as unknown as Partial<PluginSettings>;
+		expect(normalizePluginSettings(legacy).maxConcurrentWorkers).toBe(7);
+		const both = {
+			maxPendingRequests: 7,
+			maxConcurrentWorkers: 4,
+		} as unknown as Partial<PluginSettings>;
+		expect(normalizePluginSettings(both).maxConcurrentWorkers).toBe(4);
 	});
 
 	it('silently ignores retired collaboration keys in saved data.json', () => {

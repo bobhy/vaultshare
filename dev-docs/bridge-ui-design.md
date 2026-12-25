@@ -43,7 +43,7 @@ Runtime validators in `src/wasm/validators.ts` narrow parsed JSON without `any`.
 | Method | Payload → Result | Notes |
 | :--- | :--- | :--- |
 | `start` | `PluginSettings & { prevQuitLogs?, pluginVersion? }` → `GlobalStatusEvent` | Loads IDB + refresh token; runs startup stat diff (when `session.State == "done"`); starts engine/poller. |
-| `updateSettings` | `PluginSettings` → `GlobalStatusEvent` | Reconfigures timers, `MaxPendingRequests`, `SyncResolution` live. |
+| `updateSettings` | `PluginSettings` → `GlobalStatusEvent` | Reconfigures timers, `MaxConcurrentWorkers` (and HTTP cap `MaxHTTPRequests`), `SyncResolution` live. |
 | `setRefreshToken` | `{token}` → `GlobalStatusEvent` | Stores in `SecretStorage`, clears `NeedsLogin`, triggers immediate sync. |
 | `logout` | `{}` → `GlobalStatusEvent` | Clears local SecretStorage secret (no Google `/revoke`), enters `NeedsLogin`. |
 | `clearAllState` | `{}` → `GlobalStatusEvent` | Halts workers under epoch barrier, clears sync state via `ClearAll` (retaining `driveAccount`, setting `session = {State: "pending", ForcePrompt: true}`), and restarts in `awaitingInitialSync` state so the Initial Sync modal opens. |
@@ -155,7 +155,7 @@ Path A (`minAppVersion: "1.13.0"`): implement `getSettingDefinitions()` only (no
   - Auth status + **Log in** / **Log out** button (`render`); visible `drive.file` limitation note.
   - `syncRootFolder` (default sanitized vault name → `My Drive/VaultShare/<syncRootFolder>`; changing resets local sync history after two-step confirmation and emits a persistent confirmation Notice, noting when sync is paused).
   - **Trash safety check**: visible warning notice row when Obsidian's trash setting is not `.trash`. Because `Vault.getConfig` and `trashOption` are not public in `obsidian.d.ts`, defensively read `${app.vault.configDir}/app.json` via `vault.adapter.read` (treating missing `trashOption` as system trash).
-  - `maxPendingRequests` slider (`SETTINGS_LIMITS`).
+  - `maxConcurrentWorkers` slider (**Max concurrent Drive file syncs**, `SETTINGS_LIMITS`; gates both file workers and the Drive HTTP cap at `maxConcurrentWorkers + driveRequestHeadroom`). Migrates legacy `maxPendingRequests` from saved `data.json` when absent.
 - **Conflict resolution** (*Conflict rules*):
   - Explanatory note: `"When both local and Drive file have changed since last sync."`
   - **Merge text files** toggle: controls whether `'merge'` is first in `syncResolution` (no separate `disableTextMerge` field).

@@ -161,7 +161,7 @@ func (s *syncService) handleStart(payload string) (settings.GlobalStatusEvent, e
 		store := newIDBStore(vaultID)
 		secret := newJSSecretPort(vaultID)
 		authTransport := gdrive.NewTransport(jsRequestUrlDo, 0)
-		driveTransport := gdrive.NewTransport(jsRequestUrlDo, cfg.MaxPendingRequests)
+		driveTransport := gdrive.NewTransport(jsRequestUrlDo, settings.MaxHTTPRequests(cfg))
 		noRedirects := func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}

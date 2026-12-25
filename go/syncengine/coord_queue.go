@@ -539,9 +539,21 @@ func (c *coState) popJob(ignoreHolds bool) *SyncTask {
 	return task
 }
 
-// dispatch hands runnable tasks to idle file workers.
+// fileWorkerLimit returns the max concurrent file tasks allowed by the coordinator.
+func (c *coState) fileWorkerLimit() int {
+	if c.fixedWorkerCount > 0 {
+		return c.fixedWorkerCount
+	}
+	if c.h.cfg.MaxConcurrentWorkers > 0 {
+		return c.h.cfg.MaxConcurrentWorkers
+	}
+	return settings.DefaultSettings().MaxConcurrentWorkers
+}
+
+// dispatch hands runnable tasks to idle file workers up to fileWorkerLimit.
 func (c *coState) dispatch() {
-	for len(c.fileTakers) > 0 {
+	limit := c.fileWorkerLimit()
+	for len(c.fileTakers) > 0 && c.queue.inFlightCount() < limit {
 		task := c.popJob(false)
 		if task == nil {
 			return

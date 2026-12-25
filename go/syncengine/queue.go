@@ -261,15 +261,20 @@ func (q *workQueue) Clear() {
 	clear(q.inFlight)
 }
 
-// Counts returns (highQueued, bulkQueued, inFlight).
-func (q *workQueue) Counts() (high, bulk, inFlight int) {
-	high = len(q.interactiveLane) + len(q.highLane) + len(q.actionLane)
-	bulk = len(q.bulkLane)
+// inFlightCount returns the number of distinct tasks currently executing.
+func (q *workQueue) inFlightCount() int {
 	seen := make(map[*SyncTask]bool, len(q.inFlight))
 	for _, t := range q.inFlight {
 		seen[t] = true
 	}
-	return high, bulk, len(seen)
+	return len(seen)
+}
+
+// Counts returns (highQueued, bulkQueued, inFlight).
+func (q *workQueue) Counts() (high, bulk, inFlight int) {
+	high = len(q.interactiveLane) + len(q.highLane) + len(q.actionLane)
+	bulk = len(q.bulkLane)
+	return high, bulk, q.inFlightCount()
 }
 
 // HasPathUnder reports whether any queued or in-flight task touches a path inside

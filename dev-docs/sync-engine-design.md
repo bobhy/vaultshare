@@ -337,7 +337,7 @@ Decomposed into two distinct views so discrepancies are obvious during debugging
     it naturally enqueues once in `queued` without a separate `rerun` flag.
   - Dispatcher skips queued items whose `path` is currently `inFlight` until that worker finishes.
 - **Concurrency & Parallel I/O**:
-  - Worker pool of `N` goroutines (default 3; outbound Drive HTTP concurrency bounded by `MaxPendingRequests`).
+  - Worker pool of up to `MaxConcurrentWorkersLimit` (10) goroutines; the coordinator dispatches up to `PluginSettings.MaxConcurrentWorkers` concurrently (default 3; tests may pin `EngineDeps.WorkerCount`), and outbound Drive HTTP concurrency is bounded by `settings.MaxHTTPRequests(cfg)` (`MaxConcurrentWorkers + DriveRequestHeadroom`, default `6`).
   - Inside each task, Vault `Stat`/`Read` and Drive metadata/download requests run concurrently in child goroutines via `syscall/js` `Await`.
 
 ### Coordinator and Workers (rewrite plan Phase 4)
@@ -358,7 +358,7 @@ One goroutine, the **coordinator**, owns all scheduling state; workers do the I/
     in-session delete marks, deferred folder-trash checks, the active change batch, Full Scan and poll scheduling, settings, and every
     hold (paused, `NeedsLogin`, login pending, `awaitingInitialSync`, offline, sync root trashed or missing, mass-missing guard, `pendingInitialDeletes`). Nothing else touches them, so
     they need no mutex.
-  - **File workers** (`WorkerCount`, default 3): each loops on a job channel fed by the coordinator and reports `JobDone`.
+  - **File workers** (pool up to `MaxConcurrentWorkersLimit`, active dispatch gated by `PluginSettings.MaxConcurrentWorkers`, default 3; tests may pin `EngineDeps.WorkerCount`): each loops on a job channel fed by the coordinator and reports `JobDone`.
   - **System worker** (one): runs poll and Full Scan jobs, so a long scan never takes every file worker, a poll never waits behind a
     slow upload, and a poll and a Full Scan never run at once.
   - Workers are restarted per **epoch** (clear all, sync-root change, account reset): the old ones are stopped and drained before the

@@ -30,7 +30,7 @@ func (e *Engine) UpdateSettings(ctx context.Context, cfg settings.PluginSettings
 	nextRoot := settings.ResolveSyncRootFolder(vaultName, cfg.SyncRootFolder)
 
 	if e.transport != nil {
-		e.transport.SetMaxPending(cfg.MaxPendingRequests)
+		e.transport.SetMaxPending(settings.MaxHTTPRequests(cfg))
 	}
 	e.logs.Configure(cfg.LogMinSeverity, cfg.LogHorizon)
 
