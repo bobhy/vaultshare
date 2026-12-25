@@ -1,5 +1,5 @@
 # Changelog
-## [unreleased]
+## [2.3.5] - 2026-12-24
 ### Added
 - **Toolbar Full Scan indicator**: The global status indicator now highlights when a Full Scan is in progress (`Scan` badge and tooltip) across desktop status bar and mobile floating pill/ribbon.
 - **Settings version display**: Added an **About** section in **Settings** showing selectable **VaultShare version** and **Obsidian version** strings for manual copy/paste into issue reports.
