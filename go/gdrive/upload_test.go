@@ -416,3 +416,37 @@ func TestCreateAndUpdateFileMultipart(t *testing.T) {
 		}
 	})
 }
+
+func TestUploadInputValidation(t *testing.T) {
+	ctx := context.Background()
+	var httpCalls atomic.Int32
+	client, _, _ := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
+		httpCalls.Add(1)
+		t.Errorf("unexpected HTTP request %s %s", r.Method, r.URL.Path)
+		http.Error(w, "should not be called", http.StatusInternalServerError)
+	})
+
+	stamp := syncstate.Stamp{Client: "c1"}
+	cases := []struct {
+		name string
+		fn   func() error
+	}{
+		{"CreateFile empty parentID", func() error { _, err := client.CreateFile(ctx, "", "a.md", "", 0, []byte("hi"), stamp); return err }},
+		{"CreateFile whitespace parentID", func() error { _, err := client.CreateFile(ctx, "  ", "a.md", "", 0, []byte("hi"), stamp); return err }},
+		{"CreateFile empty name", func() error { _, err := client.CreateFile(ctx, "p-1", "", "", 0, []byte("hi"), stamp); return err }},
+		{"CreateFile whitespace name", func() error { _, err := client.CreateFile(ctx, "p-1", " \t ", "", 0, []byte("hi"), stamp); return err }},
+		{"UpdateFile empty fileID", func() error { _, err := client.UpdateFile(ctx, "", "", 0, []byte("hi"), stamp); return err }},
+		{"UpdateFile whitespace fileID", func() error { _, err := client.UpdateFile(ctx, "  ", "", 0, []byte("hi"), stamp); return err }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.fn(); err == nil {
+				t.Fatalf("%s: expected validation error, got nil", tc.name)
+			}
+		})
+	}
+	if httpCalls.Load() != 0 {
+		t.Fatalf("upload validation sent %d HTTP requests, want 0", httpCalls.Load())
+	}
+}

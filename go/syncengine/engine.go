@@ -534,10 +534,12 @@ func (e *Engine) finishJob(ctx context.Context, task *SyncTask, taskErr error) {
 		_ = e.cache.PutRetryPaths(ctx, res.retryPaths)
 	}
 	if res.commitToken != "" {
-		_ = e.cache.PutChangeToken(ctx, syncstate.ChangeTokenMeta{
+		if err := e.cache.PutChangeToken(ctx, syncstate.ChangeTokenMeta{
 			StartPageToken: res.commitToken,
 			UpdatedAtMs:    e.now().UnixMilli(),
-		})
+		}); err != nil && !errors.Is(err, context.Canceled) {
+			e.log(settings.LogWarning, "Failed to commit Drive change token", err.Error())
+		}
 	}
 	if res.completeInitialSession {
 		_ = e.completeInitialSession(ctx)

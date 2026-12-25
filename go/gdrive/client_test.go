@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"vaultshare/go/merge"
 	"vaultshare/go/syncstate"
 )
 
@@ -313,10 +314,16 @@ func TestEnsureSyncRootAndFolderPath(t *testing.T) {
 			default:
 				writeJSON(w, driveFileListResponse{})
 			}
+		case r.Method == http.MethodGet && r.URL.Path == "/drive/v3/files/generateIds":
+			writeJSON(w, map[string]any{"ids": []string{"fld-gen-1"}})
 		case r.Method == http.MethodPost && r.URL.Path == "/drive/v3/files":
 			var body map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Errorf("decode createFolder body: %v", err)
+			}
+			id, _ := body["id"].(string)
+			if id != "fld-gen-1" {
+				t.Errorf("createFolder payload id = %q, want fld-gen-1", id)
 			}
 			name, _ := body["name"].(string)
 			created = append(created, name)
@@ -539,29 +546,106 @@ func TestRetryClassificationAndBackoff(t *testing.T) {
 
 	t.Run("parseRetryAfter and backoffDelay", func(t *testing.T) {
 		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-		if d, ok := parseRetryAfter("3.5", now); !ok || d != 3500*time.Millisecond {
-			t.Fatalf("parseRetryAfter(3.5) = (%v, %v)", d, ok)
+		retryAfterCases := []struct {
+			name   string
+			raw    string
+			want   time.Duration
+			wantOK bool
+		}{
+			{"fractional seconds", "3.5", 3500 * time.Millisecond, true},
+			{"HTTP-date future", now.Add(10 * time.Second).Format(http.TimeFormat), 10 * time.Second, true},
+			{"HTTP-date past clamped to 0", now.Add(-10 * time.Second).Format(http.TimeFormat), 0, true},
+			{"HTTP-date distant future clamped to maxRetryAfter", now.Add(48 * time.Hour).Format(http.TimeFormat), maxRetryAfter, true},
+			{"invalid", "not-a-date", 0, false},
+			{"empty", "   ", 0, false},
+			{"NaN rejected", "NaN", 0, false},
+			{"+Inf rejected", "+Inf", 0, false},
+			{"Inf rejected", "Inf", 0, false},
+			{"-Inf rejected", "-Inf", 0, false},
+			{"negative seconds clamped to 0", "-5", 0, true},
+			{"zero seconds", "0", 0, true},
+			{"huge scientific clamped", "1e20", maxRetryAfter, true},
+			{"huge integer clamped", "999999999999", maxRetryAfter, true},
 		}
-		if d, ok := parseRetryAfter(now.Add(10*time.Second).Format(http.TimeFormat), now); !ok || d != 10*time.Second {
-			t.Fatalf("parseRetryAfter(HTTP-date) = (%v, %v)", d, ok)
-		}
-		if _, ok := parseRetryAfter("not-a-date", now); ok {
-			t.Fatal("expected invalid Retry-After rejected")
+		for _, tc := range retryAfterCases {
+			t.Run("parseRetryAfter/"+tc.name, func(t *testing.T) {
+				d, ok := parseRetryAfter(tc.raw, now)
+				if ok != tc.wantOK || d != tc.want {
+					t.Fatalf("parseRetryAfter(%q) = (%v, %v), want (%v, %v)", tc.raw, d, ok, tc.want, tc.wantOK)
+				}
+			})
 		}
 
-		c := NewClient(nil, nil, RetryOptions{
+		// Full jitter tests
+		cZero := NewClient(nil, nil, RetryOptions{
 			BaseDelay: 10 * time.Millisecond,
 			MaxDelay:  25 * time.Millisecond,
 			Jitter:    func(time.Duration) time.Duration { return 0 },
 		})
-		if got := c.backoffDelay(1, nil); got != 10*time.Millisecond {
-			t.Fatalf("attempt 1 delay = %v, want 10ms", got)
+		for attempt := 1; attempt <= 3; attempt++ {
+			if got := cZero.backoffDelay(attempt, nil); got != 0 {
+				t.Fatalf("zero-jitter attempt %d = %v, want 0", attempt, got)
+			}
 		}
-		if got := c.backoffDelay(2, nil); got != 20*time.Millisecond {
-			t.Fatalf("attempt 2 delay = %v, want 20ms", got)
+
+		cMax := NewClient(nil, nil, RetryOptions{
+			BaseDelay: 10 * time.Millisecond,
+			MaxDelay:  25 * time.Millisecond,
+			Jitter:    func(cap time.Duration) time.Duration { return cap },
+		})
+		wantMax := []time.Duration{10 * time.Millisecond, 20 * time.Millisecond, 25 * time.Millisecond}
+		for i, want := range wantMax {
+			if got := cMax.backoffDelay(i+1, nil); got != want {
+				t.Fatalf("full-cap-jitter attempt %d = %v, want %v", i+1, got, want)
+			}
 		}
-		if got := c.backoffDelay(3, nil); got != 25*time.Millisecond {
-			t.Fatalf("attempt 3 delay = %v, want capped 25ms", got)
+
+		cHalf := NewClient(nil, nil, RetryOptions{
+			BaseDelay: 10 * time.Millisecond,
+			MaxDelay:  25 * time.Millisecond,
+			Jitter:    func(cap time.Duration) time.Duration { return cap / 2 },
+		})
+		wantHalf := []time.Duration{5 * time.Millisecond, 10 * time.Millisecond, 12500 * time.Microsecond}
+		for i, want := range wantHalf {
+			if got := cHalf.backoffDelay(i+1, nil); got != want {
+				t.Fatalf("half-jitter attempt %d = %v, want %v", i+1, got, want)
+			}
+		}
+
+		cOutOfRange := NewClient(nil, nil, RetryOptions{
+			BaseDelay: 10 * time.Millisecond,
+			MaxDelay:  25 * time.Millisecond,
+			Jitter:    func(time.Duration) time.Duration { return 100 * time.Millisecond },
+		})
+		if got := cOutOfRange.backoffDelay(1, nil); got != 25*time.Millisecond {
+			t.Fatalf("over-max jitter = %v, want 25ms", got)
+		}
+		cOutOfRange.retry.Jitter = func(time.Duration) time.Duration { return -5 * time.Millisecond }
+		if got := cOutOfRange.backoffDelay(1, nil); got != 0 {
+			t.Fatalf("negative jitter = %v, want 0", got)
+		}
+
+		cDefault := NewClient(nil, nil, RetryOptions{
+			BaseDelay: 10 * time.Millisecond,
+			MaxDelay:  25 * time.Millisecond,
+		})
+		for i, capWant := range wantMax {
+			for range 20 {
+				got := cDefault.backoffDelay(i+1, nil)
+				if got < 0 || got > capWant {
+					t.Fatalf("default jitter attempt %d = %v outside [0, %v]", i+1, got, capWant)
+				}
+			}
+		}
+
+		cDefault.now = func() time.Time { return now }
+		hdr := http.Header{"Retry-After": []string{"1e20"}}
+		if got := cDefault.backoffDelay(1, hdr); got != 25*time.Millisecond {
+			t.Fatalf("huge Retry-After backoffDelay = %v, want MaxDelay 25ms", got)
+		}
+		hdrValid := http.Header{"Retry-After": []string{"0.015"}}
+		if got := cDefault.backoffDelay(1, hdrValid); got != 15*time.Millisecond {
+			t.Fatalf("Retry-After 0.015 backoffDelay = %v, want 15ms", got)
 		}
 	})
 }
@@ -589,8 +673,88 @@ func TestDriveHelpers(t *testing.T) {
 		if got := escapeQueryLiteral(`a'b\c`); got != `a\'b\\c` {
 			t.Fatalf("escapeQueryLiteral = %q", got)
 		}
-		if got := splitFolderPath("/a//b/c/"); len(got) != 3 || got[0] != "a" || got[2] != "c" {
-			t.Fatalf("splitFolderPath = %v", got)
+
+		splitCases := []struct {
+			name    string
+			input   string
+			want    []string
+			wantErr bool
+		}{
+			{"empty", "", nil, false},
+			{"slash only", "/", nil, false},
+			{"slashes collapsed", "/a//b/c/", []string{"a", "b", "c"}, false},
+			{"preserves whitespace", " a / b ", []string{" a ", " b "}, false},
+			{"preserves backslash", `a\b/c`, []string{`a\b`, "c"}, false},
+			{"rejects dot", ".", nil, true},
+			{"rejects dotdot", "..", nil, true},
+			{"rejects embedded dot", "a/./b", nil, true},
+			{"rejects embedded dotdot", "a/../b", nil, true},
+		}
+		for _, tc := range splitCases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := splitFolderPath(tc.input)
+				if tc.wantErr {
+					if err == nil {
+						t.Fatalf("splitFolderPath(%q) = %v, want error", tc.input, got)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("splitFolderPath(%q): %v", tc.input, err)
+				}
+				if !reflect.DeepEqual(got, tc.want) {
+					t.Fatalf("splitFolderPath(%q) = %#v, want %#v", tc.input, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("ContentMimeType covers all mergeable text extensions", func(t *testing.T) {
+		mergeable := []string{
+			".md", ".txt", ".csv", ".tsv", ".yaml", ".yml",
+			".json", ".toml", ".css", ".html", ".xml", ".svg", ".tex",
+		}
+		for _, ext := range mergeable {
+			if !merge.IsTextMergePath("file" + ext) {
+				t.Fatalf("expected %s to be merge.IsTextMergePath", ext)
+			}
+			got := ContentMimeType("file" + ext)
+			if got == "" || got == "application/octet-stream" {
+				t.Fatalf("ContentMimeType(file%s) = %q, want specific MIME type", ext, got)
+			}
+			upper := ContentMimeType("FILE" + strings.ToUpper(ext) + " ")
+			if upper != got {
+				t.Fatalf("ContentMimeType uppercase/trimmed = %q, want %q", upper, got)
+			}
+		}
+
+		exactCases := []struct {
+			name string
+			want string
+		}{
+			{"note.md", "text/markdown"},
+			{"plain.txt", "text/plain"},
+			{"table.csv", "text/csv"},
+			{"table.tsv", "text/tab-separated-values"},
+			{"cfg.yaml", "application/yaml"},
+			{"cfg.yml", "application/yaml"},
+			{"data.json", "application/json"},
+			{"cfg.toml", "application/toml"},
+			{"style.css", "text/css"},
+			{"page.html", "text/html"},
+			{"feed.xml", "application/xml"},
+			{"icon.svg", "image/svg+xml"},
+			{"paper.tex", "application/x-tex"},
+			{"pic.png", "image/png"},
+			{"photo.jpg", "image/jpeg"},
+			{"photo.jpeg", "image/jpeg"},
+			{"doc.pdf", "application/pdf"},
+			{"blob.bin", "application/octet-stream"},
+		}
+		for _, tc := range exactCases {
+			if got := ContentMimeType(tc.name); got != tc.want {
+				t.Fatalf("ContentMimeType(%q) = %q, want %q", tc.name, got, tc.want)
+			}
 		}
 	})
 }
@@ -786,4 +950,248 @@ func TestPatchAppProperties(t *testing.T) {
 			t.Fatalf("invalid patches sent HTTP requests: calls=%d, want 1", calls.Load())
 		}
 	})
+}
+
+func TestCreateFolderIdempotent409(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("pre-generates ID and recovers on 409 for matching live folder", func(t *testing.T) {
+		var genCalls atomic.Int32
+		var postedID string
+		client, _, _ := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/drive/v3/files":
+				writeJSON(w, driveFileListResponse{})
+			case r.Method == http.MethodGet && r.URL.Path == "/drive/v3/files/generateIds":
+				genCalls.Add(1)
+				writeJSON(w, map[string]any{"ids": []string{"fld-gen-409"}})
+			case r.Method == http.MethodPost && r.URL.Path == "/drive/v3/files":
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				postedID, _ = body["id"].(string)
+				http.Error(w, "duplicate id", http.StatusConflict)
+			case r.Method == http.MethodGet && r.URL.Path == "/drive/v3/files/fld-gen-409":
+				writeJSON(w, DriveFile{
+					ID:       "fld-gen-409",
+					Name:     "Sub",
+					MimeType: FolderMimeType,
+					Parents:  []string{"root-1"},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		})
+
+		got, err := client.createFolder(ctx, "root-1", "Sub")
+		if err != nil {
+			t.Fatalf("createFolder 409 recovery: %v", err)
+		}
+		if postedID != "fld-gen-409" || got.ID != "fld-gen-409" || genCalls.Load() != 1 {
+			t.Fatalf("postedID=%q got=%+v genCalls=%d", postedID, got, genCalls.Load())
+		}
+	})
+
+	rejectCases := []struct {
+		name   string
+		status int
+		meta   DriveFile
+	}{
+		{
+			name:   "trashed folder",
+			status: http.StatusOK,
+			meta:   DriveFile{ID: "fld-gen-409", Name: "Sub", MimeType: FolderMimeType, Trashed: true},
+		},
+		{
+			name:   "wrong mimeType",
+			status: http.StatusOK,
+			meta:   DriveFile{ID: "fld-gen-409", Name: "Sub", MimeType: "text/plain"},
+		},
+		{
+			name:   "wrong name",
+			status: http.StatusOK,
+			meta:   DriveFile{ID: "fld-gen-409", Name: "Other", MimeType: FolderMimeType},
+		},
+		{
+			name:   "404 on GetFileMeta",
+			status: http.StatusNotFound,
+		},
+	}
+	for _, tc := range rejectCases {
+		t.Run("rejects 409 when "+tc.name, func(t *testing.T) {
+			client, _, _ := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/drive/v3/files/generateIds":
+					writeJSON(w, map[string]any{"ids": []string{"fld-gen-409"}})
+				case r.Method == http.MethodPost && r.URL.Path == "/drive/v3/files":
+					http.Error(w, "duplicate id", http.StatusConflict)
+				case r.Method == http.MethodGet && r.URL.Path == "/drive/v3/files/fld-gen-409":
+					if tc.status == http.StatusNotFound {
+						http.NotFound(w, r)
+						return
+					}
+					writeJSON(w, tc.meta)
+				default:
+					http.NotFound(w, r)
+				}
+			})
+
+			if _, err := client.createFolder(ctx, "root-1", "Sub"); err == nil {
+				t.Fatalf("expected createFolder 409 recovery to fail for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestClientInputValidation(t *testing.T) {
+	ctx := context.Background()
+	var httpCalls atomic.Int32
+	client, _, _ := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
+		httpCalls.Add(1)
+		t.Errorf("unexpected HTTP request %s %s", r.Method, r.URL.Path)
+		http.Error(w, "should not be called", http.StatusInternalServerError)
+	})
+
+	cases := []struct {
+		name string
+		fn   func() error
+	}{
+		{"FindSyncRoot empty", func() error { _, _, err := client.FindSyncRoot(ctx, ""); return err }},
+		{"FindSyncRoot whitespace", func() error { _, _, err := client.FindSyncRoot(ctx, " \t "); return err }},
+		{"EnsureSyncRoot empty", func() error { _, err := client.EnsureSyncRoot(ctx, ""); return err }},
+		{"EnsureSyncRoot whitespace", func() error { _, err := client.EnsureSyncRoot(ctx, "  "); return err }},
+		{"EnsureFolderPath empty rootID", func() error { _, _, err := client.EnsureFolderPath(ctx, "", "Docs"); return err }},
+		{"EnsureFolderPath whitespace rootID", func() error { _, _, err := client.EnsureFolderPath(ctx, "  ", "Docs"); return err }},
+		{"EnsureFolderPath invalid dotdot", func() error { _, _, err := client.EnsureFolderPath(ctx, "root-1", "Docs/../Secret"); return err }},
+		{"EnsureFolderPath invalid dot", func() error { _, _, err := client.EnsureFolderPath(ctx, "root-1", "."); return err }},
+		{"ensureSingleFolder empty parentID", func() error { _, err := client.ensureSingleFolder(ctx, "", "Sub"); return err }},
+		{"ensureSingleFolder empty name", func() error { _, err := client.ensureSingleFolder(ctx, "root-1", "  "); return err }},
+		{"ListChildren empty", func() error { _, _, err := client.ListChildren(ctx, ""); return err }},
+		{"ListChildren whitespace", func() error { _, _, err := client.ListChildren(ctx, " \n "); return err }},
+		{"FindInParents empty name", func() error { _, err := client.FindInParents(ctx, []string{"p-1"}, ""); return err }},
+		{"FindInParents whitespace name", func() error { _, err := client.FindInParents(ctx, []string{"p-1"}, "  "); return err }},
+		{"FindInParents empty parentID element", func() error { _, err := client.FindInParents(ctx, []string{"p-1", ""}, "a.md"); return err }},
+		{"FindInParents whitespace parentID element", func() error { _, err := client.FindInParents(ctx, []string{" "}, "a.md"); return err }},
+		{"GetFileMeta empty", func() error { _, _, err := client.GetFileMeta(ctx, ""); return err }},
+		{"GetFileMeta whitespace", func() error { _, _, err := client.GetFileMeta(ctx, "  "); return err }},
+		{"DownloadFile empty", func() error { _, err := client.DownloadFile(ctx, ""); return err }},
+		{"DownloadFile whitespace", func() error { _, err := client.DownloadFile(ctx, "  "); return err }},
+		{"DownloadRevision empty fileID", func() error { _, _, err := client.DownloadRevision(ctx, "", "rev-1"); return err }},
+		{"DownloadRevision whitespace fileID", func() error { _, _, err := client.DownloadRevision(ctx, "  ", "rev-1"); return err }},
+		{"MoveRenameFile empty fileID", func() error { _, err := client.MoveRenameFile(ctx, "", "p2", "p1", "a.md"); return err }},
+		{"MoveRenameFile whitespace fileID", func() error { _, err := client.MoveRenameFile(ctx, "  ", "p2", "p1", "a.md"); return err }},
+		{"MoveRenameFile empty newName", func() error { _, err := client.MoveRenameFile(ctx, "f-1", "p2", "p1", ""); return err }},
+		{"TrashFile empty", func() error { return client.TrashFile(ctx, "", syncstate.Stamp{Client: "c1"}) }},
+		{"TrashFile whitespace", func() error { return client.TrashFile(ctx, "  ", syncstate.Stamp{Client: "c1"}) }},
+		{"UntrashFile empty", func() error { _, err := client.UntrashFile(ctx, ""); return err }},
+		{"UntrashFile whitespace", func() error { _, err := client.UntrashFile(ctx, "  "); return err }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.fn(); err == nil {
+				t.Fatalf("%s: expected validation error, got nil", tc.name)
+			}
+		})
+	}
+
+	t.Run("FindInParents empty parentIDs with valid name returns nil without HTTP", func(t *testing.T) {
+		got, err := client.FindInParents(ctx, nil, "a.md")
+		if err != nil || got != nil {
+			t.Fatalf("FindInParents(nil, a.md) = (%+v, %v), want (nil, nil)", got, err)
+		}
+	})
+
+	if httpCalls.Load() != 0 {
+		t.Fatalf("validation tests issued %d HTTP calls, want 0", httpCalls.Load())
+	}
+}
+
+func TestMoveRenameFileOldParentEmpty(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name           string
+		metaFound      bool
+		metaParents    []string
+		wantAdd        string
+		wantRemove     string
+		wantNotFound   bool
+		wantPatchCalls int32
+	}{
+		{
+			name:           "fetches existing parents and replaces all with newParentID",
+			metaFound:      true,
+			metaParents:    []string{"p-old-1", "", "p-old-2", "p-old-1"},
+			wantAdd:        "p-new",
+			wantRemove:     "p-old-1,p-old-2",
+			wantPatchCalls: 1,
+		},
+		{
+			name:           "already in newParentID plus extra parent only removes extra",
+			metaFound:      true,
+			metaParents:    []string{"p-new", "p-old-1"},
+			wantAdd:        "",
+			wantRemove:     "p-old-1",
+			wantPatchCalls: 1,
+		},
+		{
+			name:           "already solely in newParentID omits addParents and removeParents",
+			metaFound:      true,
+			metaParents:    []string{"p-new"},
+			wantAdd:        "",
+			wantRemove:     "",
+			wantPatchCalls: 1,
+		},
+		{
+			name:           "missing file returns 404 APIError without patching",
+			metaFound:      false,
+			wantNotFound:   true,
+			wantPatchCalls: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var patchCalls atomic.Int32
+			var gotAdd, gotRemove string
+			client, _, _ := newTestClientWithAuth(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/drive/v3/files/file-1":
+					if !tc.metaFound {
+						http.NotFound(w, r)
+						return
+					}
+					writeJSON(w, DriveFile{ID: "file-1", Name: "old.md", Parents: tc.metaParents})
+				case r.Method == http.MethodPatch && r.URL.Path == "/drive/v3/files/file-1":
+					patchCalls.Add(1)
+					q := r.URL.Query()
+					gotAdd = q.Get("addParents")
+					gotRemove = q.Get("removeParents")
+					writeJSON(w, DriveFile{ID: "file-1", Name: "renamed.md", Parents: []string{"p-new"}})
+				default:
+					http.NotFound(w, r)
+				}
+			})
+
+			moved, err := client.MoveRenameFile(ctx, "file-1", "p-new", "", "renamed.md")
+			if patchCalls.Load() != tc.wantPatchCalls {
+				t.Fatalf("patchCalls = %d, want %d", patchCalls.Load(), tc.wantPatchCalls)
+			}
+			if tc.wantNotFound {
+				if !IsNotFound(err) {
+					t.Fatalf("err = %v, want 404 IsNotFound", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("MoveRenameFile: %v", err)
+			}
+			if gotAdd != tc.wantAdd || gotRemove != tc.wantRemove {
+				t.Fatalf("addParents=%q removeParents=%q, want (%q, %q)", gotAdd, gotRemove, tc.wantAdd, tc.wantRemove)
+			}
+			if moved.Name != "renamed.md" {
+				t.Fatalf("moved = %+v", moved)
+			}
+		})
+	}
 }

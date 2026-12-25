@@ -18,17 +18,15 @@
 		"test:go:cov": "mkdir -p build && go test -race -count=1 -coverprofile=build/coverage-go.out ./go/... && go tool cover -func=build/coverage-go.out && go tool cover -html=build/coverage-go.out -o build/coverage-go.html"
 	},
 	"keywords": [],
-	"license": "0-BSD",
+	"license": "0BSD",
 	"devDependencies": {
 		"@codemirror/state": "^6.5.2",
 		"@codemirror/view": "^6.36.7",
-		"@eslint/js": "^10.0.1",
 		"@types/node": "^26.6.6",
 		"@vitest/coverage-v8": "^5.1.2",
 		"esbuild": "^0.28.2",
 		"eslint": "^10.14.0",
 		"eslint-plugin-obsidianmd": "^0.5.1",
-		"fake-indexeddb": "^6.2.8",
 		"globals": "^17.14.0",
 		"happy-dom": "^21.0.4",
 		"jiti": "^2.6.1",

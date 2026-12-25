@@ -35,20 +35,4 @@ export default defineConfig(
 		},
 	},
 	...obsidianmd.configs.recommended,
-	{
-		// Sample plugin: "Sample Go Plugin" and "for Obsidian" are intentional
-		// here; keep all other manifest checks active.
-		files: ['manifest.json'],
-		rules: {
-			'obsidianmd/validate-manifest': [
-				'warn',
-				{
-					allowedWords: {
-						name: ['plugin'],
-						description: ['obsidian'],
-					},
-				},
-			],
-		},
-	},
 );

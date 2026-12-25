@@ -1,7 +1,14 @@
 # Changelog
 ## [unreleased]
 ### Fixed
-- **Identical lines in both alternatives of text diff**: Previously, would only factor out lines shared by *base* and all alternatives. 
+- **Better tolerate pre-existing Drive folders and transient network errors**:
+Avoid creating duplicates when a network request is retried, and automatically reconciles the file instead of failing if another device just uploaded it.
+- **Misc Drive API edge cases**: Randomized backoff on rate-limit retries; 
+all supported plain-text file extensions are uploaded as text files on Drive;
+file moves still succeed even if the previous folder wasn't cached locally;
+expired recent-edit tracking entries are cleaned up automatically.
+- **Treat `.md` with invalid UTF-8 or binary bytes as binary conflicts**: just so.
+- **Identical lines in both alternatives of text diff not factored out of conflict sections**: Previously, would only factor out lines shared by *base* and all alternatives. 
 Now, we factor lines out of the base that all alternatives agree have changed the same way.  This is similar to "zdiff3" merge in `git merge`, and tends to make the conflict alternatives as small as possible.
 
 ## [2.3.4] - 2026-12-20

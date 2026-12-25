@@ -288,6 +288,7 @@ func (c *coState) run() {
 			c.statusTimer = nil
 			c.emitStatus()
 		case <-heartbeatC:
+			c.local.sweepEchoes(c.now())
 			if c.h.loopsActive {
 				c.sys.accountCheckDue = true
 				c.dispatchSystem()

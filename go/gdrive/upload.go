@@ -62,6 +62,12 @@ func (c *Client) CreateFile(
 	data []byte,
 	stamp syncstate.Stamp,
 ) (DriveFile, error) {
+	if err := requireNonBlank("parentID", parentID); err != nil {
+		return DriveFile{}, err
+	}
+	if err := requireNonBlank("name", name); err != nil {
+		return DriveFile{}, err
+	}
 	if mimeType == "" {
 		mimeType = ContentMimeType(name)
 	}
@@ -143,6 +149,9 @@ func (c *Client) UpdateFile(
 	data []byte,
 	stamp syncstate.Stamp,
 ) (DriveFile, error) {
+	if err := requireNonBlank("fileID", fileID); err != nil {
+		return DriveFile{}, err
+	}
 	if mimeType == "" {
 		mimeType = "application/octet-stream"
 	}

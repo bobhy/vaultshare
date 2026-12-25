@@ -93,6 +93,25 @@ func newLocalState() localState {
 	}
 }
 
+// sweepEchoes removes expired entries from all echo-suppression maps.
+func (l *localState) sweepEchoes(now time.Time) {
+	for k, ent := range l.recentLocalWrites {
+		if now.After(ent.expiresAt) {
+			delete(l.recentLocalWrites, k)
+		}
+	}
+	for k, ent := range l.recentDriveWrites {
+		if now.After(ent.expiresAt) {
+			delete(l.recentDriveWrites, k)
+		}
+	}
+	for k, exp := range l.recentLocalTrashes {
+		if now.After(exp) {
+			delete(l.recentLocalTrashes, k)
+		}
+	}
+}
+
 // stopAllTimers stops every idle-flush and delete-correlation timer and
 // forgets their entries.
 func (l *localState) stopAllTimers() {
@@ -245,14 +264,18 @@ func (c *coState) handleLocal(m any) bool {
 			l.inFlightLocalWrites[m.path] = cur
 		}
 		if m.ok {
-			l.recentLocalWrites[m.path] = echoEntry{expiresAt: c.now().Add(echoTTL), md5Hex: m.md5, mtimeMs: m.mtimeMs}
+			now := c.now()
+			l.sweepEchoes(now)
+			l.recentLocalWrites[m.path] = echoEntry{expiresAt: now.Add(echoTTL), md5Hex: m.md5, mtimeMs: m.mtimeMs}
 		}
 		m.reply <- ack{}
 	case msgConsumeLocalEcho:
 		m.reply <- c.consumeLocalEcho(m.path, m.mtimeMs)
 	case msgLocalTrashEcho:
 		if m.set {
-			l.recentLocalTrashes[m.path] = c.now().Add(echoTTL)
+			now := c.now()
+			l.sweepEchoes(now)
+			l.recentLocalTrashes[m.path] = now.Add(echoTTL)
 		} else {
 			delete(l.recentLocalTrashes, m.path)
 		}
@@ -262,7 +285,9 @@ func (c *coState) handleLocal(m any) bool {
 		delete(l.recentLocalTrashes, m.path)
 		m.reply <- ok && !c.now().After(exp)
 	case msgRecordDriveEcho:
-		l.recentDriveWrites[m.fileID] = echoEntry{expiresAt: c.now().Add(echoTTL), md5Hex: m.md5}
+		now := c.now()
+		l.sweepEchoes(now)
+		l.recentDriveWrites[m.fileID] = echoEntry{expiresAt: now.Add(echoTTL), md5Hex: m.md5}
 		m.reply <- ack{}
 	case msgConsumeDriveEcho:
 		m.reply <- c.consumeDriveEcho(m.fileID, m.md5)
@@ -353,6 +378,12 @@ func (c *coState) handleLocal(m any) bool {
 			break
 		}
 		delete(l.pendingCreates, m.candPath)
+		if del, ok := l.pendingDeletes[m.oldPath]; ok {
+			if del.timer != nil {
+				del.timer.Stop()
+			}
+			delete(l.pendingDeletes, m.oldPath)
+		}
 		c.cancelDebounce(m.candPath)
 		delete(l.inSessionDeletes, m.oldPath)
 		c.enqueueRename(m.oldPath, m.candPath, "correlated-rename")

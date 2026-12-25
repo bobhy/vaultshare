@@ -374,7 +374,64 @@ func (e *Engine) findDriveFilesAtPath(ctx context.Context, rootID, relPath strin
 	dir, name := splitParentAndName(relPath)
 	parentIDs := e.parentIDsForDir(rootID, dir)
 	if len(parentIDs) == 0 {
-		return nil, nil
+		segments := strings.Split(dir, "/")
+		startIdx := 0
+		curPath := ""
+		parentIDs = []string{rootID}
+		for i := len(segments) - 1; i >= 1; i-- {
+			prefix := strings.Join(segments[:i], "/")
+			if pids := e.parentIDsForDir(rootID, prefix); len(pids) > 0 {
+				parentIDs = pids
+				startIdx = i
+				curPath = prefix
+				break
+			}
+		}
+		var discovered []syncstate.FolderRecord
+		for _, seg := range segments[startIdx:] {
+			if curPath == "" {
+				curPath = seg
+			} else {
+				curPath = curPath + "/" + seg
+			}
+			var nextParentIDs []string
+			seen := make(map[string]bool)
+			for _, pid := range parentIDs {
+				childFolders, _, err := e.drive.ListChildren(ctx, pid)
+				if gdrive.IsNotFound(err) {
+					continue
+				}
+				if err != nil {
+					return nil, err
+				}
+				for _, fld := range childFolders {
+					if fld.Trashed || fld.Name != seg {
+						continue
+					}
+					discovered = append(discovered, syncstate.FolderRecord{
+						DriveFolderID: fld.ID,
+						ParentID:      pid,
+						Name:          fld.Name,
+						Path:          curPath,
+						ModifiedTime:  fld.ModifiedTime,
+					})
+					if !seen[fld.ID] {
+						seen[fld.ID] = true
+						nextParentIDs = append(nextParentIDs, fld.ID)
+					}
+				}
+			}
+			if len(nextParentIDs) == 0 {
+				if len(discovered) > 0 {
+					_ = e.cache.PutFolders(ctx, discovered)
+				}
+				return nil, nil
+			}
+			parentIDs = nextParentIDs
+		}
+		if len(discovered) > 0 {
+			_ = e.cache.PutFolders(ctx, discovered)
+		}
 	}
 	return e.drive.FindInParents(ctx, parentIDs, name)
 }
@@ -508,6 +565,11 @@ func (e *Engine) pushNewLocalFile(
 	mimeType := gdrive.ContentMimeType(name)
 	created, err := e.drive.CreateFile(ctx, parentID, name, mimeType, st.MTimeMs, data, e.stamp(""))
 	if err != nil {
+		if errors.Is(err, gdrive.ErrAlreadyExists) {
+			e.log(settings.LogInfo, "Drive file already exists; retrying sync", relPath)
+			e.enqueue(relPath, PriorityHigh, "create-exists-retry", 0)
+			return nil
+		}
 		e.handleIOError(err, "CreateFile "+relPath)
 		return err
 	}

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"path"
 	"sort"
-	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -453,8 +452,7 @@ func (e *Engine) GetConflictContent(ctx context.Context, req settings.GetConflic
 		return settings.GetConflictContentResult{}, fmt.Errorf("unknown conflict source %q", req.Source)
 	}
 
-	isText := merge.IsTextMergePath(relPath) || (strings.HasPrefix(mimeType, "text/") && utf8.Valid(data)) ||
-		(utf8.Valid(data) && !bytes.Contains(data, []byte{0}))
+	isText := utf8.Valid(data) && !bytes.Contains(data, []byte{0})
 	if !isText {
 		return settings.GetConflictContentResult{
 			IsBinary: true,

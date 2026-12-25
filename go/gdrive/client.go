@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
@@ -303,6 +304,9 @@ type driveFileListResponse struct {
 // FindSyncRoot performs a read-only lookup of `My Drive / VaultShare / <syncRootFolder>`
 // without creating any folder. It returns (ids, false, nil) when either segment is absent.
 func (c *Client) FindSyncRoot(ctx context.Context, syncRootFolder string) (SyncRootIDs, bool, error) {
+	if err := requireNonBlank("syncRootFolder", syncRootFolder); err != nil {
+		return SyncRootIDs{}, false, err
+	}
 	vsMatches, err := c.findChildren(ctx, "root", vaultShareRootName, true)
 	if err != nil {
 		return SyncRootIDs{}, false, fmt.Errorf("find VaultShare root: %w", err)
@@ -328,6 +332,9 @@ func (c *Client) FindSyncRoot(ctx context.Context, syncRootFolder string) (SyncR
 
 // EnsureSyncRoot resolves or creates `My Drive / VaultShare / <syncRootFolder>`.
 func (c *Client) EnsureSyncRoot(ctx context.Context, syncRootFolder string) (SyncRootIDs, error) {
+	if err := requireNonBlank("syncRootFolder", syncRootFolder); err != nil {
+		return SyncRootIDs{}, err
+	}
 	vsID, err := c.ensureSingleFolder(ctx, "root", vaultShareRootName)
 	if err != nil {
 		return SyncRootIDs{}, fmt.Errorf("ensure VaultShare root: %w", err)
@@ -345,7 +352,13 @@ func (c *Client) EnsureSyncRoot(ctx context.Context, syncRootFolder string) (Syn
 // EnsureFolderPath resolves or creates every segment of relDir recursively under rootID,
 // returning the leaf folder ID and any newly discovered/created FolderRecords.
 func (c *Client) EnsureFolderPath(ctx context.Context, rootID, relDir string) (string, []syncstate.FolderRecord, error) {
-	segments := splitFolderPath(relDir)
+	if err := requireNonBlank("rootID", rootID); err != nil {
+		return "", nil, err
+	}
+	segments, err := splitFolderPath(relDir)
+	if err != nil {
+		return "", nil, err
+	}
 	if len(segments) == 0 {
 		return rootID, nil, nil
 	}
@@ -377,6 +390,12 @@ func (c *Client) EnsureFolderPath(ctx context.Context, rootID, relDir string) (s
 }
 
 func (c *Client) ensureSingleFolder(ctx context.Context, parentID, name string) (DriveFile, error) {
+	if err := requireNonBlank("parentID", parentID); err != nil {
+		return DriveFile{}, err
+	}
+	if err := requireNonBlank("name", name); err != nil {
+		return DriveFile{}, err
+	}
 	unlock, err := c.lockCreate(ctx, parentID, name)
 	if err != nil {
 		return DriveFile{}, err
@@ -402,6 +421,9 @@ func pickCanonicalFolder(folders []DriveFile) DriveFile {
 
 // ListChildren returns all non-trashed subfolders and regular files directly inside folderID.
 func (c *Client) ListChildren(ctx context.Context, folderID string) (folders []DriveFile, files []DriveFile, err error) {
+	if err := requireNonBlank("folderID", folderID); err != nil {
+		return nil, nil, err
+	}
 	q := fmt.Sprintf("'%s' in parents and trashed=false", escapeQueryLiteral(folderID))
 	fields := "nextPageToken,files(" + fileFields + ")"
 	baseURL := fmt.Sprintf(
@@ -445,6 +467,17 @@ func (c *Client) ListChildren(ctx context.Context, folderID string) (folders []D
 
 // FindInParents queries all supplied parent folder IDs for non-trashed files named name.
 func (c *Client) FindInParents(ctx context.Context, parentIDs []string, name string) ([]DriveFile, error) {
+	if err := requireNonBlank("name", name); err != nil {
+		return nil, err
+	}
+	for _, pid := range parentIDs {
+		if err := requireNonBlank("parentID", pid); err != nil {
+			return nil, err
+		}
+	}
+	if len(parentIDs) == 0 {
+		return nil, nil
+	}
 	var all []DriveFile
 	seen := make(map[string]bool)
 	for _, pid := range parentIDs {
@@ -504,6 +537,9 @@ func (c *Client) findChildren(ctx context.Context, parentID, name string, wantFo
 
 // GetFileMeta fetches metadata for fileID, returning found=false on 404.
 func (c *Client) GetFileMeta(ctx context.Context, fileID string) (DriveFile, bool, error) {
+	if err := requireNonBlank("fileID", fileID); err != nil {
+		return DriveFile{}, false, err
+	}
 	reqURL := fmt.Sprintf("%s/files/%s?fields=%s", c.apiBase, url.PathEscape(fileID), url.QueryEscape(fileFields))
 	status, body, err := c.doAuthenticated(ctx, http.MethodGet, reqURL, nil, nil)
 	if err != nil {
@@ -524,6 +560,9 @@ func (c *Client) GetFileMeta(ctx context.Context, fileID string) (DriveFile, boo
 
 // DownloadFile downloads the raw binary content of fileID.
 func (c *Client) DownloadFile(ctx context.Context, fileID string) ([]byte, error) {
+	if err := requireNonBlank("fileID", fileID); err != nil {
+		return nil, err
+	}
 	reqURL := fmt.Sprintf("%s/files/%s?alt=media", c.apiBase, url.PathEscape(fileID))
 	status, body, err := c.doAuthenticated(ctx, http.MethodGet, reqURL, nil, nil)
 	if err != nil {
@@ -541,6 +580,9 @@ func (c *Client) DownloadFile(ctx context.Context, fileID string) ([]byte, error
 // Forever revisions can be downloaded, which live test V1 found unenforced, so
 // this is only a guard in case Drive starts enforcing it.
 func (c *Client) DownloadRevision(ctx context.Context, fileID, revisionID string) ([]byte, bool, error) {
+	if err := requireNonBlank("fileID", fileID); err != nil {
+		return nil, false, err
+	}
 	if strings.TrimSpace(revisionID) == "" {
 		return nil, false, nil
 	}
@@ -560,11 +602,42 @@ func (c *Client) DownloadRevision(ctx context.Context, fileID, revisionID string
 
 // MoveRenameFile moves fileID from oldParentID to newParentID (when distinct) and updates its name.
 func (c *Client) MoveRenameFile(ctx context.Context, fileID, newParentID, oldParentID, newName string) (DriveFile, error) {
+	if err := requireNonBlank("fileID", fileID); err != nil {
+		return DriveFile{}, err
+	}
+	if newName == "" {
+		return DriveFile{}, errors.New("gdrive: empty newName")
+	}
 	q := url.Values{}
 	q.Set("fields", fileFields)
-	if newParentID != "" && newParentID != oldParentID {
-		q.Set("addParents", newParentID)
-		if oldParentID != "" {
+	if newParentID != "" {
+		if oldParentID == "" {
+			meta, found, err := c.GetFileMeta(ctx, fileID)
+			if err != nil {
+				return DriveFile{}, err
+			}
+			if !found {
+				return DriveFile{}, &APIError{
+					StatusCode: http.StatusNotFound,
+					Message:    fmt.Sprintf("Drive file not found: %s", fileID),
+				}
+			}
+			var remove []string
+			seen := make(map[string]bool, len(meta.Parents))
+			for _, p := range meta.Parents {
+				if p != "" && p != newParentID && !seen[p] {
+					seen[p] = true
+					remove = append(remove, p)
+				}
+			}
+			if len(remove) > 0 {
+				q.Set("removeParents", strings.Join(remove, ","))
+			}
+			if !slices.Contains(meta.Parents, newParentID) {
+				q.Set("addParents", newParentID)
+			}
+		} else if newParentID != oldParentID {
+			q.Set("addParents", newParentID)
 			q.Set("removeParents", oldParentID)
 		}
 	}
@@ -591,6 +664,9 @@ func (c *Client) MoveRenameFile(ctx context.Context, fileID, newParentID, oldPar
 // TrashFile moves fileID to Google Drive Trash (`trashed: true`) and, in the
 // same request, writes the trash stamp (appProperties vst, vstb).
 func (c *Client) TrashFile(ctx context.Context, fileID string, stamp syncstate.Stamp) error {
+	if err := requireNonBlank("fileID", fileID); err != nil {
+		return err
+	}
 	props, err := trashStampProps(stamp)
 	if err != nil {
 		return err
@@ -615,6 +691,9 @@ func (c *Client) TrashFile(ctx context.Context, fileID string, stamp syncstate.S
 //
 // The same request clears the trash stamp, so a restored file carries none.
 func (c *Client) UntrashFile(ctx context.Context, fileID string) (DriveFile, error) {
+	if err := requireNonBlank("fileID", fileID); err != nil {
+		return DriveFile{}, err
+	}
 	payload, err := json.Marshal(map[string]any{"trashed": false, "appProperties": clearTrashStampProps()})
 	if err != nil {
 		return DriveFile{}, err
@@ -746,7 +825,18 @@ func (c *Client) ListChanges(ctx context.Context, pageToken string) (ChangePage,
 }
 
 func (c *Client) createFolder(ctx context.Context, parentID, name string) (DriveFile, error) {
+	if err := requireNonBlank("parentID", parentID); err != nil {
+		return DriveFile{}, err
+	}
+	if err := requireNonBlank("name", name); err != nil {
+		return DriveFile{}, err
+	}
+	generatedID, err := c.generateFileID(ctx)
+	if err != nil {
+		return DriveFile{}, err
+	}
 	payload, err := json.Marshal(map[string]any{
+		"id":       generatedID,
 		"name":     name,
 		"mimeType": FolderMimeType,
 		"parents":  []string{parentID},
@@ -758,6 +848,12 @@ func (c *Client) createFolder(ctx context.Context, parentID, name string) (Drive
 	status, body, err := c.doAuthenticated(ctx, http.MethodPost, reqURL, map[string]string{"Content-Type": "application/json"}, payload)
 	if err != nil {
 		return DriveFile{}, err
+	}
+	if status == http.StatusConflict {
+		got, found, getErr := c.GetFileMeta(ctx, generatedID)
+		if getErr == nil && found && !got.Trashed && got.MimeType == FolderMimeType && got.Name == name {
+			return got, nil
+		}
 	}
 	if err := checkStatus(status, body); err != nil {
 		return DriveFile{}, err
@@ -870,9 +966,14 @@ func (c *Client) requestWithRetry(
 	return 0, nil, errors.New("Drive request failed after retries")
 }
 
+const maxRetryAfter = 24 * time.Hour
+
 func (c *Client) backoffDelay(attempt int, headers http.Header) time.Duration {
 	if headers != nil {
-		if d, ok := parseRetryAfter(headers.Get("Retry-After"), time.Now()); ok {
+		if d, ok := parseRetryAfter(headers.Get("Retry-After"), c.nowFunc()); ok {
+			if d < 0 {
+				return 0
+			}
 			if d > c.retry.MaxDelay {
 				return c.retry.MaxDelay
 			}
@@ -887,8 +988,13 @@ func (c *Client) backoffDelay(attempt int, headers http.Header) time.Duration {
 		}
 		exp *= 2
 	}
-	jitter := c.retry.Jitter(c.retry.BaseDelay)
-	delay := exp + jitter
+	if exp > c.retry.MaxDelay {
+		exp = c.retry.MaxDelay
+	}
+	delay := c.retry.Jitter(exp)
+	if delay < 0 {
+		return 0
+	}
 	if delay > c.retry.MaxDelay {
 		return c.retry.MaxDelay
 	}
@@ -901,15 +1007,24 @@ func parseRetryAfter(raw string, now time.Time) (time.Duration, bool) {
 		return 0, false
 	}
 	if secs, err := strconv.ParseFloat(raw, 64); err == nil {
+		if math.IsNaN(secs) || math.IsInf(secs, 0) {
+			return 0, false
+		}
 		if secs <= 0 {
 			return 0, true
+		}
+		if secs >= float64(maxRetryAfter/time.Second) {
+			return maxRetryAfter, true
 		}
 		return time.Duration(secs * float64(time.Second)), true
 	}
 	if when, err := http.ParseTime(raw); err == nil {
 		d := when.Sub(now)
 		if d < 0 {
-			d = 0
+			return 0, true
+		}
+		if d > maxRetryAfter {
+			return maxRetryAfter, true
 		}
 		return d, true
 	}
@@ -963,17 +1078,26 @@ func checkStatus(status int, body []byte) error {
 	}
 }
 
-func splitFolderPath(folderPath string) []string {
-	parts := strings.FieldsFunc(folderPath, func(r rune) bool {
-		return r == '/' || r == '\\'
-	})
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if trimmed := strings.TrimSpace(p); trimmed != "" {
-			out = append(out, trimmed)
-		}
+func requireNonBlank(field, val string) error {
+	if strings.TrimSpace(val) == "" {
+		return fmt.Errorf("gdrive: empty %s", field)
 	}
-	return out
+	return nil
+}
+
+func splitFolderPath(folderPath string) ([]string, error) {
+	parts := strings.Split(folderPath, "/")
+	var out []string
+	for _, seg := range parts {
+		if seg == "" {
+			continue
+		}
+		if seg == "." || seg == ".." {
+			return nil, fmt.Errorf("gdrive: invalid folder path segment %q in %q", seg, folderPath)
+		}
+		out = append(out, seg)
+	}
+	return out, nil
 }
 
 func escapeQueryLiteral(s string) string {
@@ -988,8 +1112,26 @@ func ContentMimeType(name string) string {
 		return "text/markdown"
 	case ".txt":
 		return "text/plain"
+	case ".csv":
+		return "text/csv"
+	case ".tsv":
+		return "text/tab-separated-values"
+	case ".yaml", ".yml":
+		return "application/yaml"
 	case ".json":
 		return "application/json"
+	case ".toml":
+		return "application/toml"
+	case ".css":
+		return "text/css"
+	case ".html":
+		return "text/html"
+	case ".xml":
+		return "application/xml"
+	case ".svg":
+		return "image/svg+xml"
+	case ".tex":
+		return "application/x-tex"
 	case ".png":
 		return "image/png"
 	case ".jpg", ".jpeg":
