@@ -18,7 +18,7 @@
 		"test:go:cov": "mkdir -p build && go test -race -count=1 -coverprofile=build/coverage-go.out ./go/... && go tool cover -func=build/coverage-go.out && go tool cover -html=build/coverage-go.out -o build/coverage-go.html"
 	},
 	"keywords": [],
-	"license": "0BSD",
+	"license": "MIT",
 	"devDependencies": {
 		"@codemirror/state": "^6.5.2",
 		"@codemirror/view": "^6.36.7",
