@@ -31,6 +31,7 @@ const (
 
 // Concurrency, timer, and log buffer bounds.
 const (
+	SettingsSchemaVersion   = 1
 	MinPendingRequests      = 1
 	MaxPendingRequestsLimit = 10
 	MinLogHorizon           = 50
@@ -44,6 +45,8 @@ const (
 	MaxQuitFlushTimeoutSec = 60
 	MinFullScanIntervalMin = 5
 	MaxFullScanIntervalMin = 10080
+	MinPollIntervalSec     = 2
+	MaxPollIntervalSec     = 3600
 )
 
 // Peer-tier identifiers stored in PresenceStatus.PeerMode.
@@ -56,28 +59,35 @@ const (
 // PluginSettings holds all user-configurable VaultShare settings shared between
 // the Obsidian TypeScript UI and the Go sync engine.
 type PluginSettings struct {
+	SchemaVersion       int      `json:"schemaVersion"`
 	SyncRootFolder      string   `json:"syncRootFolder"`
 	SyncResolution      []string `json:"syncResolution"`
+	MinPollIntervalSec  int      `json:"minPollIntervalSec"`
+	MaxPollIntervalSec  int      `json:"maxPollIntervalSec"`
 	FullScanIntervalMin int      `json:"fullScanIntervalMin"`
 	MaxPendingRequests  int      `json:"maxPendingRequests"`
 	LogMinSeverity      string   `json:"logMinSeverity"`
 	LogHorizon          int      `json:"logHorizon"`
 	// OpenLockTimeoutSec bounds how long the active open file waits while a pending
-	// Drive change reported by changes.list is fetched (UI: "Drive file open limit (seconds)").
+	// Drive change reported by changes.list is fetched (data.json-only advanced override).
 	// 0 means never make the user wait, so unlike positive-only durations 0 is a real
 	// value, not "unset": a key missing from saved settings gets its default on the
 	// TypeScript side, before Go sees it.
 	OpenLockTimeoutSec int `json:"openLockTimeoutSec"`
 	// QuitFlushTimeoutSec bounds how long Obsidian waits on quit to poll Drive,
-	// save open files, and flush high-priority work. 0 disables flushing on quit.
+	// save open files, and flush high-priority work (data.json-only advanced override).
+	// 0 disables flushing on quit.
 	QuitFlushTimeoutSec int `json:"quitFlushTimeoutSec"`
 }
 
 // DefaultSettings returns the canonical default settings for VaultShare V2.
 func DefaultSettings() PluginSettings {
 	return PluginSettings{
+		SchemaVersion:       SettingsSchemaVersion,
 		SyncRootFolder:      "",
 		SyncResolution:      []string{ResolutionMerge, ResolutionKeepNewest, ResolutionManual},
+		MinPollIntervalSec:  10,
+		MaxPollIntervalSec:  60,
 		FullScanIntervalMin: 1440,
 		MaxPendingRequests:  3,
 		LogMinSeverity:      LogInfo,
@@ -114,8 +124,17 @@ func clampNonNegative(v, defVal, maxVal int) int {
 // SyncResolution ordering invariants (Merge first if present, Manual always last).
 func NormalizeSettings(cfg PluginSettings) PluginSettings {
 	def := DefaultSettings()
+	if cfg.SchemaVersion <= 0 {
+		cfg.SchemaVersion = SettingsSchemaVersion
+	}
 	cfg.SyncRootFolder = strings.TrimSpace(cfg.SyncRootFolder)
 	cfg.SyncResolution = NormalizeSyncResolution(cfg.SyncResolution)
+
+	cfg.MinPollIntervalSec = clampPositive(cfg.MinPollIntervalSec, def.MinPollIntervalSec, MinPollIntervalSec, MaxPollIntervalSec)
+	cfg.MaxPollIntervalSec = clampPositive(cfg.MaxPollIntervalSec, def.MaxPollIntervalSec, MinPollIntervalSec, MaxPollIntervalSec)
+	if cfg.MaxPollIntervalSec < cfg.MinPollIntervalSec {
+		cfg.MaxPollIntervalSec = cfg.MinPollIntervalSec
+	}
 
 	cfg.FullScanIntervalMin = clampPositive(cfg.FullScanIntervalMin, def.FullScanIntervalMin, MinFullScanIntervalMin, MaxFullScanIntervalMin)
 	cfg.MaxPendingRequests = clampPositive(cfg.MaxPendingRequests, def.MaxPendingRequests, MinPendingRequests, MaxPendingRequestsLimit)

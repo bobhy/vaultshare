@@ -25,35 +25,39 @@ Triage every item in [backlog.md](backlog.md) into **fix before release**, **def
 ### 2A. Data safety & schema migrations
 - [ ] **B3.7 (`IR-L4`) Real IndexedDB schema migrations** (`go/cmd/plugin/idb_store.go`, `dev-docs/db-design.md`)
   - Replace destructive store-dropping upgrade callback with lossless versioned migration steps so user upgrades never wipe sync history.
-- [ ] **Add `schemaVersion: 1` to `data.json` settings** (`go/settings/settings.go`, `src/settings.ts`)
+- [x] **Add `schemaVersion: 1` to `data.json` settings** (`go/settings/settings.go`, `src/settings.ts`)
   - Caveat: settings schema may still change after adding `schemaVersion: 1` and before the first public release without bumping the version.
+- [x] **A1: Simplify Synchronization timer settings** (`go/settings/settings.go`, `go/syncengine/presence.go`, `go/syncengine/coordinator.go`, `src/settings.ts`)
+  - Demoted `openLockTimeoutSec`, `quitFlushTimeoutSec`, and `fullScanIntervalMin` to `data.json`-only advanced overrides; added `minPollIntervalSec` (default `10`, `2..3600`) and `maxPollIntervalSec` (default `60`, `2..3600`, `max >= min`) clamping adaptive Drive polling across all presence modes. *(Exclusive mode deferred to `dev-docs/backlog.md`.)*
 - [ ] **Slow non-text file creation** (`go/syncengine/resolver.go:62`)
   - Stability probe (size/mtime) before syncing newly created non-text files so partial copies/exports are not uploaded mid-write.
-- [ ] **B2.4 Discover preexisting Drive subfolders & recover on `ErrAlreadyExists`** (`go/syncengine/resolver.go`)
-- [ ] **Phase 4a engine review nits**
+- [x] **B2.4 Discover preexisting Drive subfolders & recover on `ErrAlreadyExists`** (`go/syncengine/resolver.go`) *(merged in `029d4d2`)*
+- [x] **Phase 4a engine review nits** *(merged in `029d4d2`)*
   - `msgClaimPendingCreate` canceling delete held for `oldPath` (`go/syncengine/coord_local.go`)
   - Log failed change-token commit in `finishJob` (`go/syncengine/engine.go`)
   - Treat `.md` with invalid UTF-8 as binary in `GetConflictContent` (`go/syncengine/api.go`)
 
 ### 2B. Conflict UX, editor safety, lifecycle & OAuth
 - [ ] **B4.2 (`C7`, `H19`) `ConflictMarkerNavigator` live-edit safety & navigation** (`src/ui/conflict-marker-navigator.ts`, `src/main.ts`)
-  - Re-parse/map ranges on `tr.docChanged`, `await view.save()` before `clearMarkerConflict`, empty-segment trailing newline fix, line-0/backward navigation, mobile `touchend`→`click`, plain-marker guidance/chooser in `ReconcileView`.
+  - Re-parse/map ranges on `tr.docChanged`, `await view.save()` before `clearMarkerConflict`, empty-segment trailing newline fix, line-0/backward navigation, mobile `touchend`→`click`. *(Plain-marker chooser in `ReconcileView` and auto-open `find-next-conflict` deferred to post-release.)*
 - [ ] **B4.3 Startup/unload races, view restoration & save-before-flush** (`src/main.ts`, `src/ui/log-view.ts`, `src/ui/sync-status-view.ts`, `src/ui/reconcile-view.ts`)
 - [ ] **B4.4 Harden `ReconcileView`, `OpenFileLocker`, `LogView`, `GlobalStatusIndicator`, `styles.css`**
   - Include two-step **Delete everywhere** confirmation, **Restore Drive version** labeling, `OpenFileLocker` read-only/echo/cleanup guards, `LogView` horizon/severity/incremental append/ref-count, mobile ribbon priority, repeat failing paths & pending account-check status.
-- [ ] **Optional: Auto-collect environment info for issue reports** (`src/ui/log-view.ts` or Settings)
-  - Add a **Copy environment info** button/header (VaultShare `this.manifest.version`, Obsidian `apiVersion`, platform) — or switch `.github/ISSUE_TEMPLATE/issue.md` to a `.yml` Issue Form later if you want pre-filled GitHub issue URLs.
-- [ ] **B4.5 (`H16`, `M9`, `IR-M5`) OAuth flow & Cloudflare Worker relay** (`src/auth/oauth.ts`, `~/src/obsidian/vault-share`)
+- [ ] **A7: Display VaultShare & Obsidian versions on Settings page** (`src/settings.ts`)
+  - Display VaultShare (`this.manifest.version`) and Obsidian (`apiVersion`) versions on the Settings page so users can copy/paste them manually into issue reports.
+- [ ] **B4.5 (`H16`, `M9`, `IR-M5`) New Google OAuth2 app, Cloudflare Worker relay & OAuth hardening** (`src/auth/oauth.ts`, `obsidian-auth-relay`)
+  - Create a new Google OAuth2 app (new redirect URL, evaluate Google branding verification) and switch VaultShare over before public release (retire old `vault-share` app later).
   - Ephemeral ECDH P-256 + AES-GCM encrypted refresh-token handoff (requires explicit go-ahead before deploying Worker), `sessionStorage`/`localStorage` TTL for mobile WebView eviction, clear `error` / `error_description` handling.
 
 ### 2C. Sync engine & Drive client hardening
 - [ ] **B2.5 (`IR-M4`) Single Drive move on local folder rename** (or fold into the overall rename & folder-lifecycle revisit)
-- [ ] **B2.8 (`H8`, `M1`–`M6`, `IR-M7`, `IR-L10`) Drive client hardening & echo map sweeping** (`go/gdrive/`, `go/syncengine/`)
+- [x] **B2.8 (`H8`, `M1`–`M6`, `IR-M7`, `IR-L10`) Drive client hardening & echo map sweeping** (`go/gdrive/`, `go/syncengine/`) *(merged in `029d4d2`)*
   - Pre-generated folder IDs, `splitFolderPath` validation, `MoveRenameFile` with empty `oldParentID`, full jitter backoff + `Retry-After` clamp, `ContentMimeType` coverage, expired echo-entry sweeping.
-- [ ] **Latent multi-client conflicts** (`C8`, `C10`, `C13`, `C14`) — decide per item: fix before release or document accepted behavior & defer to GitHub Issue.
-  - Note: apply the canonical-design rule to each decision (compare against Git, Syncthing, Dropbox, rclone).
+- [x] **Latent multi-client conflicts (`C8`, `C10`, `C13`, `C14`) — triaged (2026-12-24)**
+  - `C8`, `C10`, `C14`: accepted as desirable behavior; no fixes needed.
+  - `C13` (cross-platform case-only / OS-invalid filename chars): deferred to post-release; document caveat in `README.md` (Phase 4).
 - [ ] **B2.13 (`IR-L7`) Full Scan performance** (skip marker audit on unchanged clean files, incremental path index) — decide: release blocker or GitHub Issue.
-- [ ] **Toolbar Full Scan in-progress indicator** — decide: release blocker or GitHub Issue.
+- [ ] **A7: Toolbar Full Scan in-progress indicator** (pre-release)
 
 ---
 
@@ -68,9 +72,9 @@ Triage every item in [backlog.md](backlog.md) into **fix before release**, **def
 
 ## Phase 4: Repo Hygiene, Documentation & Community Store Readiness
 
-- [ ] **B5.3 (`M14`, `L1`–`L6`) Repo config hygiene** (`.gitignore`, `package.json`, `eslint.config.mts`, `version-bump.mjs`, `.npmrc`).
+- [x] **B5.3 (`M14`, `L1`–`L6`) Repo config hygiene** (`.gitignore`, `package.json`, `eslint.config.mts`, `version-bump.mjs`, `.npmrc`) *(merged in `029d4d2`)*.
 - [ ] **Split & review user and developer documentation (`README.md`, `CONTRIBUTING.md`, `DEVELOPERS.md`)** *(in progress — release blocker)*
-  - Finish and review user-facing documentation in `README.md` (VaultShare V2 commands, `.trash` recommendation, `drive.file` scope, minimized-Desktop sync caveat, network/third-party disclosures: Google Drive API, Cloudflare Worker relay, Google account requirement).
+  - Finish and review user-facing documentation in `README.md` (VaultShare V2 commands, manual V1 → V2 migration steps, `C4` automatic duplicate-file handling, `C13` cross-platform filename/case caveat, `.trash` recommendation, `drive.file` scope, minimized-Desktop sync documented as an **Open Issue**, network/third-party disclosures: Google Drive API, Cloudflare Worker relay, Google account requirement). *(Live-event `C5` duplicate-folder consolidation deferred post-release.)*
   - Move developer and contributor documentation into `CONTRIBUTING.md` and `DEVELOPERS.md`.
 - [ ] **B5.4 (`H25`, `IR-M8`, Spec §5) Synchronize design docs**
   - Sync `dev-docs/functional spec.md`, `sync-engine-design.md`, `drive-api-design.md`, `db-design.md`, and `bridge-ui-design.md` with final code (and cross off the `2.1.0`-fixed Wasm unload teardown note).

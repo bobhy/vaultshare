@@ -349,9 +349,12 @@ describe('GoWasmBridge', () => {
 		catchingUp: false,
 	};
 	const sampleSettings = {
+		schemaVersion: 1,
 		syncRootFolder: 'Vault',
 		maxPendingRequests: 4,
 		syncResolution: ['merge', 'newest', 'manual'],
+		minPollIntervalSec: 10,
+		maxPollIntervalSec: 60,
 		openLockTimeoutSec: 5,
 		quitFlushTimeoutSec: 5,
 		fullScanIntervalMin: 1440,

@@ -310,6 +310,45 @@ describe('normalizePluginSettings', () => {
 		});
 	});
 
+	it('normalizes schemaVersion and min/max poll interval bounds', () => {
+		expect(normalizePluginSettings({})).toMatchObject({
+			schemaVersion: 1,
+			minPollIntervalSec: 10,
+			maxPollIntervalSec: 60,
+		});
+		expect(
+			normalizePluginSettings({
+				schemaVersion: 0,
+				minPollIntervalSec: 1,
+				maxPollIntervalSec: 99999,
+			}),
+		).toMatchObject({
+			schemaVersion: 1,
+			minPollIntervalSec: SETTINGS_LIMITS.minPollIntervalSec,
+			maxPollIntervalSec: SETTINGS_LIMITS.maxPollIntervalSec,
+		});
+		expect(
+			normalizePluginSettings({
+				schemaVersion: 2,
+				minPollIntervalSec: 120,
+				maxPollIntervalSec: 30,
+			}),
+		).toMatchObject({
+			schemaVersion: 2,
+			minPollIntervalSec: 120,
+			maxPollIntervalSec: 120,
+		});
+		expect(
+			normalizePluginSettings({
+				minPollIntervalSec: 2,
+				maxPollIntervalSec: 2,
+			}),
+		).toMatchObject({
+			minPollIntervalSec: 2,
+			maxPollIntervalSec: 2,
+		});
+	});
+
 	it('clamps positive-only numeric timers and concurrency to Go SETTINGS_LIMITS', () => {
 		const got = normalizePluginSettings({
 			fullScanIntervalMin: 99999,
@@ -372,22 +411,16 @@ describe('VaultShareSettingTab', () => {
 		}));
 		expect(syncKeys).toEqual([
 			{
-				name: 'Drive file open limit (seconds)',
-				key: 'openLockTimeoutSec',
-				min: SETTINGS_LIMITS.minOpenLockTimeoutSec,
-				max: SETTINGS_LIMITS.maxOpenLockTimeoutSec,
+				name: 'Minimum polling interval (seconds)',
+				key: 'minPollIntervalSec',
+				min: SETTINGS_LIMITS.minPollIntervalSec,
+				max: SETTINGS_LIMITS.maxPollIntervalSec,
 			},
 			{
-				name: 'Quit flush timeout (seconds)',
-				key: 'quitFlushTimeoutSec',
-				min: SETTINGS_LIMITS.minQuitFlushTimeoutSec,
-				max: SETTINGS_LIMITS.maxQuitFlushTimeoutSec,
-			},
-			{
-				name: 'Full scan audit interval (minutes)',
-				key: 'fullScanIntervalMin',
-				min: SETTINGS_LIMITS.minFullScanIntervalMin,
-				max: SETTINGS_LIMITS.maxFullScanIntervalMin,
+				name: 'Maximum polling interval (seconds)',
+				key: 'maxPollIntervalSec',
+				min: SETTINGS_LIMITS.minPollIntervalSec,
+				max: SETTINGS_LIMITS.maxPollIntervalSec,
 			},
 		]);
 	});
@@ -433,21 +466,34 @@ describe('VaultShareSettingTab', () => {
 		expect(h2.buttons[0]!.buttonEl.textContent).toBe('Log out');
 	});
 
-	it('setControlValue validates, saves live via saveSettings, ignores non-finite values, and ignores retired keys', async () => {
+	it('setControlValue validates, saves live via saveSettings, ignores non-finite values, and ignores demoted or retired keys', async () => {
 		const fx = makeSettingTabFixture();
 
-		await fx.tab.setControlValue('fullScanIntervalMin', 1); // below min 5
-		expect(fx.settings.fullScanIntervalMin).toBe(SETTINGS_LIMITS.minFullScanIntervalMin);
+		await fx.tab.setControlValue('minPollIntervalSec', 1); // below min 2
+		expect(fx.settings.minPollIntervalSec).toBe(SETTINGS_LIMITS.minPollIntervalSec);
 		expect(fx.saveSettings).toHaveBeenCalledTimes(1);
+
+		// Raising min above max raises max too.
+		await fx.tab.setControlValue('minPollIntervalSec', 120);
+		expect(fx.settings.minPollIntervalSec).toBe(120);
+		expect(fx.settings.maxPollIntervalSec).toBe(120);
+		expect(fx.saveSettings).toHaveBeenCalledTimes(2);
+
+		// Lowering max below min lowers min too.
+		await fx.tab.setControlValue('maxPollIntervalSec', 15);
+		expect(fx.settings.minPollIntervalSec).toBe(15);
+		expect(fx.settings.maxPollIntervalSec).toBe(15);
+		expect(fx.saveSettings).toHaveBeenCalledTimes(3);
 
 		// Empty / NaN numeric input is ignored without overwriting or saving.
-		await fx.tab.setControlValue('fullScanIntervalMin', '');
-		expect(fx.settings.fullScanIntervalMin).toBe(SETTINGS_LIMITS.minFullScanIntervalMin);
-		expect(fx.saveSettings).toHaveBeenCalledTimes(1);
+		await fx.tab.setControlValue('minPollIntervalSec', '');
+		expect(fx.settings.minPollIntervalSec).toBe(15);
+		expect(fx.saveSettings).toHaveBeenCalledTimes(3);
 
-		// Retired collaborationMode key is silently ignored.
+		// Demoted data.json-only and retired collaborationMode keys are ignored by setControlValue.
+		await fx.tab.setControlValue('fullScanIntervalMin', 30);
 		await fx.tab.setControlValue('collaborationMode', 'multi');
-		expect(fx.saveSettings).toHaveBeenCalledTimes(1);
+		expect(fx.saveSettings).toHaveBeenCalledTimes(3);
 	});
 
 	it.each([

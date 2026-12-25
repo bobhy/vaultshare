@@ -165,13 +165,16 @@ Path A (`minAppVersion: "1.13.0"`): implement `getSettingDefinitions()` only (no
   - **Manual resolution** read-only row (`Always enabled` badge) reminding the user unresolved conflicts always go to **Reconcile conflicts**.
 - **Synchronization**:
   *(Manual **Collaboration mode** and fixed latency fields were replaced by automatic presence-driven cadence; legacy keys in `data.json` are ignored.)*
-  - `openLockTimeoutSec` (**Drive file open limit (seconds)**; default `5`, `0` = never make the user wait, max `60`): the
-    longest the **Synchronizing...** overlay holds a newly opened file while a known Drive change is fetched.
-  - `quitFlushTimeoutSec` (**Quit flush timeout (seconds)**; default `5`, `0` = skip flushing on quit, max `60`): max time `workspace.on('quit', tasks)`
-    waits to save open editors, poll `changes.list`, and flush high-priority work (`flushPending({ poll: true, timeoutMs })` with `timeoutMs = quitFlushTimeoutSec * 1000`). In `finally`, captures the
-    last 5 s of `LogEntry` records (plus any timeout/error entry) into vault `localStorage` (`vaultshare:prevQuitLogs`); on the next
-    `start()`, the engine replays them into the fresh log, writes `Welcome to VaultShare v<version>`, and continues initializing.
-  - `fullScanIntervalMin` (**Full scan audit interval (minutes)**; default `1440`, min `5`, max `10080`; periodic Full Scan timer, no 10-minute cross-session retry spacing).
+  - `minPollIntervalSec` (**Minimum polling interval (seconds)**; default `10`, min `2`, max `3600`): lower clamp applied to adaptive Drive `changes.list` polling across all presence modes.
+  - `maxPollIntervalSec` (**Maximum polling interval (seconds)**; default `60`, min `2`, max `3600`, normalized so `max >= min`): upper clamp applied to adaptive Drive `changes.list` polling while Obsidian is active.
+  - `data.json`-only advanced overrides (no longer shown in Settings UI; defaults/clamping preserved):
+    - `openLockTimeoutSec` (default `5`, `0` = never make the user wait, max `60`): the
+      longest the **Synchronizing...** overlay holds a newly opened file while a known Drive change is fetched.
+    - `quitFlushTimeoutSec` (default `5`, `0` = skip flushing on quit, max `60`): max time `workspace.on('quit', tasks)`
+      waits to save open editors, poll `changes.list`, and flush high-priority work (`flushPending({ poll: true, timeoutMs })` with `timeoutMs = quitFlushTimeoutSec * 1000`). In `finally`, captures the
+      last 5 s of `LogEntry` records (plus any timeout/error entry) into vault `localStorage` (`vaultshare:prevQuitLogs`); on the next
+      `start()`, the engine replays them into the fresh log, writes `Welcome to VaultShare v<version>`, and continues initializing.
+    - `fullScanIntervalMin` (default `1440`, min `5`, max `10080`; periodic Full Scan timer, no 10-minute cross-session retry spacing).
   - Bounds come from `SETTINGS_LIMITS`. Declarative definitions only: `minAppVersion` is 1.13.0, so there is no `display()` fallback; `setControlValue` validates/clamps inputs and saves live via `saveSettings()` (`bridge.updateSettings(settings)`).
 - **Logging**: `logMinSeverity` dropdown, `logHorizon` number (`SETTINGS_LIMITS`).
 - **Initial synchronization**: **Reset and initialize history from file comparison** two-click destructive button labeled **Reset** (`clearAllState()`, sets `ForcePrompt: true` and opens the Initial Sync modal; also exposed via the **Reset sync history and run initial sync** command). **Pause**, **Resume**, and **Scan now** live on **Sync status** rather than Settings.

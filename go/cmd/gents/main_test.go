@@ -173,6 +173,8 @@ func TestEmitTypeTreeAndCodegenSmoke(t *testing.T) {
 			"maxQuitFlushTimeoutSec: 60,",
 			"minFullScanIntervalMin: 5,",
 			"maxFullScanIntervalMin: 10080,",
+			"minPollIntervalSec: 2,",
+			"maxPollIntervalSec: 3600,",
 			"export const DRIVE_CHECK =",
 		} {
 			if !strings.Contains(out, want) {

@@ -1,5 +1,8 @@
 # Changelog
 ## [unreleased]
+### Changed
+- **Simplified Synchronization settings**: Replaced the three timer controls in **Settings → Synchronization** with **Minimum polling interval (seconds)** (default `10`, range `2..3600`) and **Maximum polling interval (seconds)** (default `60`, range `2..3600`, `max >= min`), which clamp adaptive Drive polling across all activity levels. `openLockTimeoutSec`, `quitFlushTimeoutSec`, and `fullScanIntervalMin` remain honored as `data.json`-only advanced overrides. Added `schemaVersion: 1` to `data.json`.
+
 ### Fixed
 - **Better tolerate pre-existing Drive folders and transient network errors**:
 Avoid creating duplicates when a network request is retried, and automatically reconciles the file instead of failing if another device just uploaded it.

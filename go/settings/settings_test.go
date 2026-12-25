@@ -164,6 +164,40 @@ func TestNormalizeQuitFlushTimeout(t *testing.T) {
 	}
 }
 
+func TestNormalizeSchemaVersionAndPollBounds(t *testing.T) {
+	cases := []struct {
+		name       string
+		schemaIn   int
+		minIn      int
+		maxIn      int
+		wantSchema int
+		wantMin    int
+		wantMax    int
+	}{
+		{"defaults when zero", 0, 0, 0, SettingsSchemaVersion, 10, 60},
+		{"negative schema defaults to 1", -2, 10, 60, SettingsSchemaVersion, 10, 60},
+		{"preserves positive schema", 3, 10, 60, 3, 10, 60},
+		{"accepts minimum 2 seconds", 1, 2, 2, 1, 2, 2},
+		{"clamps below min and above max", 1, 1, MaxPollIntervalSec + 10, 1, MinPollIntervalSec, MaxPollIntervalSec},
+		{"clamps max below min up to min", 1, 120, 30, 1, 120, 120},
+		{"clamps min above max and max below min", 1, MaxPollIntervalSec + 5, 1, 1, MaxPollIntervalSec, MaxPollIntervalSec},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultSettings()
+			cfg.SchemaVersion = tc.schemaIn
+			cfg.MinPollIntervalSec = tc.minIn
+			cfg.MaxPollIntervalSec = tc.maxIn
+			got := NormalizeSettings(cfg)
+			if got.SchemaVersion != tc.wantSchema || got.MinPollIntervalSec != tc.wantMin || got.MaxPollIntervalSec != tc.wantMax {
+				t.Fatalf("got schema=%d min=%d max=%d, want schema=%d min=%d max=%d",
+					got.SchemaVersion, got.MinPollIntervalSec, got.MaxPollIntervalSec,
+					tc.wantSchema, tc.wantMin, tc.wantMax)
+			}
+		})
+	}
+}
+
 func TestResolveSyncRootFolder(t *testing.T) {
 	cases := []struct {
 		name      string

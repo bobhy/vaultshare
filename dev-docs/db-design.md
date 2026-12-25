@@ -220,6 +220,6 @@ Baseline versions for the four persistent/interchange contracts (see `AGENTS.md`
 | Surface | Source | Current Version / Keys | Upgrade Behavior Today |
 | :--- | :--- | :--- | :--- |
 | IndexedDB | `go/cmd/plugin/idb_store.go` | `idbSchemaVersion = 2` (`files`, `folders`, `meta`; indexes `byDriveFileId`, `byPath`) | Destructive drop-and-recreate on bump (release blocker `B3.7`) |
-| Settings (`data.json`) | `go/settings/settings.go`, `src/settings.ts` | No `schemaVersion` field yet *(adding `schemaVersion: 1` in Phase 2; may evolve pre-release without bumping)* | Missing keys get TS defaults; numeric values clamped |
+| Settings (`data.json`) | `go/settings/settings.go`, `src/settings.ts` | `schemaVersion = 1` *(may evolve pre-release without bumping)* | Missing keys get TS defaults; numeric values clamped |
 | Drive `appProperties` | `go/gdrive/stamp.go`, `go/syncengine/presence.go` | `vsw`, `vsb`, `vst`, `vstb`, `vsp_<8-char-client>` | Unknown keys ignored on read |
 | Conflict markers | `go/merge/nway.go` | Backtick-fenced (`.md`) / plain (other text), no version tag | Strict parser (`ParseConflictFile`) rejects unknown markers |

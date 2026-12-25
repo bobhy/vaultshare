@@ -408,6 +408,10 @@ func (c *coState) handle(m any) {
 		if prev.FullScanIntervalMin != m.cfg.FullScanIntervalMin {
 			c.armScanTimer(true)
 		}
+		if prev.MinPollIntervalSec != m.cfg.MinPollIntervalSec ||
+			prev.MaxPollIntervalSec != m.cfg.MaxPollIntervalSec {
+			c.adjustPollTimer()
+		}
 		m.reply <- prev
 	case msgSetPaused:
 		resumed := c.h.paused && !m.v

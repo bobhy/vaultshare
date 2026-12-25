@@ -797,3 +797,62 @@ func TestTwoLiveEnginesPresenceAndAdaptiveSync(t *testing.T) {
 		}
 	})
 }
+
+func TestPollIntervalBoundsClampAndLiveUpdate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		drive := newFakeDrive()
+		drive.recordFeed = true
+
+		cfg := settings.DefaultSettings()
+		cfg.MinPollIntervalSec = 2
+		cfg.MaxPollIntervalSec = 5
+
+		engA, _, _ := virtualEngineOnDrive(t, drive, cfg)
+
+		// Alone clean normally polls at 60s; MaxPollIntervalSec=5 clamps poll to 5s
+		// while leaving quiet (60s) and stream (300s) untouched.
+		snap := engA.GetStatusSnapshot().Presence
+		if snap.PeerMode != settings.PeerModeAlone || snap.PollIntervalSec != 5 || snap.QuietDelaySec != 60 || snap.StreamCapSec != 300 {
+			t.Fatalf("expected Alone clamped max (5/60/300), got %+v", snap)
+		}
+
+		// Live update raises MinPollIntervalSec above Alone/Overlap timings.
+		cfg.MinPollIntervalSec = 20
+		cfg.MaxPollIntervalSec = 90
+		if err := engA.UpdateSettings(ctx, cfg); err != nil {
+			t.Fatalf("UpdateSettings(min=20, max=90): %v", err)
+		}
+		synctest.Wait()
+		if snap = engA.GetStatusSnapshot().Presence; snap.PollIntervalSec != 60 {
+			t.Fatalf("expected Alone poll restored to 60s, got %+v", snap)
+		}
+
+		// Bring a peer onto the same open file -> Overlap (normally 10/10/15).
+		peerCfg := settings.DefaultSettings()
+		engB, vaultB, _ := virtualEngineOnDrive(t, drive, peerCfg)
+		localEdit(t, engB, vaultB, "shared.md", "hello", "create")
+		engB.FlushLocalChanges()
+		engA.SetOpenPaths([]string{"shared.md"}, "shared.md")
+		engB.SetOpenPaths([]string{"shared.md"}, "shared.md")
+		time.Sleep(tViewDebounce + pollAloneClean + 5*time.Second)
+		synctest.Wait()
+
+		// MinPollIntervalSec=20 raises Overlap poll from 10s to 20s; quiet/stream stay 10s/15s.
+		snap = engA.GetStatusSnapshot().Presence
+		if snap.PeerMode != settings.PeerModeOverlap || snap.PollIntervalSec != 20 || snap.QuietDelaySec != 10 || snap.StreamCapSec != 15 {
+			t.Fatalf("expected Overlap clamped min (20/10/15), got %+v", snap)
+		}
+
+		// Live-lower MaxPollIntervalSec below Overlap (10s) -> poll drops immediately to 4s.
+		cfg.MinPollIntervalSec = 2
+		cfg.MaxPollIntervalSec = 4
+		if err := engA.UpdateSettings(ctx, cfg); err != nil {
+			t.Fatalf("UpdateSettings(min=2, max=4): %v", err)
+		}
+		synctest.Wait()
+		if snap = engA.GetStatusSnapshot().Presence; snap.PeerMode != settings.PeerModeOverlap || snap.PollIntervalSec != 4 || snap.QuietDelaySec != 10 || snap.StreamCapSec != 15 {
+			t.Fatalf("expected Overlap live-clamped max (4/10/15), got %+v", snap)
+		}
+	})
+}

@@ -50,6 +50,16 @@ interface PositiveBounds {
 }
 
 const POSITIVE_TIMER_BOUNDS = {
+	minPollIntervalSec: {
+		def: DEFAULT_SETTINGS.minPollIntervalSec,
+		min: SETTINGS_LIMITS.minPollIntervalSec,
+		max: SETTINGS_LIMITS.maxPollIntervalSec,
+	},
+	maxPollIntervalSec: {
+		def: DEFAULT_SETTINGS.maxPollIntervalSec,
+		min: SETTINGS_LIMITS.minPollIntervalSec,
+		max: SETTINGS_LIMITS.maxPollIntervalSec,
+	},
 	fullScanIntervalMin: {
 		def: DEFAULT_SETTINGS.fullScanIntervalMin,
 		min: SETTINGS_LIMITS.minFullScanIntervalMin,
@@ -87,9 +97,8 @@ type DeclarativeControlKey =
 
 const DECLARATIVE_CONTROL_KEYS = new Set<string>([
 	'maxPendingRequests',
-	'openLockTimeoutSec',
-	'quitFlushTimeoutSec',
-	'fullScanIntervalMin',
+	'minPollIntervalSec',
+	'maxPollIntervalSec',
 	'logMinSeverity',
 	'logHorizon',
 ]);
@@ -123,7 +132,25 @@ function clampNonNegativeInt(value: unknown, defVal: number, maxVal: number): nu
  */
 export function normalizePluginSettings(raw?: Partial<PluginSettings> | null): PluginSettings {
 	const src = raw && typeof raw === 'object' ? raw : {};
+	const schemaVersion =
+		typeof src.schemaVersion === 'number' &&
+		Number.isFinite(src.schemaVersion) &&
+		Math.trunc(src.schemaVersion) > 0
+			? Math.trunc(src.schemaVersion)
+			: DEFAULT_SETTINGS.schemaVersion;
+	const minPollIntervalSec = clampPositiveInt(
+		src.minPollIntervalSec,
+		POSITIVE_TIMER_BOUNDS.minPollIntervalSec,
+	);
+	let maxPollIntervalSec = clampPositiveInt(
+		src.maxPollIntervalSec,
+		POSITIVE_TIMER_BOUNDS.maxPollIntervalSec,
+	);
+	if (maxPollIntervalSec < minPollIntervalSec) {
+		maxPollIntervalSec = minPollIntervalSec;
+	}
 	return {
+		schemaVersion,
 		syncRootFolder:
 			typeof src.syncRootFolder === 'string'
 				? src.syncRootFolder.trim()
@@ -131,6 +158,8 @@ export function normalizePluginSettings(raw?: Partial<PluginSettings> | null): P
 		syncResolution: normalizeSyncResolutionRules(
 			Array.isArray(src.syncResolution) ? src.syncResolution : [],
 		),
+		minPollIntervalSec,
+		maxPollIntervalSec,
 		fullScanIntervalMin: clampPositiveInt(
 			src.fullScanIntervalMin,
 			POSITIVE_TIMER_BOUNDS.fullScanIntervalMin,
@@ -282,10 +311,20 @@ export class VaultShareSettingTab extends PluginSettingTab {
 			nextValue = parsed;
 		}
 
-		this.plugin.settings = normalizePluginSettings({
+		const candidate: PluginSettings = {
 			...this.plugin.settings,
 			[typedKey]: nextValue,
-		});
+		};
+		if (typedKey === 'maxPollIntervalSec') {
+			const clampedMax = clampPositiveInt(
+				nextValue,
+				POSITIVE_TIMER_BOUNDS.maxPollIntervalSec,
+			);
+			if (clampedMax < this.plugin.settings.minPollIntervalSec) {
+				candidate.minPollIntervalSec = clampedMax;
+			}
+		}
+		this.plugin.settings = normalizePluginSettings(candidate);
 		await this.plugin.saveSettings();
 	}
 
@@ -499,36 +538,25 @@ export class VaultShareSettingTab extends PluginSettingTab {
 				heading: 'Synchronization',
 				items: [
 					{
-						name: 'Drive file open limit (seconds)',
-						desc: 'Longest time opening a file waits for a newer version on Google Drive before showing it. 0 never waits.',
+						name: 'Minimum polling interval (seconds)',
+						desc: 'Shortest interval between Google Drive change checks across all activity levels.',
 						control: {
 							type: 'number',
-							key: 'openLockTimeoutSec',
-							min: SETTINGS_LIMITS.minOpenLockTimeoutSec,
-							max: SETTINGS_LIMITS.maxOpenLockTimeoutSec,
+							key: 'minPollIntervalSec',
+							min: SETTINGS_LIMITS.minPollIntervalSec,
+							max: SETTINGS_LIMITS.maxPollIntervalSec,
 							step: 1,
 						},
 					},
 					{
-						name: 'Quit flush timeout (seconds)',
-						desc: 'Max time to wait for Drive when quitting Obsidian. 0 skips flushing on quit.',
+						name: 'Maximum polling interval (seconds)',
+						desc: 'Longest interval between Google Drive change checks while Obsidian is active.',
 						control: {
 							type: 'number',
-							key: 'quitFlushTimeoutSec',
-							min: SETTINGS_LIMITS.minQuitFlushTimeoutSec,
-							max: SETTINGS_LIMITS.maxQuitFlushTimeoutSec,
+							key: 'maxPollIntervalSec',
+							min: SETTINGS_LIMITS.minPollIntervalSec,
+							max: SETTINGS_LIMITS.maxPollIntervalSec,
 							step: 1,
-						},
-					},
-					{
-						name: 'Full scan audit interval (minutes)',
-						desc: 'Interval between periodic full-vault audit scans.',
-						control: {
-							type: 'number',
-							key: 'fullScanIntervalMin',
-							min: SETTINGS_LIMITS.minFullScanIntervalMin,
-							max: SETTINGS_LIMITS.maxFullScanIntervalMin,
-							step: 5,
 						},
 					},
 				],

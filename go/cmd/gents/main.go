@@ -245,6 +245,8 @@ func writeLimits(buf *bytes.Buffer) {
 		{"maxQuitFlushTimeoutSec", settings.MaxQuitFlushTimeoutSec},
 		{"minFullScanIntervalMin", settings.MinFullScanIntervalMin},
 		{"maxFullScanIntervalMin", settings.MaxFullScanIntervalMin},
+		{"minPollIntervalSec", settings.MinPollIntervalSec},
+		{"maxPollIntervalSec", settings.MaxPollIntervalSec},
 	} {
 		fmt.Fprintf(buf, "\t%s: %d,\n", l.name, l.value)
 	}

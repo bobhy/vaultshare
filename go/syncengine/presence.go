@@ -468,12 +468,30 @@ func tierTimings(mode string, dirty bool) (poll, quiet, stream time.Duration) {
 	}
 }
 
+func (c *coState) clampPoll(p time.Duration) time.Duration {
+	if p <= 0 {
+		return p
+	}
+	if minSec := c.h.cfg.MinPollIntervalSec; minSec > 0 {
+		if minD := time.Duration(minSec) * time.Second; p < minD {
+			p = minD
+		}
+	}
+	if maxSec := c.h.cfg.MaxPollIntervalSec; maxSec > 0 {
+		if maxD := time.Duration(maxSec) * time.Second; p > maxD {
+			p = maxD
+		}
+	}
+	return p
+}
+
 func (c *coState) cadenceForState() (poll, quiet, stream time.Duration) {
 	if !c.localActive() || c.h.blocked() {
 		return 0, 0, 0
 	}
 	mode, _, _ := c.computePeerTier()
-	return tierTimings(mode, len(c.local.dirtyLocal) > 0)
+	poll, quiet, stream = tierTimings(mode, len(c.local.dirtyLocal) > 0)
+	return c.clampPoll(poll), quiet, stream
 }
 
 func (c *coState) pollInterval() time.Duration {
@@ -482,7 +500,7 @@ func (c *coState) pollInterval() time.Duration {
 	}
 	mode, _, _ := c.computePeerTier()
 	p, _, _ := tierTimings(mode, len(c.local.dirtyLocal) > 0)
-	return p
+	return c.clampPoll(p)
 }
 
 func (c *coState) armRenewTimer() {
