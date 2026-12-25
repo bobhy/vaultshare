@@ -1,16 +1,46 @@
 # Obsidian VaultShare 2.0 Plugin
 
-Shares local vault with Google Drive, providing a backup and the opportunity to syncronize multiple local vaults.
+Shares local vault with Google Drive and, through it, to other Obsidian devices with access to the same Drive folder.
+
+Sharing even a single vault provides a durable backup in Drive.
 
 It is a complete rewrite of Vault-Share V 1.x, using name VaultShare V2.x for ease of migration.  It uses more efficient Drive APIs and is written in Go / Wasm and Typescript to see whether that's a viable platform.
 
-(user-visible core concepts and capabilities)
+"sharing"  What we're doing with vault data between local and Google Drive, and among multiple devices referencing the same folder in Google Drive
+"peer" One of potentially many devices with a local vault sharing to the same Google Drive folder
+
+The plugin has limited access to your Google Drive.  It uses your Google Drive login, but can only read or delete Drive files that it itself has written.  
 
 ## Initial setup
-(user install and initial configuration here)
+1. Install [VaultShare plugin](https://community.obsidian.md/plugins/vault-share) from the Browse button in Community Plugins in Obsidian Settings, 
+or by  the indispensible [BRAT plugin](https://community.obsidian.md/plugins/obsidian42-brat) directly from [Github](https://github.com/bobhy/vaultshare).
+2. Enable the plugin and open its Settings
+3. Under settings,
+    1. review the Sync root folder: this is the folder under which VaultShare will mirror your vault, and it defaults to the name of your local vault.
+	2. click "Log in". 
+
+Your default browser will open at a login page for Google.  
+
+4. In the browser, click on the Google account you want the plugin to use, and provide the password or other credential if prompted.
+5. In the second, consent page, review the plugin's terms of use and privacy policy (pretty innocuous - we don't handle any user data on any third-party server), then click "Continue".
+
+This should bring you back to Obsidian, with the plugin now logged in to Google Drive.  On the plugin Settings page, the "Log in" button has changed to "Log out" and there will be a popup notice which you should click on to dismiss when you're done.
+
+The plugin will remain logged in across many Obsidian sessions, but you can log out at any time by clicking "Log out" again.
+
+... And that's it!  Proceed to use Obsidian as you normally would and Google Drive will accumulate a backup copy of your entire local vault.  
+
+... But wait, there's more!  If you install the  plugin on another device that has a local vault of the same name, or if you change the Sync root folder to match the first device, the second device's local vault will be synchronized with the first! Changes you make on either device will automatically appear on the other.  Though not immediately: see below for caveats.
 
 ## Routine use
-(daily user experience)
+This plugin is highly dependent on the specifics of the Google Drive API, this allows it to be efficient but also means it's not likely to be adapted to other cloud storage providers, such as Dropbox, in the forseeable future.  But it's open source: if you have a hankering to tackle an adaptation, I'm glad to talk about it.
+
+Some of the consequences of Google Drive API are described below.
+### Security and Google Drive permissions
+
+
+### Conflict handling
+### Synchronization
 
 ### Deleting notes, and getting them back
 
@@ -28,131 +58,96 @@ It is a complete rewrite of Vault-Share V 1.x, using name VaultShare V2.x for ea
 - If the vault's folder in Google Drive disappears entirely (deleted permanently), sync pauses. **Resume sync** creates a new folder
   and uploads your notes again; nothing is deleted.
 
-## Development
+## Settings
 
-This plugin was forked from https://github.com/bobhy/sample-go-plugin (q.v.)
+Open **Settings → Community plugins → VaultShare** to configure sync behavior. Most changes apply
+immediately without restarting Obsidian.
 
-```sh
-> git clone https://github.com/bobhy/sample-go-plugin ./vaultshare
-> cd ./vaultshare
-> git remote rename origin sample-base
-> gh repo create vaultshare --public
-> git remote add origin https://github.com/bobhy/vaultshare
-> git push -u origin main
-```
+### Drive
 
-The theory is, you can pull upstream improvements to the sample into your plugin with `git fetch sample-base && git merge sample-base/main` (or `git cherry-pick <commit-sha>` for individual fixes).
+Settings for the connection to Google Drive
 
-Most of the business logic is implemented in Go/Wasm as a proof of concept of using web assembly in Obsidian.  See (todo) for pros and cons.
+**Google Drive account**  
+Sign in (**Log in**) or sign out (**Log out**) of the Google account used
+for syncing. Shows whether you are currently connected. 
 
-## Project structure
+**Sync root folder** *(default: your vault's name)*  
+Name of the folder created under `My Drive/VaultShare/`. Leave blank to use your vault's name (with Drive-disallowed characters replaced by `-`). Changing it requires a two-step **Apply root → Confirm reset**; VaultShare resets its local sync history and re-matches your notes against the new folder without deleting any files.
 
-This plugin is forked from https://github.com/bobhy/sample-go-plugin with the hope that it can integrate subsequent improvements to the sample.
+**Trash safety check**:  
+Read-only status check for **Settings → Files and links → Deleted files**.
+Warns you unless Obsidian is set to **Move to Obsidian trash (.trash folder)**, which is recommended so
+deletions made offline can still be recognized safely.
 
-```text
-├── go/
-│   ├── cmd/
-│   │   ├── gents/          # Code generator: Go structs + defaults → src/settings.generated.ts
-│   │   └── plugin/         # Go Wasm entrypoint (js/wasm) exporting callbacks on window.__vaultshare
-│   └── settings/           # Canonical PluginSettings, ActionResult, RunAction, and Go unit tests
-├── src/
-│   ├── main.ts             # Obsidian plugin lifecycle (onload, onunload, command & ribbon registration)
-│   ├── settings.ts         # Obsidian PluginSettingTab UI bound to PluginSettings
-│   ├── settings.generated.ts # Generated by go/cmd/gents (gitignored)
-│   └── wasm/
-│       ├── bridge.ts       # Lazy Go Wasm loader, JSON marshaling, and runtime validation
-│       ├── types.ts        # TypeScript interfaces for Go's wasm_exec.js and bridge globals
-│       └── wasm.d.ts       # Module declaration for *.wasm binary imports
-├── AGENTS.md               # Canonical instructions for coding agents (linked from CLAUDE.md, GEMINI.md, .github/copilot-instructions.md)
-├── .agents/                # Canonical shared skills and rules directory (linked from .claude/, .gemini/, .github/)
-├── esbuild.config.mjs      # Bundles TypeScript, wasm_exec.js, and build/plugin.wasm into main.js
-├── manifest.json           # Obsidian plugin manifest
-└── package.json            # Build, lint, and test scripts
-```
+**Max concurrent Drive file workers** *(default: `3`, range: `1–10`)*:   
+Maximum number of files synced
+with Google Drive at the same time. Raising it speeds up large initial syncs or bulk updates, at the
+cost of higher memory use and Drive API traffic. VaultShare allows up to `3` extra HTTP requests beyond
+this number (default `6`, max `13`) so background change checks, peer-presence updates, and conflict
+actions aren't starved behind file transfers.
 
-## Prerequisites
+### Conflict resolution
 
-- **Node.js**: Current LTS (Node 20.19+ required; Node 26 LTS recommended)
-- **Go**: Go 1.26+ (uses `reflect.Type.Fields` iterators and `lib/wasm/wasm_exec.js`; `go.mod` targets Go 1.27)
+These settings control what happens when both your local copy and the Google Drive copy changed since
+the last sync.
 
-## Quick start
+**Merge text files** *(default: on)*:  
+Attempts an automatic three-way merge for text files.
+Non-overlapping edits combine cleanly; overlapping edits are kept with conflict markers and queued for
+review in **Reconcile conflicts**.
 
-1. Install Node dependencies:
-   ```sh
-   npm install
-   ```
-2. Build Wasm, generate TypeScript types, and start esbuild in watch mode:
-   ```sh
-   npm run dev
-   ```
-3. Run Go unit tests:
-   ```sh
-   npm run test:go
-   ```
-4. Run the production build and linter:
-   ```sh
-   npm run build && npm run lint
-   ```
+**Non-text conflict handling** *(default: **Keep newest**)*:  
+Rule used for non-text files (and for text files when **Merge text files** is turned off).  Choose one of the following:
+- **None (manual only)**: Always send the conflict to **Reconcile conflicts**.
+- **Keep newest** / **Keep oldest**: Pick the copy with the newer or older modification time.
+- **Keep local** / **Keep Drive**: Always prefer this device's copy or Drive's copy.
+- **Manual resolution** *(always enabled)*: Read-only reminder that any conflict VaultShare cannot
+resolve automatically—including text files with remaining conflict markers—stays queued in **Reconcile
+conflicts** until you choose how to resolve it.
 
-> **Note on watch mode (`npm run dev`)**: `npm run dev` runs `npm run build:wasm` once before starting esbuild's TypeScript watcher. After editing files under `go/`, run `npm run build:wasm` in another terminal to regenerate `src/settings.generated.ts` and `build/plugin.wasm`—esbuild will automatically pick up the updated files and rebuild `main.js`.
+### Synchronization
 
+VaultShare automatically adjusts how often it checks Google Drive for changes based on whether other
+devices are active in the same sync root folder on Google Drive.
 
-## Available scripts
+**Minimum polling interval (seconds)** *(default: `10`, range: `2–3600`)*:  
+Shortest wait between Google Drive change checks, even while you and another device are actively editing the same note. 
 
-| Command | Description |
-| :--- | :--- |
-| `npm run build:wasm` | Runs `go/cmd/gents` to generate `src/settings.generated.ts`, compiles `go/cmd/plugin` to `build/plugin.wasm`, and copies `wasm_exec.js` from the local Go toolchain into `build/`. |
-| `npm run dev` | Runs `build:wasm` and starts `esbuild` in watch mode (`main.js` with inline sourcemaps). |
-| `npm run build` | Runs `build:wasm`, type-checks with `tsc -noEmit`, and builds a minified production `main.js`. |
-| `npm run lint` | Lints TypeScript and configuration files with ESLint and `eslint-plugin-obsidianmd`. |
-| `npm run test:go` | Runs Go unit tests (`go test ./go/...`). |
-| `npm run test:live` | Runs end to end tests in Obsidian on local dev machine.  Requires existing vault `test1`, and google (test) account with access to Drive.  Not intended for CI. |
+**Maximum polling interval (seconds)** *(default: `60`, range: `2–3600`)*:  
+Longest wait between Google Drive change checks while Obsidian is active and no other device appears to be active. If set
+lower than the minimum, it is raised to match the minimum.
 
-## Manually installing the plugin in a vault
+### Logging
 
-Copy `main.js`, `manifest.json`, and `styles.css` (if used) to your vault's plugins folder:
+The command `VaultShare: View Sync Log` opens the plugin log.
 
-```text
-<Vault>/.obsidian/plugins/vaultshare/
-```
+**Log severity** *(default: **Info**)*:  
+Lowest severity level kept in the sync log (**Debug**, **Info**, **Warning**, or **Error**). **Debug** captures much more detail for troubleshooting.
 
-Then reload Obsidian and enable **VaultShare** under **Settings → Community plugins**. Because `build/plugin.wasm` and `wasm_exec.js` are bundled into `main.js`, no separate `.wasm` file needs to be copied to the vault.
+**Log buffer size** *(default: `500`, range: `50–5000`, step `50`)*:  
+Maximum number of recent log entries kept in memory.
 
-## Coding agent configuration (Gemini, Claude, GitHub Copilot)
+### Initial synchronization
 
-All agent instructions, skills, and rules are stored in a single canonical location so **Gemini** (Antigravity and Gemini CLI), **Claude Code**, and **GitHub Copilot** stay in sync:
+**Reset and initialize history from file comparison**:  
+Clears VaultShare's local sync history then reinitializes it by performing an Initial Sync.
+Does not sign you out or delete any files (unless you specify that during Initial Sync).
 
-| Resource | Canonical path | Agent symlinks |
-| :--- | :--- | :--- |
-| Project instructions | `AGENTS.md` | `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md` |
-| Agent skills | `.agents/skills/` | `.claude/skills`, `.gemini/skills`, `.github/skills` |
-| Agent rules | `.agents/rules/` | `.claude/rules` |
+### About
 
-Always edit `AGENTS.md` or add files under `.agents/` rather than modifying the symlinked paths separately.
+**VaultShare version** / **Obsidian version**:  
+Read-only version strings useful when filing bug
+reports.
 
-## Releasing new versions
+### Advanced overrides (`data.json` only)
 
-0. Maintain changelog entries during development in `[unreleased]` in `CHANGES.md`. 
-1. Run the checks:  
-    `npm run test:go && npm test && npm run build && npm run lint`  
-  (Optionally run `npm run test:live` against test1.)
-  2. Bump the version:  
-    `npm version patch`   # or minor / major  
-  This updates ## [unreleased] in CHANGES.md to ## [<version>], updates version in `package.json`, `manifest.json`, `versions.json`, commits all
-  and creates the <version> tag in git (no v prefix, per .npmrc).
-  3. Push main and the new git tag:  
-    `git push origin main --follow-tags`  
-  4. GitHub Actions builds the draft release (.github/workflows/release.yml):
-      • Builds main.js, attests build provenance, extracts the ## [<tag>] section from CHANGES.md as the
-      release notes (falling back to --generate-notes if empty), and creates a draft release with main.js,
-      manifest.json, and styles.css attached.
-  5. (Review and) publish the draft release on GitHub 
-     or from cli:  
-	 `gh release edit <version> --draft=false`  
-  6. Rinse, lather, repeat.  Go to 0.
+These options are not shown in the Settings UI. To adjust them, edit
+`<vault>/.obsidian/plugins/vaultshare/data.json` and reload Obsidian (values outside the allowed range
+are clamped automatically).
 
-## References
+| Key | Default | Range | Effect |
+| :--- | :--- | :--- | :--- |
+| `fullScanIntervalMin` | `1440` (24 h) | `5–10080` (7 days) | How often VaultShare runs a full folder comparison against Drive to catch anything missed by incremental change checks. |
+| `openLockTimeoutSec` | `5` | `0–60` | Longest time a newly opened note stays locked with the **Synchronizing…** overlay while a known pending Drive update downloads (`0` never waits). |
+| `quitFlushTimeoutSec` | `5` | `0–60` | Longest time Obsidian waits on quit to save open notes, check Drive, and finish high-priority syncs (`0` disables flushing on quit). |
 
-- [Obsidian API Documentation](https://docs.obsidian.md)
-- [Obsidian Plugin Guidelines](https://docs.obsidian.md/Plugins/Releasing/Plugin+guidelines)
-- [Go WebAssembly Wiki](https://go.dev/wiki/WebAssembly)
