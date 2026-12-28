@@ -3,6 +3,7 @@
 ## [unreleased]
 
 ### Added
+- **Live 2-vault end-to-end smoke test**: Added `tests/live/two-vault.live.test.ts` (run via `npm run test:live` against `~/obsidian-test/test1` and `~/obsidian-test/test2`). Provides basic end-to-end, live-Drive smoke test.  Use with a test account.
 - **Disclosures in Readme to satisfy Obsidian Community review**: just so.
 
 ### Changes

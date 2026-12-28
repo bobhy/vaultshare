@@ -86,7 +86,7 @@ Always edit `AGENTS.md` or add files under `.agents/` rather than modifying the 
 | `npm run lint` | Lints TypeScript and configuration files with ESLint and `eslint-plugin-obsidianmd`. |
 | `npm test` | Runs TypeScript unit tests with Vitest (`vitest run`). |
 | `npm run test:cov` | Runs Vitest unit tests with coverage (`vitest run --coverage`). |
-| `npm run test:live` | Runs end-to-end tests in Obsidian on the local dev machine (`vitest run --config vitest.live.config.ts`). Requires `~/obsidian-test/test1` and a signed-in Google test account with access to Drive. Not intended for CI. |
+| `npm run test:live` | Runs end-to-end tests in Obsidian on the local dev machine (`vitest run --config vitest.live.config.ts`). Requires `~/obsidian-test/test1` (plus `~/obsidian-test/test2` sharing the same `syncRootFolder` for `tests/live/two-vault.live.test.ts`, overridable via `OBSIDIAN_LIVE_VAULT` / `OBSIDIAN_LIVE_VAULT_2`) and a signed-in Google test account with access to Drive. Not intended for CI. |
 | `npm run test:go` | Runs Go unit tests (`go test ./go/...`). |
 | `npm run test:go:cov` | Runs Go unit tests with `-race` and writes coverage reports to `build/coverage-go.out` and `build/coverage-go.html`. |
 

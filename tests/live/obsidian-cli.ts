@@ -124,6 +124,7 @@ export interface LivePluginStatus {
 	engineStarted: boolean;
 	paused: boolean;
 	needsLogin: boolean;
+	awaitingInitialSync: boolean;
 	conflictsTotal: number;
 	pendingWork: number;
 	catchingUp: boolean;
@@ -133,13 +134,14 @@ export interface LivePluginStatus {
 export function getLivePluginStatus(vault = LIVE_VAULT): LivePluginStatus {
 	return evalObsidianJson<LivePluginStatus>(
 		`const p = app.plugins.plugins['vaultshare'];
-		if (!p) return { loaded: false, engineStarted: false, paused: false, needsLogin: true, conflictsTotal: 0, pendingWork: 0, catchingUp: false };
+		if (!p) return { loaded: false, engineStarted: false, paused: false, needsLogin: true, awaitingInitialSync: false, conflictsTotal: 0, pendingWork: 0, catchingUp: false };
 		const s = p.currentStatus ?? {};
 		return {
 			loaded: true,
 			engineStarted: Boolean(p.engineStarted),
 			paused: Boolean(s.paused),
 			needsLogin: Boolean(s.needsLogin),
+			awaitingInitialSync: Boolean(s.awaitingInitialSync),
 			conflictsTotal: Number(s.conflictsTotal ?? 0),
 			pendingWork: Number(s.pendingWork ?? 0),
 			catchingUp: Boolean(s.catchingUp),
