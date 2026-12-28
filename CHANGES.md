@@ -1,6 +1,8 @@
 # Changelog
 
-## [unreleased]
+## [2.4.0] - 2026-12-28
+
+Production release to Community registry.
 
 ### Added
 - **Live 2-vault end-to-end smoke test**: Added `tests/live/two-vault.live.test.ts` (run via `npm run test:live` against `~/obsidian-test/test1` and `~/obsidian-test/test2`). Provides basic end-to-end, live-Drive smoke test.  Use with a test account.
