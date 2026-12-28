@@ -59,8 +59,6 @@ func (e *Engine) retryIfLocalChanged(relPath, source string, err error) error {
 }
 
 func (e *Engine) resolvePath(ctx context.Context, relPath string) error {
-	// TODO(slow-binary-create): Open Question #1 — add size/mtime stability probe
-	// before uploading newly created non-text files.
 	relPath = normalizeRelPath(relPath)
 	if isExcludedPath(relPath, e.vault.ConfigDir()) {
 		return nil
@@ -531,6 +529,47 @@ func (e *Engine) activeInitialPolicy(relPath string, rec syncstate.FileRecord, l
 	return sess.Policy, sess.DeleteUnmatched, sess.DeleteUnmatchedConfirmed
 }
 
+const (
+	// binaryCreateStabilityWindow is how recent a newly created non-text file's
+	// mtime must be before we probe it for ongoing writes. Older files (for
+	// example during an initial sync of an existing vault) upload immediately.
+	binaryCreateStabilityWindow = 2 * time.Second
+	// binaryCreateStabilityDelay is how long we wait between the initial stat
+	// and re-stat to confirm a freshly created non-text file stopped changing.
+	binaryCreateStabilityDelay = 500 * time.Millisecond
+)
+
+// waitForStableBinaryCreate probes a freshly created non-text file's size and
+// mtime across binaryCreateStabilityDelay before uploading, so partial copies
+// or exports are not uploaded mid-write. It returns stable=false (without error)
+// when the file vanished or was re-enqueued because it is still changing.
+func (e *Engine) waitForStableBinaryCreate(ctx context.Context, relPath string, st LocalStat) (bool, error) {
+	ageMs := e.now().UnixMilli() - st.MTimeMs
+	if ageMs < 0 || ageMs >= binaryCreateStabilityWindow.Milliseconds() {
+		return true, nil
+	}
+	timer := time.NewTimer(binaryCreateStabilityDelay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-timer.C:
+	}
+	after, found, err := e.vault.Stat(ctx, relPath)
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return false, nil
+	}
+	if after.Size != st.Size || after.MTimeMs != st.MTimeMs {
+		e.log(settings.LogInfo, "New non-text file still changing; deferring upload", relPath)
+		e.enqueue(relPath, PriorityHigh, "binary-stability-retry", 0)
+		return false, nil
+	}
+	return true, nil
+}
+
 func (e *Engine) pushNewLocalFile(
 	ctx context.Context,
 	rootID, relPath string,
@@ -538,6 +577,15 @@ func (e *Engine) pushNewLocalFile(
 	data []byte,
 	shaHex, md5Hex string,
 ) error {
+	if !merge.IsTextMergePath(relPath) {
+		stable, err := e.waitForStableBinaryCreate(ctx, relPath, st)
+		if err != nil {
+			return err
+		}
+		if !stable {
+			return nil
+		}
+	}
 	// Ask Drive each time rather than trust a cached flag: a file created inside a
 	// trashed sync folder is itself trashed, and the next resolve would then
 	// delete the local copy. A missing folder pauses sync instead.

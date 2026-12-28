@@ -11,6 +11,9 @@
 - **Drive concurrency setting controls workers, not HTTP requests**: Renamed the Drive concurrency setting to **Max concurrent Drive file workers** (`maxConcurrentWorkers`, default `3`, range `1–10`; migrates saved `maxPendingRequests` automatically) and wired it to both the file-sync worker limit and the outbound Drive HTTP request cap (`maxConcurrentWorkers + 3`).
 - Changed the project license from 0BSD to MIT.
 
+### Fixed
+- **Wait for newly created non-text files to finish writing before uploading**: When a new image, PDF, or other non-text file was just created (modified within the last 2 seconds), VaultShare now waits 500 ms and re-checks its size and modification time before uploading. If the file is still changing, it defers the upload and retries instead of pushing a partial copy to Google Drive. Files not so recently changed (such as during initial sync) still upload immediately.
+
 ## [2.3.5] - 2026-12-24
 ### Added
 - **Toolbar Full Scan indicator**: The global status indicator now highlights when a Full Scan is in progress (`Scan` badge and tooltip) across desktop status bar and mobile floating pill/ribbon.

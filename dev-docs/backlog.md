@@ -6,11 +6,6 @@ Single living list of remaining pre-release blockers. Completed items are remove
 
 ## Remaining must-fix items before release
 
-### Sync engine
-
-- [ ] **Slow non-text file creation (`go/syncengine/resolver.go:62`, `dev-docs/functional spec.md` Open Question #1, `sync-engine-design.md`):**
-  - Add a size/mtime stability probe before syncing newly created non-text files so partial writes/exports are not uploaded mid-copy.
-
 ### Verification
 
 - [ ] **Real Obsidian 2-vault multi-client smoke test (`tests/live/`):**

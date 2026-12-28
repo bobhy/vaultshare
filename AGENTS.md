@@ -124,8 +124,9 @@ standalone copy. See `.agents/README.md` for how to add skills and rules.
   scope. Treat IndexedDB (`idbSchemaVersion`), `data.json` settings, Drive `appProperties` stamps
   (`vsw`/`vsb`/`vst`/`vstb`/`vsp_*`), and conflict marker syntax as versioned contracts:
   schema changes must either migrate existing state losslessly or preserve backward compatibility.
-- **Changelog:** Whenever a change alters user-visible behavior, add a concise entry under
-  `## [unreleased]` in `CHANGES.md` in the same change.
+- **Changelog:** Whenever making a targeted code fix or changing user-visible behavior, add a
+  concise entry under `## [unreleased]` in `CHANGES.md` in the same change. Write it like a
+  commit description focused on the user impact of the change.
 
 ## References
 

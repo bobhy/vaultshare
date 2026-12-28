@@ -175,8 +175,10 @@ type EventSink interface {
 - **Startup local stat diff**: Immediately after `Cache.LoadAll(ctx)`, compare `VaultPort.ListAllStats` against `Cache.Files` in memory:
   - Correlate vanished vs. new local files by size + SHA-256/MD5 hash (offline renames while Obsidian was closed).
   - Enqueue all modified/created/deleted/renamed local files at `PriorityHigh`.
-- **TODO (slow non-text file creation)**: Open Question #1 (`functional spec.md`) remains deferred — add a size/mtime stability probe before
-  uploading newly created non-text files.
+- **Slow non-text file creation (`waitForStableBinaryCreate` in `resolver.go`)**: Before uploading a newly created non-text file whose
+  local `mtime` is within `2 s` of `now`, wait `500 ms` and re-stat. If the file vanished, skip; if its size or `mtime` changed, log
+  and re-enqueue at `PriorityHigh` (`binary-stability-retry`) instead of uploading mid-write. Older files (e.g., during an initial sync)
+  upload immediately with zero delay.
 
 ### Google Drive Poller (`changes.list`)
 - Capture `GetStartPageToken()` **before** the initial Full Scan starts (or when auto-completing an empty-both-sides session).
