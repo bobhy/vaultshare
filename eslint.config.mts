@@ -14,6 +14,7 @@ export default defineConfig(
 		'vitest.config.ts',
 		'vitest.live.config.ts',
 		'tests/live',
+		'tests/test-setup.ts',
 		'versions.json',
 		'main.js',
 		'package.json',

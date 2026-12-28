@@ -156,15 +156,19 @@ if (typeof HTMLElement !== 'undefined') {
 	};
 
 	proto.show = function (this: HTMLElement): void {
-		this.style.display = '';
+		this.style.removeProperty('display');
 	};
 
 	proto.hide = function (this: HTMLElement): void {
-		this.style.display = 'none';
+		this.style.setProperty('display', 'none');
 	};
 
 	proto.toggle = function (this: HTMLElement, show: boolean): void {
-		this.style.display = show ? '' : 'none';
+		if (show) {
+			this.style.removeProperty('display');
+		} else {
+			this.style.setProperty('display', 'none');
+		}
 	};
 }
 

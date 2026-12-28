@@ -1,5 +1,10 @@
 # Changelog
 
+## [unreleased]
+
+### Fixed
+- **Obsidian Community review lint & license cleanup**: Updated `LICENSE` to verbatim standard MIT wording so GitHub detects `MIT`; committed `src/settings.generated.ts` so TypeScript and ESLint checks pass without installing Go; moved the Vitest DOM polyfill from `src/test-setup.ts` to `tests/test-setup.ts` and replaced direct `style.display` assignments with `setProperty`/`removeProperty`; and removed an unnecessary non-null assertion in `src/ui/log-view.ts`. No user-facing runtime behavior changed.
+
 ## [2.4.0] - 2026-12-28
 
 Production release to Community registry.

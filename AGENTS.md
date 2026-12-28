@@ -95,7 +95,9 @@ standalone copy. See `.agents/README.md` for how to add skills and rules.
   network request needs an explicit user-facing reason and documentation.
 - **Cleanup**: register DOM, workspace and interval listeners with the `this.register*` helpers.
 - **Repo hygiene**: never commit generated or build artifacts (`main.js`, `build/`,
-  `src/*.generated.ts`, `node_modules/`).
+  `node_modules/`). (`src/settings.generated.ts` is the exception: it is committed so
+  Obsidian's review tooling and readers without Go can type-check and lint cleanly; still
+  never hand-edit it—regenerate via `npm run build:wasm`.)
 
 ## Versioning and releases
 

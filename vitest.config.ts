@@ -35,7 +35,7 @@ export default defineConfig({
 	},
 	test: {
 		environment: 'happy-dom',
-		setupFiles: ['src/test-setup.ts'],
+		setupFiles: ['tests/test-setup.ts'],
 		include: ['src/**/*.test.ts'],
 		coverage: {
 			provider: 'v8',
@@ -46,7 +46,6 @@ export default defineConfig({
 				'src/**/*.test.ts',
 				'src/__mocks__/**',
 				'src/test-helpers.ts',
-				'src/test-setup.ts',
 				'src/*.generated.ts',
 			],
 		},

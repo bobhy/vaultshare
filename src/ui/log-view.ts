@@ -346,7 +346,10 @@ export class LogView extends ItemView {
 		}
 
 		for (let i = filtered.length - 1; i >= 0; i--) {
-			this.createRowElement(filtered[i]!);
+			const entry = filtered[i];
+			if (entry) {
+				this.createRowElement(entry);
+			}
 		}
 	}
 

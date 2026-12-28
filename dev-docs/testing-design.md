@@ -1,6 +1,6 @@
 # Testing Architecture & Shared Helpers (Agent Spec)
 
-Compact reference for VaultShare's Go and TypeScript test suites (`go/**/*_test.go`, `src/**/*.test.ts`), shared test doubles (`go/syncengine/fakes_test.go`, `src/__mocks__/obsidian.ts`), and test helpers (`go/syncengine/helpers_test.go`, `go/syncengine/harness_test.go`, `go/gdrive/testutil_test.go`, `src/test-helpers.ts`, `src/test-setup.ts`, `vitest.config.ts`).
+Compact reference for VaultShare's Go and TypeScript test suites (`go/**/*_test.go`, `src/**/*.test.ts`), shared test doubles (`go/syncengine/fakes_test.go`, `src/__mocks__/obsidian.ts`), and test helpers (`go/syncengine/helpers_test.go`, `go/syncengine/harness_test.go`, `go/gdrive/testutil_test.go`, `src/test-helpers.ts`, `tests/test-setup.ts`, `vitest.config.ts`).
 
 ## 1. Universal Conventions
 
@@ -84,7 +84,7 @@ Keep new tests in the matching topic file rather than creating numbered/review f
 `vitest.config.ts` runs `src/**/*.test.ts` under `environment: 'happy-dom'` with:
 - `alias`: `'obsidian'` → `src/__mocks__/obsidian.ts`.
 - `plugins`: `mock-wasm-binary` (`enforce: 'pre'`) intercepts `.wasm` imports and returns `export default new Uint8Array([0, 97, 115, 109])`, preventing Vite from parsing Go's `plugin.wasm` `"gojs"` import as ESM Wasm. This allows `src/wasm/bridge.test.ts` and `src/main.test.ts` to import production modules directly.
-- `setupFiles`: `src/test-setup.ts` installs Obsidian's `HTMLElement` prototype helpers (`createEl`, `createDiv`, `createSpan`, `empty`, `setText`, `addClass`, `removeClass`, `toggleClass`, `setAttr`, `show`, `hide`, `toggle`) and global `createEl`/`createDiv`/`createSpan` on `happy-dom`.
+- `setupFiles`: `tests/test-setup.ts` installs Obsidian's `HTMLElement` prototype helpers (`createEl`, `createDiv`, `createSpan`, `empty`, `setText`, `addClass`, `removeClass`, `toggleClass`, `setAttr`, `show`, `hide`, `toggle`) and global `createEl`/`createDiv`/`createSpan` on `happy-dom`.
 
 ### Shared Mock & Helpers
 - **`src/__mocks__/obsidian.ts`** — Module-level Obsidian API mock:
