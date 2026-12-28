@@ -6,15 +6,6 @@ Single living list of remaining pre-release blockers. Completed items are remove
 
 ## Remaining must-fix items before release
 
-### Documentation & store readiness
-
-- [ ] **B5.4 (`H25`, `IR-M8`, Spec §5) Remaining `README.md` disclosures & caveats:**
-  - Disclose the **Cloudflare Worker OAuth relay** (sees the refresh token on every token refresh) alongside the Google Drive API and Google account requirement, and adjust the current wording saying no user data is sent to a third-party server.
-  - Note as an **Open Issue** (not a permanent restriction) that no synchronization takes place while Obsidian is minimized on Desktop.
-  - Document `C13` cross-platform filename/case collisions (tracked in [#6](https://github.com/bobhy/vaultshare/issues/6)).
-  - Briefly note manual V1 (`vault-share`) → V2 migration (disable V1 before enabling V2).
-  - *(Design docs `dev-docs/functional spec.md`, `sync-engine-design.md`, `drive-api-design.md`, `db-design.md`, and `bridge-ui-design.md` are synchronized.)*
-
 ### Sync engine
 
 - [ ] **Slow non-text file creation (`go/syncengine/resolver.go:62`, `dev-docs/functional spec.md` Open Question #1, `sync-engine-design.md`):**

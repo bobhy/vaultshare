@@ -15,14 +15,24 @@ This plugin is a complete rewrite of Vault-Share v1.x. It uses more of the Googl
 3. Review **Sync root folder**. This is the Google Drive folder where VaultShare mirrors your vault. It defaults to your local vault's name, which works for most users.
 4. Click **Log in** to connect VaultShare to Google Drive. Your default browser opens to Google's sign-in page.
 5. In the browser, choose the Google account you want VaultShare to use, and sign in if prompted.
-6. On Google's consent page, review the terms of use and privacy policy, then click **Continue**. VaultShare does not send any user data to a third-party server.
+6. On Google's consent page, review the terms of use and privacy policy, then click **Continue**. Your notes are sent only between your device and your Google Drive—never to a third-party server. (Only Google OAuth sign-in and token refreshes pass through VaultShare's OAuth relay; see **Network and account requirements** below.)
 7. Return to Obsidian. On the VaultShare settings page, **Log in** changes to **Log out**, and a confirmation notice appears. Click the notice to dismiss it.
 
 ... And that's it! Use Obsidian as you normally would, and VaultShare automatically backs up your local vault to Google Drive.
 
 ... But wait, there's more!  To sync with a second device, just install VaultShare on that device and use the same vault name (or set **Sync root folder** to match the first device). VaultShare then keeps both vaults in sync automatically.
 
+### Migrating from Vault-Share v1.x
+
+VaultShare 2 cannot run at the same time as the legacy `vault-share` plugin. If you have v1.x installed, **disable** it in **Settings → Community plugins** before enabling VaultShare 2. If both are enabled, VaultShare 2 displays a notice and stays dormant until you disable v1.x and reload.
+
 ## Concepts
+
+### Network and account requirements
+
+- **Google account required:** You need a Google account with Google Drive enabled.
+- **Google Drive API:** VaultShare sends your notes and sync metadata directly to Google Drive (`drive.file` scope).
+- **OAuth relay (Cloudflare Worker):** Because Obsidian plugins cannot safely store Google's OAuth client secret, VaultShare uses a Cloudflare Worker relay to complete sign-in and refresh your access token. The relay handles your Google OAuth refresh token during sign-in and on each token refresh, so it sees that token in transit, but it does **not** store your token, your Google password, or any of your notes. VaultShare makes no other third-party network requests.
 
 ### Security, Google Drive permissions, and duplicates
 
@@ -246,3 +256,8 @@ In addition to the floating pill, mobile devices show two icons in the ribbon me
 	- **Down chevron**: Jump to the **Next conflict**.
 	- **`×`**: Close the resolution bar without editing the note.
 - **Synchronizing overlay**: While VaultShare writes an incoming Google Drive update to an open note (or briefly waits for a known update as you open it), the editor temporarily shows a spinning indicator labeled **Synchronizing...** and pauses typing until the write finishes.
+
+## Known limitations and open issues
+
+- **Open issue — no background sync while minimized (Desktop):** On desktop, VaultShare does not sync while the Obsidian window is minimized, even though Obsidian keeps running in the background. Sync resumes automatically when you bring the window back into view. This is an open issue, not a permanent limitation.
+- **Cross-platform filename and case collisions ([#6](https://github.com/bobhy/vaultshare/issues/6)):** Files or folders whose names differ only by letter case (for example, `Note.md` and `note.md`) or contain characters disallowed by another OS can collide when you sync between different operating systems. Until proper handling lands, avoid names that differ only by case or use OS-restricted characters.

@@ -2,7 +2,10 @@
 
 ## [unreleased]
 
-### Changed
+### Added
+- **Disclosures in Readme to satisfy Obsidian Community review**: just so.
+
+### Changes
 - **Updated user and developer documentation**: for better, if not perfect, agreement with the code.
 - **Non-destructive IndexedDB schema migrations**: Database schema upgrades now run sequential per-version migrations (`syncstate.RunSchemaMigrations`) instead of dropping and recreating object stores, preserving existing sync history across future upgrades.
 - **Drive concurrency setting controls workers, not HTTP requests**: Renamed the Drive concurrency setting to **Max concurrent Drive file workers** (`maxConcurrentWorkers`, default `3`, range `1–10`; migrates saved `maxPendingRequests` automatically) and wired it to both the file-sync worker limit and the outbound Drive HTTP request cap (`maxConcurrentWorkers + 3`).
