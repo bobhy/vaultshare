@@ -6,102 +6,70 @@ Sharing a single vault provides a durable backup in Drive.
 
 The plugin has limited access to your Google Drive.  It uses your Google Drive login, but can only read or delete Drive files that it itself has written.  
 
-This plugin is a complete rewrite of Vault-Share V 1.x, using more of the Google Drive APIs for lower latency and higher efficiency.  The bulk of it is implemented in Go and Webassembly to see whether that's a viable platform for Obsidian.  It seems to be!
+This plugin is a complete rewrite of Vault-Share v1.x. It uses more of the Google Drive API for lower latency and higher efficiency. The bulk of it is written in Go and WebAssembly to test whether that is a viable platform for Obsidian. It seems to be!
 
 ## Initial setup
-1. Install [VaultShare plugin](https://community.obsidian.md/plugins/vault-share) from the Browse button in Community Plugins in Obsidian Settings, 
-or by  the indispensible [BRAT plugin](https://community.obsidian.md/plugins/obsidian42-brat) directly from [Github](https://github.com/bobhy/vaultshare).
-2. Enable the plugin and open its Settings
-3. Under settings,
-    1. Note the setting for Sync root folder: this is the Drive folder under which VaultShare will mirror your vault, and it defaults to the name of your local vault. This setting is appropriate for most users.
-	2. click "Log in" to authenticate the plugin with Google Drive.
 
-4. Your default browser will open at a login page for Google.  
-   1. In the browser, click on the Google account you want the plugin to use, and provide the password or other credential if prompted.
-   2. In the second, consent page, review the plugin's terms of use and privacy policy (pretty innocuous - we don't handle any user data on any third-party server), then click "Continue".
+1. Install the [VaultShare plugin](https://community.obsidian.md/plugins/vaultshare) from **Settings → Community plugins → Browse**, or with the indispensible [BRAT plugin](https://community.obsidian.md/plugins/obsidian42-brat) directly from [GitHub](https://github.com/bobhy/vaultshare).
+2. Enable **VaultShare** and open its settings (**Settings → Community plugins → VaultShare**).
+3. Review **Sync root folder**. This is the Google Drive folder where VaultShare mirrors your vault. It defaults to your local vault's name, which works for most users.
+4. Click **Log in** to connect VaultShare to Google Drive. Your default browser opens to Google's sign-in page.
+5. In the browser, choose the Google account you want VaultShare to use, and sign in if prompted.
+6. On Google's consent page, review the terms of use and privacy policy, then click **Continue**. VaultShare does not send any user data to a third-party server.
+7. Return to Obsidian. On the VaultShare settings page, **Log in** changes to **Log out**, and a confirmation notice appears. Click the notice to dismiss it.
 
-5. This should bring you back to Obsidian, with the plugin now logged in to Google Drive.  On the plugin Settings page, the "Log in" button will have changed to "Log out" and you should see a popup notice confirming login.  Click on this to dismiss it.
+... And that's it! Use Obsidian as you normally would, and VaultShare automatically backs up your local vault to Google Drive.
 
-... And that's it!  Proceed to use Obsidian as you normally would and Google Drive will accumulate a backup copy of your entire local vault.  
-
-... But wait, there's more!  If you install the plugin on another device that has a local vault of the same name, or if you change its Sync root folder setting to match the first device, both vaults will be kept in sync with each other! Changes you make on either device will automatically appear on the other.  
+... But wait, there's more!  To sync with a second device, just install VaultShare on that device and use the same vault name (or set **Sync root folder** to match the first device). VaultShare then keeps both vaults in sync automatically.
 
 ## Concepts
 
-### Security, Google Drive permissions and duplicates
-The plugin accesses your Google Drive with an [OAuth 2.0 client](https://developers.google.com/workspace/drive/api/guides/api-specific-auth) via the [Google Drive API (v3)](https://developers.google.com/workspace/drive/api/reference/rest/v3). 
+### Security, Google Drive permissions, and duplicates
 
-This means the plugin can only access files in Google Drive that you own or are shared with you.  The plugin is using your Google account to access Drive.  
+VaultShare accesses your Google Drive through an [OAuth 2.0 client](https://developers.google.com/workspace/drive/api/guides/api-specific-auth) and the [Google Drive API (v3)](https://developers.google.com/workspace/drive/api/reference/rest/v3). It uses your Google account, so it can only reach files in your Drive that you own or that are shared with you.
 
-It can theoretically create files anywhere in your Drive, but we promise that the plugin will only access files under the configured "sync root" [q.v. in settings](#settings)"   under `My Drive/VaultShare/<syncRoot>/`.
+VaultShare only accesses files under your configured **Sync root folder** at `My Drive/VaultShare/<syncRoot>/`.
 
-We recommend you refrain from creating files under the sync root using standard Google Drive tools, such as the Drive web site at https://drive.google.com or the Google Drive app. Why?
+Avoid creating files under that folder with standard Google Drive tools (such as the Drive website or mobile app). VaultShare cannot see those files, and uploading a file with the same name from Obsidian can create duplicates.
 
-Executive Summary: The plugin will not be able to access them and the attempt may create duplicate files or folders for reasons explained below.
+Why this happens:
+- VaultShare uses Google's `drive.file` OAuth scope. Under this scope, Google only lets the plugin see files and folders that VaultShare itself created (on this device or another device using the same Google account and OAuth client).
+- Files you create with standard Drive tools stay invisible to VaultShare, so the plugin does not sync them to your local vault.
+- When VaultShare uploads a note with the same name as a file you created directly in Drive, Google allows both files to exist. Google tracks them by internal ID, so it is not confused, but the duplicate names can be confusing for you.
+- Parent folders can be duplicated the same way. For example, suppose you upload `My Drive/VaultShare/myRoot/myNote.md` using the Drive website before VaultShare has synced anything. When VaultShare runs its first sync, it cannot see the `VaultShare` or `myRoot` folders you created, so it creates new ones. You end up with two `My Drive/VaultShare` folders, each holding its own distinct version of `myRoot/myNote.md`.
+- Once VaultShare creates a file in Drive, you *can* view, edit, or delete it using standard Drive tools, and VaultShare syncs those changes. Visibility to VaultShare depends on which app or tool *first created* the file or folder, not which app or tool changed it last.
 
-The glorious detail:  
-The plugin's Oauth2 client uses the `Drive.file` OAuth *scope* to access the Drive files.  Google promises that means the plugin can only access files in your Google Drive  originally created by the plugin itself (running on the current or some other device  ogged into your Google Drive account).  It enforces the scope restriction by rendering Drive files that the app didn't create invisible to the app (the VaultShare plugin).  
+### Synchronization and collaboration
 
-So if you create a file in or under the sync root folder with standard Drive tools, the plugin just doesn't see it and will not sync it to the local vault.
+While running and connected to Google Drive, VaultShare monitors your vault continuously. When you edit a note locally, the plugin detects the change and uploads it to Google Drive promptly. When another device uploads a change to Drive, VaultShare detects it and downloads the new version to your local vault though not always as promptly.
 
-When the plugin wants to upload a file that you had already created using standard Drive tools, Google will not prevent it from creating a duplicate.  Internally, it assigns different *IDs* to the files and is not confused.  But you as the the user relying on file *names* can be confused.
+This process is automatic and normally needs no input from you. To upload and download pending changes immediately, click the [Sync icon](#2-sync-button-middle) or run **VaultShare: Sync changes**.
 
-Even more confusing, it may be a parent folder that gets duplicated, not the file itself.   For example, if you use standard Drive tools to create or upload a new file `My Drive/VaultShare/myRoot/myNote.md`, and later create and sync a note `myNote.md` in Obsidian, and if the plugin had not yet synced any other files to that root folder, then it had not yet created a `VaultShare` or `myRoot` folder, either.  When it does the first sync, the plugin will not see the `VaultShare` folder created by the standard tool and will create a duplicate folder there: you'll end up with duplicate folders at path `MyDrive/VaultShare`, each containing a single file at path `myRoot/myNote.md`.
+VaultShare balances three goals:
+1. Back up your local changes to Drive before you close Obsidian, so your work is protected against crashes or drive failure.
+2. Reflect changes on another device about as fast as you could put one device down and pick up the other. VaultShare is *not* designed for multiple people editing the same note at the exact same moment (use Google Docs for real-time collaboration).
+3. Avoid wasting network traffic when nothing is changing.
 
-Once the plugin creates a Drive file, however, you *can* view and even edit or delete it with standard Drive tools and those changes *will* be reflected in plugin synchronization.  It's a matter of which app *first created* the file (or folder), not which app *made the most recent change* to it.
-
-### Synchronization and Collaboration
-When it's running and connected to Google Drive, the plugin is monitoring for file changes more or less constantly. So when you update a note in the local vault, the plugin (again, normally) detects the change and uploads it to Google Drive "promptly".
-
-When you update a note on Google Drive (by synchronizing a change made on some other device), the plugin detects that change "slightly less promptly" and downloads the new version to your local vault.
-
-This process is automatic and intended to do the right thing without your input.  But you can force the plugin to upload and download all pending changes by clicking on the [Sync icon](#2-sync-button-middle).  
-
-The synchronization goals of the plugin are:
-1. to provide a durable backup in Drive of changes made in a local vault.  So, get the changes uploaded to Drive before the user closes the app, before the device can crash or its hard drive fail. 
-2. to reflect the change on another device about as fast as a single human could put one device down and pick up the other. The goal is *not* to 
-allow multiple, simultaneously active users to collaborate on a note in real time. (If you want that, use Google Docs directly).  
-3. to not saturate the network with unproductive overhead when changes are not happening.  
-
-It's a delicate balance!
-
-The source code is provided for your ultimate edification, 
-but here's a summary of the key strategies employed:
-
-- Use the efficient `changes.list` Drive API call to get a concise list of (all) Drive changes since last call.  This lets the plugin efficiently catch up when a device is first starting and also efficiently check whether *anything* has changed in Drive in the last few minutes.
-- Mark a local file "dirty" whenever Obsidian notifies that a local file has changed, but defer actual uploading until the plugin judges that the user is finished making changes to that file or that some other device is active and might be interested in interim changes.  
-- Uses a presence protocol to advertise active devices and hint particular files being viewed or changed, so the local device can modulate its own uploading of dirty files and downloading of changed files.
-- Take care to upload *all* dirty files when the time comes to upload one and to download *all* changed files likewise.  This supports common Obsidian plugins like DataView and Tasks which make the the view of a given file dependent on content in other files and for changes to happen to files that are not open in an edit view.  
+To balance those goals, VaultShare uses these strategies:
+- It asks Google Drive for a compact list of changes since the last check (using the Drive `changes.list` API). This lets the plugin catch up quickly at startup and poll efficiently while idle.
+- When Obsidian reports a local edit, VaultShare marks the file as pending and waits briefly before uploading. It uploads sooner if you appear done editing or if another device is active.
+- It uses a presence signal to see whether other devices are active and which files they have open, and adjusts its polling speed accordingly.
+- When it syncs, it uploads *all* pending local files and downloads *all* changed Drive files together. This keeps cross-file plugins such as Dataview and Tasks consistent even for notes that are not currently open.
 
 ### Conflict handling
 
-Each device is aware of the status of local vault files and of Drive files under the sync root.  It is not directly aware of the status of local files on other devices.  So the plugin compares pairs of file metadata, not triples or larger sets.  
+Each device tracks your local vault files and the Google Drive files under the sync root. It caches local file and Drive metadata locally (in the Sync history database) and compares this with actual file metadata to detect changes.
 
-If one file has changed and the other has not since the last time they were known to be in sync, completing the sync operation is just a matter of updating one file to match the other.
+VaultShare considers a file unchanged when its modification time and content checksum match the last synced version. If only one side changed since the last sync, the plugin updates the other side to match.
 
-The plugin considers a file unchanged if its modification timestamp and its content checksum are unchanged from what was last known.  
+If *both* sides changed since the last sync (for example, while one device was offline), a **sync conflict** occurs.
 
-But it's possible for *both* files to have changed since they were last in sync: for example a device could be active in a given file but offline for sync purposes, while another device updates and syncs the same file.  This creates a synchronization "conflict" which cannot be resolved automatically.
+VaultShare handles conflicts according to your [Conflict resolution](#conflict-resolution) settings:
+- **Text files** (including Markdown): By default, VaultShare runs an automatic three-way merge, similar to `git merge`. Non-overlapping edits combine cleanly. Overlapping edits are kept in the file inside `<<<<< conflict` / `>>>>> conflict` blocks showing each version alongside the original, and the file is queued for manual review. You can turn off automatic text merging in Settings.
+- **Non-text files** (and text files when merging is off): VaultShare applies your chosen **Non-text conflict handling** rule: **Keep newest**, **Keep oldest**, **Keep local**, **Keep Drive**, or **None (manual only)**.
+- **Manual resolution**: Whenever VaultShare cannot resolve a conflict automatically, it adds the file to the **Reconcile conflicts** tab so you can inspect the alternatives and pick a winner.
 
-The plugin provides automatic conflict resolution using 3-way diff for text files and various date or location criteria as described in [Settings](#conflict-resolution)
-
-It also provides manual conflict resolution, on a dedicated view tab.   You see a list of pending conflicts and have an opportunity to examine the alternatives and choose a winner for each one.  The Conflicts View tab can be opened:
-- by command `vaultshare: 
-
-If the files in conflict are *text* files, the plugin provides a 3-way diff  à la `git merge`, showing potentially multiple  `>>>> conflict` section(s) containing 2 alternative versions and the corresponding shared original.  The user can manually clear the conflict by choosing a preferred version (there's a `vaultshare: find next/prev conflict` command to expedite this) or by editing the section manually.  The plugin supports 3-way diff for markdown (primarily) and any other MIME `text/*` file.
-
-3-way diff can be turned off in Settings.
-
-If the files are not text files, the plugin offers configurable automatic resolution policy:
-- prefer newer - the file with the larger date/time of modification will prevail
-- prefer older - smaller modification datetime
-- prefer local - ch
-- 
-
-To handle In these cases, the plugin allows the user to provide a tie-break po
-
-The usual situation for a single user, multiple device app like VaultShare is that a change happens to a file on one device and can be uploaded to Drive (and shared with other devices) before any other changes happen to that file. But a device could remain offline more complicated situations can arise:  a device might be offline, yet Obsidian permits vault files to be changed, and 
-When unsynchronized changes happen to files, 
+You can open **Reconcile conflicts** by clicking the conflict badge or running **VaultShare: Reconcile conflicts**. For conflict markers inside a note, use **VaultShare: Find next conflict** and **VaultShare: Find previous conflict** to jump between blocks and choose a version, or edit the text directly.
 
 ### Deleting notes, and getting them back
 
@@ -131,21 +99,17 @@ Settings for the connection to Google Drive
 Sign in (**Log in**) or sign out (**Log out**) of the Google account used for syncing. Shows whether you are currently connected. 
 
 **Sync root folder** *(default: your vault's name)*  
-Name of the folder created under `My Drive/VaultShare/` under which your local vault is mirrored.  All devices sharing the same sync root folder will be kept in sync by the plugin; in the usual case, you're using the same vault name on all your devices, so they'll be kept in sync by default. 
+Name of the folder created under `My Drive/VaultShare/` where VaultShare mirrors your local vault. Devices using the same sync root folder stay in sync with each other. Most users keep the default (their vault name).
 
-If you have a particular need, you can point the plugin at a different sync root folder and synchronize with that instead.  If you had previously logged into Google and synchronized this vault, the plugin will discard any accumulated sync history.  This process doesn't delete any user data only cached file metadata.  So when you specify a new folder name, click the **Apply root** button once to change the folder name and a second time when it says **Confirm reset** to confirm you want to reinitialize the local sync history.   
+To sync with a different Drive folder, enter its name, click **Apply root**, and then click **Confirm reset**. If you already synced this vault, VaultShare clears its local sync history (cached metadata only—no user files are deleted) and re-matches your notes against the new folder.
 
-**Trash safety check**: This warning appears only if Obsidian is not configurted to use the .trash folder.  
-Read-only status check for **Obsidian Settings → Files and links → Deleted files**.
-Warns you if Obsidian is not set to **Move to Obsidian trash (.trash folder)**.
+**Trash safety check**  
+Read-only check of **Settings → Files and links → Deleted files**. VaultShare displays a warning unless Obsidian is set to **Move to Obsidian trash (.trash folder)**. Using Obsidian's `.trash` folder lets the plugin recognize deletions you make while offline instead of treating them as conflicts.
 
-This is the recommended setting for VaultShare plugin, so it can recognize note deletions performed when this device is offline.  If you aren't using Obsidian .trash folder, synchronization may treat an offline note deletion as a conflict requiring manual resolution.
+**Max concurrent Drive file workers** *(default: `3`, range: `1–10`)*  
+Maximum number of files VaultShare syncs with Google Drive at the same time. Higher values speed up initial syncs and bulk updates, at the cost of higher memory use.
 
-**Max concurrent Drive file workers** *(default: `3`, range: `1–10`)*:   
-Maximum number of files synced via the Google Drive API at the same time.  Larger values
-speeds up initial syncs and bulk updates at the cost of higher memory use.
-
-VaultShare allows up to `3` additional pending HTTP requests above this number, so background change checks, peer-presence updates, and conflict actions aren't starved behind file transfers.
+VaultShare allows up to `3` additional HTTP requests beyond this number, so background change checks, peer-presence updates, and conflict actions are not starved behind file transfers.
 
 ### Conflict resolution
 
@@ -174,12 +138,11 @@ VaultShare automatically adjusts how often it checks Google Drive for changes ba
 Shortest wait between Google Drive change checks, even while you and another device are actively editing the same note. 
 
 **Maximum polling interval (seconds)** *(default: `60`, range: `2–3600`)*:  
-Longest wait between Google Drive change checks while Obsidian is active and no other device appears to be active. If set
-lower than the minimum, it is raised to match the minimum.
+Longest wait between Google Drive change checks while Obsidian is active and no other device appears to be active. If set lower than the minimum in Settings, the minimum is lowered to match it. (If edited directly in `data.json` to a value below the minimum, the maximum is raised to match the minimum on load.)
 
 ### Logging
 
-The command `VaultShare: View Sync Log` opens the plugin log.
+The command `VaultShare: View sync log` opens the plugin log.
 
 **Log severity** *(default: **Info**)*:  
 Lowest severity level kept in the sync log (**Debug**, **Info**, **Warning**, or **Error**). **Debug** captures much more detail for troubleshooting.
@@ -190,8 +153,8 @@ Maximum number of recent log entries kept in memory.
 ### Initial synchronization
 
 **Reset and initialize history from file comparison**:  
-Clears VaultShare's local sync history then reinitializes it by performing an Initial Sync.
-Does not sign you out or delete any files (unless you specify that during Initial Sync).
+Two-step **Reset → Confirm reset** button that clears VaultShare's local sync history and opens the **Initial sync setup** modal so you can choose a policy to re-match your local and Drive files.
+Does not sign you out or delete any files (unless you choose to during Initial Sync).
 
 ### About
 
@@ -213,27 +176,24 @@ are clamped automatically).
 
 
 ## Plugin commands and icons
-Plugin monitoring and control functions.
 
-### Plugin Commands
+### Plugin commands
 
-Available in the Obsidian Command Palette (`Ctrl+P` on Windows/Linux, `Cmd+P` on macOS) and type `VaultShare` to run any plugin command. You can also bind any command to a shortcut in **Settings → Hotkeys**.
+Open the Obsidian Command Palette (`Ctrl+P` on Windows/Linux, `Cmd+P` on macOS) and type `VaultShare` to run any command. You can also assign shortcuts in **Settings → Hotkeys**.
 
 | Command | Where available | What it does |
 | :--- | :--- | :--- |
 | **VaultShare: Sync changes** | Anywhere | Saves unsaved edits in open notes, checks Google Drive for recent changes, and waits until pending work finishes. Quiet when everything succeeds; shows a notice if sync is paused, signed out, unreachable, or still has work pending. |
 | **VaultShare: View sync status** | Anywhere | Opens (or focuses) the **VaultShare sync status** tab showing engine state, queue backlog and latency, startup catch-up time, active peer devices and polling cadence, conflict counts, repeated sync failures, session counters, and full-scan progress. |
-| **VaultShare: View sync log** | Anywhere | Opens (or focuses) the **VaultShare sync log** tab with live and buffered sync log entries, severity filtering (**Debug**, **Info**, **Warning**, **Error**),
-**Pause** / **Resume**, **Copy**, and **Clear**. |
-| **VaultShare: Reconcile conflicts** | Anywhere | Opens (or focuses) the **VaultShare reconcile conflicts** tab to inspect and resolve text marker conflicts, multi-version/binary conflicts, and missing-file conflicts. |
-| **VaultShare: Find next conflict** | Open note editor | Jumps forward from the cursor (wrapping at the end of the note) to the next conflict marker block, highlights it, and opens the inline resolution bar. |
-| **VaultShare: Find previous conflict** | Open note editor | Same as **Find next conflict**, moving backward from the cursor (wrapping at the top of the note). |
+| **VaultShare: View sync log** | Anywhere | Opens (or focuses) the **VaultShare sync log** tab with live and buffered sync log entries, severity filtering (**Debug**, **Info**, **Warning**, **Error**), **Pause** / **Resume**, **Copy**, and **Clear**. |
+| **VaultShare: Reconcile conflicts** | Anywhere | Opens (or focuses) the **VaultShare reconcile conflicts** tab so you can inspect and resolve text marker conflicts, multi-version or binary conflicts, and missing-file conflicts. |
+| **VaultShare: Find next conflict** | Open note editor | Jumps forward from your cursor (wrapping at the end of the note) to the next conflict marker block, highlights it, and opens the inline resolution bar. |
+| **VaultShare: Find previous conflict** | Open note editor | Jumps backward from your cursor (wrapping at the top of the note) to the previous conflict marker block, highlights it, and opens the inline resolution bar. |
 | **VaultShare: Pause sync** | Anywhere | Pauses syncing, background polling, and full scans. The paused state persists across Obsidian restarts until you resume. |
 | **VaultShare: Resume sync** | Anywhere | Resumes syncing after a manual pause or an automatic safety pause. |
-| **VaultShare: Run full scan** | Anywhere | Starts an immediate background comparison of the entire vault against Google Drive to catch anything missed by incremental change checks (also runs automatically every 24 hours by default). |
-| **VaultShare: Reset sync history and run initial sync** | Anywhere | Clears VaultShare's local sync history while keeping your Google Drive login and files intact, then opens **Initial sync setup** to re-match local and Drive files. |
+| **VaultShare: Run full scan** | Anywhere | Starts an immediate background comparison of the entire vault against Google Drive to catch anything missed by incremental checks (also runs automatically every 24 hours by default). |
+| **VaultShare: Reset sync history and run initial sync** | Anywhere | Clears VaultShare's local sync history while keeping your Google Drive login and files intact, then opens **Initial sync setup** so you can re-match local and Drive files. |
 
-### 
 ### Status bar and mobile icons
 
 On **desktop**, VaultShare adds a three-part indicator to Obsidian's bottom-right status bar. On **mobile** (where Obsidian hides the status bar), the same three-part indicator appears as a floating pill in the bottom-right corner (above the navigation bar on phones), and VaultShare also adds two shortcuts to the mobile ribbon menu.
@@ -265,25 +225,24 @@ Shows the sync engine's current state. Hovering (on desktop) displays the status
 
 In addition to the floating pill, mobile devices show two icons in the ribbon menu:
 
-1. **Sync** (`cloud-upload`, tooltip **Sync** or **Sync (N pending)**): Runs **VaultShare: Sync changes**, or opens **Initial sync setup** if setup is pending. 
-2. **VaultShare status**: Shows the engine status icon above—unless you are signed in, initialized, and have unresolved conflicts, in which case it switches to a **warning triangle** (`alert-triangle`). Tapping follows this priority: **Settings** (if signed out) → **Initial sync setup** (if awaiting setup) → **VaultShare reconcile conflicts** (if conflicts exist) → **VaultShare sync status**.
+1. **Sync** (tooltip **Sync** or **Sync (N pending)**): Runs **VaultShare: Sync changes**, or opens **Initial sync setup** if setup is pending.
+2. **VaultShare status**: Shows the engine status icon above—unless you are signed in, initialized, and have unresolved conflicts, in which case VaultShare switches it to a **warning triangle**. Tapping follows this priority: **Settings** (if signed out) → **Initial sync setup** (if awaiting setup) → **VaultShare reconcile conflicts** (if conflicts exist) → **VaultShare sync status**.
 
-> **Note:** On mobile, while you are stepping through conflict markers inside a note, the floating pill temporarily switches into the inline conflict resolution bar so it never covers the resolution buttons.
+> **Note:** On mobile, while you step through conflict markers inside a note, the floating pill temporarily switches to the inline conflict resolution bar so it never covers the resolution buttons.
 
 ### Obsidian workspace tab and editor icons
 
 #### Tabs
 
-- **Pulse / waveform** (`activity`): **VaultShare sync status**
-- **Scroll with text** (`scroll-text`): **VaultShare sync log**
-- **Warning triangle** (`alert-triangle`): **VaultShare reconcile conflicts**
+- **Pulse / waveform**: **VaultShare sync status**
+- **Scroll with text**: **VaultShare sync log**
+- **Warning triangle**: **VaultShare reconcile conflicts**
 
 #### Inline conflict bar and sync overlay
 
-- **Conflict resolution bar** (top of the editor on desktop, inside the floating pill on mobile when using **Find next conflict** / **Find previous conflict** or clicking **Open in editor** from **Reconcile conflicts**):
-	- **Version buttons** (**`base`**, **`A1`**, **`A2`**, …): Replace the highlighted conflict block
-	with that version.
+- **Conflict resolution bar** (top of the editor on desktop, inside the floating pill on mobile when you use **Find next conflict** / **Find previous conflict** or click **Open in editor** from **Reconcile conflicts**):
+	- **Version buttons** (**`base`**, **`A1`**, **`A2`**, …): Replace the highlighted conflict block with that version.
 	- **Up chevron**: Jump to the **Previous conflict**.
 	- **Down chevron**: Jump to the **Next conflict**.
 	- **`×`**: Close the resolution bar without editing the note.
-- **Synchronizing overlay**: While VaultShare writes an incoming Google Drive update to an open note (or briefly waits for a known update as you open it), the editor temporarily shows a spinning indicator labeled **Synchronizing...** and pauses typing until the write completes.
+- **Synchronizing overlay**: While VaultShare writes an incoming Google Drive update to an open note (or briefly waits for a known update as you open it), the editor temporarily shows a spinning indicator labeled **Synchronizing...** and pauses typing until the write finishes.
